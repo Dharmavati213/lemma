@@ -129,6 +129,22 @@ pub fn new_file_dialog(state: &Rc<WindowState>) {
         let Some(path) = ask(&state, question, "_Create").await else {
             return;
         };
+        if !state.opens_inside_root(&path) {
+            let normalized = normalize(&path);
+            let current_root = state.workspace.root().path().to_path_buf();
+            let detected = crate::workspace::detect_project_root(&normalized)
+                .or_else(|| normalized.parent().map(Path::to_path_buf));
+            let is_ancestor = detected
+                .as_ref()
+                .is_some_and(|dir| current_root.starts_with(dir));
+            if !is_ancestor && !state.scripted && crate::templates::launch(&normalized).is_ok() {
+                let name = normalized
+                    .file_name()
+                    .map_or_else(|| normalized.display().to_string(), |n| n.to_string_lossy().into_owned());
+                state.toast(&format!("Creating “{name}” in a new window"));
+                return;
+            }
+        }
         if let Err(e) = new_file(&state, &path).await {
             state.toast(&e);
         }
@@ -326,6 +342,25 @@ pub async fn save_as(
             .scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.5);
     });
     state.replace_tab(editor, &new);
+    if !target.starts_with(state.workspace.root().path()) {
+        let current_root = state.workspace.root().path().to_path_buf();
+        let detected = crate::workspace::detect_project_root(&target)
+            .or_else(|| target.parent().map(Path::to_path_buf));
+        if let Some(dir) = detected
+            && (current_root.starts_with(&dir)
+                || state
+                    .workspace
+                    .documents()
+                    .iter()
+                    .all(|d| d.path().starts_with(&dir)))
+            && let Ok(root) = lemma_core::ProjectRoot::new(&dir)
+        {
+            state.unpin_root();
+            state.switch_project_root(root);
+        } else {
+            state.offer_switch_project_for_file(&target);
+        }
+    }
     Ok(())
 }
 

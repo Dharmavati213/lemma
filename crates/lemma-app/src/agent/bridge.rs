@@ -1200,13 +1200,22 @@ fn root_changed(state: &Rc<WindowState>) {
         "the project root moved to {}; stopping the agent",
         root.display()
     );
+    let was_running_turn = controller.is_running();
     stop(controller);
-    state.toast(&format!(
-        "The project folder is now {}: {} was stopped, and starts there with your next \
-         message",
-        root.display(),
-        agent_label(state.config.agent.backend, &state.config.agent)
-    ));
+    if !was_running_turn && panel::reconnect_for_root(state) {
+        state.toast(&format!(
+            "Project folder is now {}: reconnecting {}",
+            root.display(),
+            agent_label(state.config.agent.backend, &state.config.agent)
+        ));
+    } else {
+        state.toast(&format!(
+            "The project folder is now {}: {} was stopped, and starts there with your next \
+             message",
+            root.display(),
+            agent_label(state.config.agent.backend, &state.config.agent)
+        ));
+    }
 }
 
 /// 32 hex digits from `/dev/urandom`.
@@ -1881,6 +1890,9 @@ fn close_turn(controller: &AgentController, reason: StopReason) -> bool {
         schedule_snapshot_drop(controller, turn.id);
         if let Some(state) = controller.window() {
             review_ui::on_turn_ended(&state, turn.id);
+            if turn.changed {
+                history::record_turn_end(&state, turn.id);
+            }
             if turn.changed && turn.unbuilt && state.config.build.on_agent_turn_end {
                 state.request_build(Reason::AgentTurnEnd);
             }

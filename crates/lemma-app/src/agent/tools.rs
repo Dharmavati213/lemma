@@ -1160,6 +1160,15 @@ pub(crate) fn editor_resource(state: &WindowState) -> Option<PromptBlock> {
         context.line,
         context.column
     );
+    if !context.path.starts_with(state.workspace.root().path()) {
+        let _ = writeln!(
+            out,
+            "Note: this file lies outside the current project root ({}), so file tools cannot \
+             edit it until the user switches the project folder to it (Switch Project to Active \
+             File) or opens it in its own project window.",
+            agent_path(state.workspace.root().path())
+        );
+    }
     match &context.selection {
         Some(selection) => describe_selection(selection, &mut out),
         None => {

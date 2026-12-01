@@ -166,6 +166,7 @@ pub fn install(state: &Rc<WindowState>) {
                 Some(NOT_FORMATTABLE),
             );
         }
+        crate::app::set_default_accels(&state, &[("win.format-document", &["<Alt><Shift>f"])]);
         let weak = Rc::downgrade(&state);
         state.tab_view.connect_selected_page_notify(move |_| {
             if let Some(state) = weak.upgrade() {

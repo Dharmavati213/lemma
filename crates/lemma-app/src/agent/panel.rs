@@ -318,6 +318,23 @@ pub fn focus_prompt(state: &Rc<WindowState>) {
     }
 }
 
+/// Restarts the agent automatically when the window's project root moves while the agent pane
+/// is visible (and the user has not explicitly stopped the agent). Returns `true` if a new
+/// connection was started.
+pub(super) fn reconnect_for_root(state: &WindowState) -> bool {
+    if !state.agent.split.shows_sidebar() {
+        return false;
+    }
+    let Some(panel) = get(state) else {
+        return false;
+    };
+    if panel.inner.user_stopped.get() {
+        return false;
+    }
+    panel.inner.start();
+    true
+}
+
 /// Sends a prompt on behalf of `origin` (the panel's own box, inline edits, quick actions,
 /// "Ask agent to fix"). Refused with a toast while the agent is busy ([`is_busy`]: a turn runs,
 /// or a prompt waits for the agent to start); returns whether it was sent.
@@ -326,6 +343,12 @@ pub fn send_prompt(
     blocks: Vec<PromptBlock>,
     origin: PromptOrigin,
 ) -> bool {
+    if let Some(editor) = state.active_editor() {
+        let doc_path = editor.document().path().to_path_buf();
+        if !doc_path.starts_with(state.workspace.root().path()) {
+            state.offer_switch_project_for_file(&doc_path);
+        }
+    }
     let Some(controller) = state.agent_controller().cloned() else {
         return false;
     };

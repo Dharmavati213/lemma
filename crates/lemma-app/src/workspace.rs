@@ -593,6 +593,150 @@ pub fn normalizations() -> u64 {
     NORMALIZED.with(Cell::get)
 }
 
+/// How many parent directories [`detect_project_root`] walks up looking for `.git` or
+/// `latexmkrc`.
+const MAX_ROOT_DEPTH: usize = 6;
+/// Bytes read from the start of a file to check for `% !TEX root`.
+const MAGIC_PREFIX_BYTES: usize = 4096;
+
+/// Finds the project root for `file` (a normalized absolute file path):
+///
+/// 1. If `file` has a `% !TEX root = ...` magic comment pointing to an existing file, that root
+///    file's directory;
+/// 2. Otherwise, the nearest ancestor directory (up to [`MAX_ROOT_DEPTH`] levels above `file`,
+///    never `/` or the user's home directory or the system temp directory) containing `.git`,
+///    `latexmkrc` or `.latexmkrc`;
+/// 3. Otherwise, if `file`'s own folder has no `\documentclass` root file, a parent folder (1–2
+///    levels up) that contains a `.tex` file with `\documentclass` referencing `file`'s folder or
+///    name (e.g. `thesis/main.tex` including `chapters/intro.tex`);
+/// 4. Otherwise, `file`'s own parent directory (unless that is `/`).
+///
+/// Keeping one consistent project root whether you open `main.tex` or `chapters/intro.tex`
+/// ensures diff history, pending reviews, sessions and the agent all share the same project.
+pub fn detect_project_root(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent()?;
+    // `/` is never a project root.
+    dir.parent()?;
+
+    // 1. `% !TEX root` magic comment.
+    if let Some(prefix) = read_prefix(file, MAGIC_PREFIX_BYTES)
+        && let Some(magic_root) = lemma_syntax::parse_magic(&prefix).root
+    {
+        let target = normalize(&dir.join(magic_root));
+        if target.is_file()
+            && let Some(parent) = target.parent()
+            && parent.parent().is_some()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|p| normalize(&p));
+    let tmp = normalize(&std::env::temp_dir());
+    let stop_at = |candidate: &Path| -> bool {
+        candidate.parent().is_none()
+            || home.as_deref() == Some(candidate)
+            || candidate == tmp
+            || candidate
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("tmp") || n.eq_ignore_ascii_case("temp"))
+    };
+
+    // 2. `.git`, `latexmkrc`, or `.latexmkrc` in `dir` or an ancestor.
+    for (depth, ancestor) in dir.ancestors().enumerate() {
+        if depth > MAX_ROOT_DEPTH {
+            break;
+        }
+        if depth > 0 && stop_at(ancestor) {
+            break;
+        }
+        if has_project_marker(ancestor) {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+
+    // 3. Parent directory with a root `.tex` file that includes this file's folder/stem.
+    let dir_has_root = dir_has_documentclass(dir);
+    if !dir_has_root {
+        let mut cur = dir;
+        for _ in 0..2 {
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if stop_at(parent) {
+                break;
+            }
+            if parent_includes_file(parent, file) {
+                return Some(parent.to_path_buf());
+            }
+            cur = parent;
+        }
+    }
+
+    Some(dir.to_path_buf())
+}
+
+fn read_prefix(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn has_project_marker(dir: &Path) -> bool {
+    dir.join(".git").exists()
+        || dir.join("latexmkrc").is_file()
+        || dir.join(".latexmkrc").is_file()
+}
+
+fn dir_has_documentclass(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "tex")
+            && path.is_file()
+            && read_prefix(&path, 8192).is_some_and(|t| t.contains("\\documentclass"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parent_includes_file(parent: &Path, file: &Path) -> bool {
+    let Ok(rel) = file.strip_prefix(parent) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let rel_no_ext = rel_str.strip_suffix(".tex").unwrap_or(&rel_str);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|e| e == "tex") || !path.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.contains("\\documentclass") {
+            continue;
+        }
+        if text.contains(&rel_str) || text.contains(rel_no_ext) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The workspace key for `path`: absolute, with symlinks and `..` resolved. A file that does not
 /// exist yet is resolved through its parent directory; relative paths are taken against the
 /// current directory.
@@ -717,5 +861,64 @@ mod tests {
         assert!(is_source_file(Path::new("a/b.TEX")));
         assert!(!is_source_file(Path::new("a/b.aux")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_project_root_follows_markers_magic_comments_and_includes() {
+        // 1. `.git` marker in parent.
+        let git_proj = tree(
+            "root-git",
+            &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                ("chapters/intro.tex", "\\section{Intro}\n"),
+            ],
+        );
+        assert_eq!(
+            detect_project_root(&git_proj.join("chapters/intro.tex")).as_deref(),
+            Some(git_proj.as_path())
+        );
+        std::fs::remove_dir_all(&git_proj).unwrap();
+
+        // 2. `% !TEX root` magic comment points to parent main.tex.
+        let tex_root = tree(
+            "root-magic",
+            &[
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\end{document}\n"),
+                (
+                    "sections/ch1.tex",
+                    "% !TEX root = ../main.tex\n\\section{One}\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            detect_project_root(&tex_root.join("sections/ch1.tex")).as_deref(),
+            Some(tex_root.as_path())
+        );
+        std::fs::remove_dir_all(&tex_root).unwrap();
+
+        // 3. Parent main.tex includes the nested chapter without a magic comment or .git.
+        let parent_inc = tree(
+            "root-include",
+            &[
+                (
+                    "main.tex",
+                    "\\documentclass{book}\n\\begin{document}\n\\input{chapters/intro}\n\\end{document}\n",
+                ),
+                ("chapters/intro.tex", "\\chapter{Intro}\n"),
+            ],
+        );
+        assert_eq!(
+            detect_project_root(&parent_inc.join("chapters/intro.tex")).as_deref(),
+            Some(parent_inc.as_path())
+        );
+        std::fs::remove_dir_all(&parent_inc).unwrap();
+
+        // 4. Standalone file falls back to its own folder.
+        let solo = tree("root-solo", &[("notes.tex", "hello\n")]);
+        assert_eq!(
+            detect_project_root(&solo.join("notes.tex")).as_deref(),
+            Some(solo.as_path())
+        );
+        std::fs::remove_dir_all(&solo).unwrap();
     }
 }

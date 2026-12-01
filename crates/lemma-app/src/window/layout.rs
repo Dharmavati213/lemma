@@ -57,17 +57,30 @@ pub(super) fn build(app: &adw::Application) -> Layout {
     tabs.append(&find_slot);
     tabs.append(&tab_view);
     let open_button = gtk::Button::builder()
-        .label("_Open…")
+        .label("_Open File…")
         .use_underline(true)
         .action_name("app.open")
-        .halign(gtk::Align::Center)
         .css_classes(["pill", "suggested-action"])
         .build();
+    let folder_button = gtk::Button::builder()
+        .label("Open _Folder…")
+        .use_underline(true)
+        .action_name("win.open-folder")
+        .css_classes(["pill"])
+        .build();
+    let empty_actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .homogeneous(true)
+        .build();
+    empty_actions.append(&open_button);
+    empty_actions.append(&folder_button);
     let empty = adw::StatusPage::builder()
         .icon_name("text-editor-symbolic")
         .title("No Document Open")
-        .description("Open a LaTeX document with Ctrl+O")
-        .child(&open_button)
+        .description("Open a LaTeX file (Ctrl+O) or a project folder (Ctrl+Shift+O)")
+        .child(&empty_actions)
         .build();
     let editor_stack = gtk::Stack::builder()
         .hexpand(true)

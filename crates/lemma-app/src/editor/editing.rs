@@ -37,7 +37,7 @@
 //!
 //! Hooks: [`install`] once per window. Test API: [`toggle_comment_in`], [`style_in`].
 
-use super::envtools::indent_of;
+use super::envtools::{indent_of, line_bounds};
 use super::typing::Mode;
 use super::{Editor, TexView, completion};
 use crate::app::{self, ShortcutGroup};
@@ -55,6 +55,19 @@ const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("bold", "Bold", &["<Control>b"]),
     ("italic", "Italic", &["<Control>i"]),
     ("emphasize", "Emphasize", &[]),
+    ("monospace", "Monospace / Code", &["<Control><Alt>t"]),
+    ("underline", "Underline", &["<Control><Alt>u"]),
+    ("inline-math", "Inline Math", &["<Control><Shift>m"]),
+    ("display-math", "Display Math", &["<Control><Alt>m"]),
+    ("insert-fraction", "Insert Fraction", &["<Control><Alt>slash"]),
+    ("smart-quotes", "LaTeX Quotes", &["<Control><Alt>apostrophe"]),
+    (
+        "duplicate-line",
+        "Duplicate Line or Selection",
+        &["<Control><Shift>d"],
+    ),
+    ("move-line-up", "Move Line Up", &["<Alt>Up"]),
+    ("move-line-down", "Move Line Down", &["<Alt>Down"]),
 ];
 
 /// The actions whose default keys are Vim keys: disabled while Vim is on.
@@ -117,12 +130,14 @@ pub fn comment_edits(lines: &[(usize, &str)]) -> Vec<TextEdit> {
     edits
 }
 
-/// What Bold, Italic and Emphasize apply.
+/// What Bold, Italic, Emphasize, Monospace and Underline apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Bold,
     Italic,
     Emphasis,
+    Monospace,
+    Underline,
 }
 
 impl Style {
@@ -134,6 +149,9 @@ impl Style {
             (Self::Italic, false) => "\\textit",
             (Self::Emphasis, false) => "\\emph",
             (Self::Italic | Self::Emphasis, true) => "\\mathit",
+            (Self::Monospace, false) => "\\texttt",
+            (Self::Monospace, true) => "\\mathtt",
+            (Self::Underline, _) => "\\underline",
         }
     }
 }
@@ -254,6 +272,350 @@ pub fn style_edits(
     Ok((edits, start + open..end + open))
 }
 
+/// Checks the shared wrap guardrails: no unescaped backslash split and no comment mismatch.
+fn check_wrap_boundaries(before: &str, selected: &str) -> Result<(), &'static str> {
+    if ends_with_unescaped_backslash(before) || ends_with_unescaped_backslash(selected) {
+        return Err(SPLITS_COMMAND);
+    }
+    let last_line = match selected.rfind('\n') {
+        Some(at) => selected[at + 1..].to_owned(),
+        None => format!("{before}{selected}"),
+    };
+    match (has_comment(before), has_comment(&last_line)) {
+        (false, true) => Err(ENDS_IN_COMMENT),
+        (true, false) => Err(STARTS_IN_COMMENT),
+        _ => Ok(()),
+    }
+}
+
+/// Toggles inline math (`$…$`) around `selected`, or unwraps `\(…\)`; without a selection,
+/// inserts `$$` with the cursor between.
+pub fn inline_math_edits(
+    before: &str,
+    selected: &str,
+    after: &str,
+    start: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    let end = start + selected.len();
+    // Unwrap `$inner$` when selected (not `$$...$$` and not escaped).
+    if let Some(inner) = selected
+        .strip_prefix('$')
+        .and_then(|s| s.strip_suffix('$'))
+        && !selected.starts_with("$$")
+        && !ends_with_unescaped_backslash(before)
+        && !ends_with_unescaped_backslash(inner)
+    {
+        let edits = vec![
+            TextEdit::delete(end - 1..end),
+            TextEdit::delete(start..start + 1),
+        ];
+        return Ok((edits, start..start + inner.len()));
+    }
+    // Unwrap `\(inner\)` when selected.
+    if let Some(inner) = selected
+        .strip_prefix("\\(")
+        .and_then(|s| s.strip_suffix("\\)"))
+        && !ends_with_unescaped_backslash(before)
+        && !ends_with_unescaped_backslash(inner)
+    {
+        let edits = vec![
+            TextEdit::delete(end - 2..end),
+            TextEdit::delete(start..start + 2),
+        ];
+        return Ok((edits, start..start + inner.len()));
+    }
+    // Unwrap surrounding `$…$` (not `$$…$$` and not `\$`).
+    if let Some(head) = before.strip_suffix('$')
+        && !head.ends_with('$')
+        && !ends_with_unescaped_backslash(head)
+        && after.starts_with('$')
+        && !after.starts_with("$$")
+    {
+        let edits = vec![
+            TextEdit::delete(end..end + 1),
+            TextEdit::delete(start - 1..start),
+        ];
+        return Ok((edits, start - 1..end - 1));
+    }
+    // Unwrap surrounding `\(…\)`.
+    if let Some(head) = before.strip_suffix("\\(")
+        && !ends_with_unescaped_backslash(head)
+        && after.starts_with("\\)")
+    {
+        let edits = vec![
+            TextEdit::delete(end..end + 2),
+            TextEdit::delete(start - 2..start),
+        ];
+        return Ok((edits, start - 2..end - 2));
+    }
+    check_wrap_boundaries(before, selected)?;
+    if selected.is_empty() {
+        return Ok((vec![TextEdit::insert(start, "$$")], start + 1..start + 1));
+    }
+    let edits = vec![TextEdit::insert(end, "$"), TextEdit::insert(start, "$")];
+    Ok((edits, start + 1..end + 1))
+}
+
+/// Toggles display math (`\[ … \]`) around `start..end` in `text` (also unwraps `$$ … $$`).
+pub fn display_math_edits(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    let first_line = line_bounds(text, start);
+    let last_line = line_bounds(text, end);
+    let before = &text[first_line.start..start];
+    let selected = &text[start..end];
+    let after = &text[end..last_line.end];
+
+    // Unwrap selected `\[...\]` or `$$...$$`.
+    for (open, close) in [("\\[", "\\]"), ("$$", "$$")] {
+        if let Some(inner) = selected
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+            && !ends_with_unescaped_backslash(before)
+            && !ends_with_unescaped_backslash(inner)
+        {
+            let lead = if inner.starts_with("\r\n") {
+                2
+            } else if inner.starts_with('\n') {
+                1
+            } else {
+                0
+            };
+            let after_lead = &inner[lead..];
+            let trail = if let Some(nl) = after_lead.rfind('\n')
+                && after_lead[nl + 1..].trim().is_empty()
+            {
+                let cr = usize::from(after_lead[..nl].ends_with('\r'));
+                after_lead.len() - nl + cr
+            } else {
+                0
+            };
+            let close_del = end - close.len() - trail..end;
+            let open_del = start..start + open.len() + lead;
+            let new_len = selected.len() - open_del.len() - close_del.len();
+            let edits = vec![TextEdit::delete(close_del), TextEdit::delete(open_del)];
+            return Ok((edits, start..start + new_len));
+        }
+        // Unwrap surrounding `\[…\]` or `$$…$$` on the same line.
+        if let Some(head) = before.strip_suffix(open)
+            && !ends_with_unescaped_backslash(head)
+            && after.starts_with(close)
+        {
+            let edits = vec![
+                TextEdit::delete(end..end + close.len()),
+                TextEdit::delete(start - open.len()..start),
+            ];
+            return Ok((edits, start - open.len()..end - open.len()));
+        }
+    }
+    // Unwrap multiline surrounding `\[` on the previous line and `\]` on the next line.
+    if first_line.start > 0 && last_line.end < text.len() {
+        let prev_end = first_line.start - 1;
+        let prev_line = line_bounds(text, prev_end);
+        let next_start = last_line.end + 1;
+        let next_line = line_bounds(text, next_start);
+        let prev_trim = text[prev_line.clone()].trim();
+        let next_trim = text[next_line.clone()].trim();
+        if (prev_trim == "\\[" && next_trim == "\\]") || (prev_trim == "$$" && next_trim == "$$") {
+            let next_del = last_line.end..next_line.end;
+            let prev_del = prev_line.start..first_line.start;
+            let shift = prev_del.len();
+            let edits = vec![TextEdit::delete(next_del), TextEdit::delete(prev_del)];
+            return Ok((edits, start - shift..end - shift));
+        }
+    }
+
+    check_wrap_boundaries(before, selected)?;
+    let eol = if text[..first_line.end].ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let own_line = before.trim().is_empty() && after.trim().is_empty();
+    let indent = if own_line { indent_of(before) } else { "" };
+    if selected.is_empty() {
+        if own_line {
+            let inserted = format!("\\[{eol}{indent}  {eol}{indent}\\]");
+            let cursor = start + 2 + eol.len() + indent.len() + 2;
+            return Ok((vec![TextEdit::insert(start, inserted)], cursor..cursor));
+        }
+        return Ok((
+            vec![TextEdit::insert(start, "\\[\\]")],
+            start + 2..start + 2,
+        ));
+    }
+    if own_line || selected.contains('\n') {
+        let open_str = format!("\\[{eol}{indent}");
+        let close_str = format!("{eol}{indent}\\]");
+        let open_len = open_str.len();
+        let edits = vec![
+            TextEdit::insert(end, close_str),
+            TextEdit::insert(start, open_str),
+        ];
+        return Ok((edits, start + open_len..end + open_len));
+    }
+    let edits = vec![TextEdit::insert(end, "\\]"), TextEdit::insert(start, "\\[")];
+    Ok((edits, start + 2..end + 2))
+}
+
+/// Inserts `\frac{}{}` (cursor in numerator) or wraps `selected` as `\frac{selected}{}` (cursor
+/// in denominator).
+pub fn fraction_edits(
+    before: &str,
+    selected: &str,
+    start: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    if !balanced(selected) {
+        return Err(UNMATCHED);
+    }
+    check_wrap_boundaries(before, selected)?;
+    let end = start + selected.len();
+    if selected.is_empty() {
+        let cursor = start + "\\frac{".len();
+        return Ok((
+            vec![TextEdit::insert(start, "\\frac{}{}")],
+            cursor..cursor,
+        ));
+    }
+    let edits = vec![
+        TextEdit::insert(end, "}{}"),
+        TextEdit::insert(start, "\\frac{"),
+    ];
+    let denom = start + "\\frac{".len() + selected.len() + "}{".len();
+    Ok((edits, denom..denom))
+}
+
+/// Toggles LaTeX double quotes (`` ``…'' ``) around `selected`; without a selection, inserts
+/// `` ``'' `` with the cursor inside.
+pub fn smart_quotes_edits(
+    before: &str,
+    selected: &str,
+    after: &str,
+    start: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    let end = start + selected.len();
+    if let Some(inner) = selected
+        .strip_prefix("``")
+        .and_then(|s| s.strip_suffix("''"))
+    {
+        let edits = vec![
+            TextEdit::delete(end - 2..end),
+            TextEdit::delete(start..start + 2),
+        ];
+        return Ok((edits, start..start + inner.len()));
+    }
+    if before.ends_with("``") && after.starts_with("''") {
+        let edits = vec![
+            TextEdit::delete(end..end + 2),
+            TextEdit::delete(start - 2..start),
+        ];
+        return Ok((edits, start - 2..end - 2));
+    }
+    check_wrap_boundaries(before, selected)?;
+    if selected.is_empty() {
+        return Ok((vec![TextEdit::insert(start, "``''")], start + 2..start + 2));
+    }
+    let edits = vec![TextEdit::insert(end, "''"), TextEdit::insert(start, "``")];
+    Ok((edits, start + 2..end + 2))
+}
+
+/// Duplicates the selection (selecting the copy) or the current line below (cursor at the same
+/// column on the duplicated line).
+pub fn duplicate_edits(text: &str, start: usize, end: usize) -> (Vec<TextEdit>, Range<usize>) {
+    if start < end {
+        let copied = text[start..end].to_owned();
+        let len = copied.len();
+        return (vec![TextEdit::insert(end, copied)], end..end + len);
+    }
+    let line = line_bounds(text, start);
+    let crlf = text[..line.end].ends_with('\r');
+    let content_end = line.end - usize::from(crlf);
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let content = &text[line.start..content_end];
+    let col = start.min(content_end) - line.start;
+    let new_cursor = content_end + eol.len() + col;
+    (
+        vec![TextEdit::insert(content_end, format!("{eol}{content}"))],
+        new_cursor..new_cursor,
+    )
+}
+
+/// Moves the line (or lines) spanning `start..end` up (`up = true`) or down (`up = false`) by one
+/// line. Returns `None` when the block is already at the top or bottom of `text`.
+pub fn move_lines_edits(
+    text: &str,
+    start: usize,
+    end: usize,
+    up: bool,
+) -> Option<(Vec<TextEdit>, Range<usize>)> {
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let content_end = raw_end - usize::from(text[at..raw_end].ends_with('\r'));
+        lines.push((at, content_end));
+        if raw_end == text.len() {
+            break;
+        }
+        at = raw_end + 1;
+    }
+    let first = lines
+        .iter()
+        .rposition(|&(ls, _)| ls <= start)
+        .unwrap_or(0);
+    let mut last = lines.iter().rposition(|&(ls, _)| ls <= end).unwrap_or(first);
+    if last > first && end == lines[last].0 {
+        last -= 1;
+    }
+    let block_start = lines[first].0;
+    let block_content_end = lines[last].1;
+    if up {
+        if first == 0 {
+            return None;
+        }
+        let (prev_start, prev_content_end) = lines[first - 1];
+        let sep = &text[prev_content_end..block_start];
+        let replacement = format!(
+            "{}{sep}{}",
+            &text[block_start..block_content_end],
+            &text[prev_start..prev_content_end]
+        );
+        let shift = block_start - prev_start;
+        let new_start = start.saturating_sub(shift);
+        let new_end = end.saturating_sub(shift);
+        return Some((
+            vec![TextEdit {
+                range: prev_start..block_content_end,
+                text: replacement,
+            }],
+            new_start..new_end,
+        ));
+    }
+    if last + 1 >= lines.len() {
+        return None;
+    }
+    let (next_start, next_content_end) = lines[last + 1];
+    let sep = &text[block_content_end..next_start];
+    let replacement = format!(
+        "{}{sep}{}",
+        &text[next_start..next_content_end],
+        &text[block_start..block_content_end]
+    );
+    let shift = next_content_end - block_content_end;
+    let new_len = text.len();
+    let new_start = (start + shift).min(new_len);
+    let new_end = (end + shift).min(new_len);
+    Some((
+        vec![TextEdit {
+            range: block_start..next_content_end,
+            text: replacement,
+        }],
+        new_start..new_end,
+    ))
+}
+
 // ───────────── Commands ─────────────
 
 /// Adds the actions, their default accelerators and their palette descriptions, keeps Bold
@@ -359,6 +721,15 @@ fn run(state: &Rc<WindowState>, action: &str) {
         "bold" => style_in(&editor, Style::Bold),
         "italic" => style_in(&editor, Style::Italic),
         "emphasize" => style_in(&editor, Style::Emphasis),
+        "monospace" => style_in(&editor, Style::Monospace),
+        "underline" => style_in(&editor, Style::Underline),
+        "inline-math" => inline_math_in(&editor),
+        "display-math" => display_math_in(&editor),
+        "insert-fraction" => fraction_in(&editor),
+        "smart-quotes" => smart_quotes_in(&editor),
+        "duplicate-line" => duplicate_in(&editor),
+        "move-line-up" => move_lines_in(&editor, true),
+        "move-line-down" => move_lines_in(&editor, false),
         _ => Ok(()),
     };
     if let Err(message) = result {
@@ -505,12 +876,29 @@ pub fn toggle_comment_in(state: &WindowState, editor: &Editor) -> Result<(), Str
     Ok(())
 }
 
-/// `win.bold`, `win.italic` or `win.emphasize` (`style`) in `editor`.
-pub fn style_in(editor: &Editor, style: Style) -> Result<(), String> {
+fn apply_and_select(
+    editor: &Editor,
+    edits: &[TextEdit],
+    range: Range<usize>,
+    cursor_at_start: bool,
+) -> Result<(), String> {
     let doc = editor.document();
-    if !completion::is_latex(doc.path()) {
-        return Err("Bold, Italic and Emphasize work in LaTeX documents".into());
+    let buffer = editor.buffer();
+    apply(editor, edits)?;
+    if let (Some(from), Some(to)) = (doc.iter_at_byte(range.start), doc.iter_at_byte(range.end)) {
+        if cursor_at_start {
+            buffer.select_range(&from, &to);
+        } else {
+            buffer.select_range(&to, &from);
+        }
     }
+    editor.view().scroll_mark_onscreen(&buffer.get_insert());
+    Ok(())
+}
+
+/// Extracts `(before, selected, after, start, cursor_at_start)` around the current selection.
+fn selection_slices(editor: &Editor) -> (String, String, String, usize, bool) {
+    let doc = editor.document();
     let buffer = editor.buffer();
     let (a, b, cursor_at_start) = selection(editor);
     let start = doc.byte_offset(&a);
@@ -520,9 +908,19 @@ pub fn style_in(editor: &Editor, style: Style) -> Result<(), String> {
     if !line_end.ends_line() {
         line_end.forward_to_line_end();
     }
-    let before = buffer.slice(&line_start, &a, true);
-    let selected = buffer.slice(&a, &b, true);
-    let after = buffer.slice(&b, &line_end, true);
+    let before = buffer.slice(&line_start, &a, true).to_string();
+    let selected = buffer.slice(&a, &b, true).to_string();
+    let after = buffer.slice(&b, &line_end, true).to_string();
+    (before, selected, after, start, cursor_at_start)
+}
+
+/// `win.bold`, `win.italic`, `win.emphasize`, `win.monospace` or `win.underline` (`style`).
+pub fn style_in(editor: &Editor, style: Style) -> Result<(), String> {
+    let doc = editor.document();
+    if !completion::is_latex(doc.path()) {
+        return Err("Text formatting commands work in LaTeX documents".into());
+    }
+    let (before, selected, after, start, cursor_at_start) = selection_slices(editor);
     let (edits, range) = style_edits(
         style,
         mode_at(doc, start),
@@ -531,17 +929,69 @@ pub fn style_in(editor: &Editor, style: Style) -> Result<(), String> {
         &after,
         start,
     )?;
-    apply(editor, &edits)?;
-    if let (Some(from), Some(to)) = (doc.iter_at_byte(range.start), doc.iter_at_byte(range.end)) {
-        // The cursor stays at the end of the selection it was at.
-        if cursor_at_start {
-            buffer.select_range(&from, &to);
-        } else {
-            buffer.select_range(&to, &from);
-        }
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.inline-math` in `editor`.
+pub fn inline_math_in(editor: &Editor) -> Result<(), String> {
+    if !completion::is_latex(editor.document().path()) {
+        return Err("Inline Math works in LaTeX documents".into());
     }
-    editor.view().scroll_mark_onscreen(&buffer.get_insert());
-    Ok(())
+    let (before, selected, after, start, cursor_at_start) = selection_slices(editor);
+    let (edits, range) = inline_math_edits(&before, &selected, &after, start)?;
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.display-math` in `editor`.
+pub fn display_math_in(editor: &Editor) -> Result<(), String> {
+    let doc = editor.document();
+    if !completion::is_latex(doc.path()) {
+        return Err("Display Math works in LaTeX documents".into());
+    }
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    let (edits, range) = doc.with_text(|t| display_math_edits(t, start, end))?;
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.insert-fraction` in `editor`.
+pub fn fraction_in(editor: &Editor) -> Result<(), String> {
+    if !completion::is_latex(editor.document().path()) {
+        return Err("Insert Fraction works in LaTeX documents".into());
+    }
+    let (before, selected, _, start, _) = selection_slices(editor);
+    let (edits, range) = fraction_edits(&before, &selected, start)?;
+    apply_and_select(editor, &edits, range, false)
+}
+
+/// `win.smart-quotes` in `editor`.
+pub fn smart_quotes_in(editor: &Editor) -> Result<(), String> {
+    if !completion::is_latex(editor.document().path()) {
+        return Err("LaTeX Quotes works in LaTeX documents".into());
+    }
+    let (before, selected, after, start, cursor_at_start) = selection_slices(editor);
+    let (edits, range) = smart_quotes_edits(&before, &selected, &after, start)?;
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.duplicate-line` in `editor`.
+pub fn duplicate_in(editor: &Editor) -> Result<(), String> {
+    let doc = editor.document();
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    let (edits, range) = doc.with_text(|t| duplicate_edits(t, start, end));
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.move-line-up` / `win.move-line-down` in `editor`.
+pub fn move_lines_in(editor: &Editor, up: bool) -> Result<(), String> {
+    let doc = editor.document();
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    let Some((edits, range)) = doc.with_text(|t| move_lines_edits(t, start, end, up)) else {
+        return Ok(());
+    };
+    apply_and_select(editor, &edits, range, cursor_at_start)
 }
 
 #[cfg(test)]
@@ -767,5 +1217,122 @@ mod tests {
         assert!(!bibtex_backend("\\usepackage[backend=biber]{biblatex}"));
         assert!(!bibtex_backend("\\usepackage{biblatex}"));
         assert!(!bibtex_backend("% \\usepackage[backend=bibtex]{biblatex}"));
+    }
+
+    /// Runs a pure `(text, start, end) -> (edits, range)` function on `|`-marked text.
+    fn with_marks(
+        text: &str,
+        f: impl FnOnce(&str, usize, usize) -> Result<(Vec<TextEdit>, Range<usize>), &'static str>,
+    ) -> Result<String, &'static str> {
+        let marks: Vec<usize> = text.match_indices('|').map(|(i, _)| i).collect();
+        let (start, end) = match marks[..] {
+            [at] => (at, at),
+            [a, b] => (a, b - 1),
+            _ => panic!("one or two | in {text:?}"),
+        };
+        let plain = text.replace('|', "");
+        let (edits, range) = f(&plain, start, end)?;
+        let mut out = apply_all(&plain, &edits);
+        if range.is_empty() {
+            out.insert(range.start, '|');
+        } else {
+            out.insert(range.end, '|');
+            out.insert(range.start, '|');
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn monospace_and_underline_styles() {
+        assert_eq!(styled(Style::Monospace, "a |code| b").as_deref(), Ok("a \\texttt{|code|} b"));
+        assert_eq!(styled(Style::Monospace, "$|x|$").as_deref(), Ok("$\\mathtt{|x|}$"));
+        assert_eq!(styled(Style::Monospace, "a \\texttt{|code|} b").as_deref(), Ok("a |code| b"));
+        assert_eq!(styled(Style::Underline, "a |word| b").as_deref(), Ok("a \\underline{|word|} b"));
+        assert_eq!(styled(Style::Underline, "|\\underline{word}|").as_deref(), Ok("|word|"));
+    }
+
+    #[test]
+    fn inline_and_display_math_toggle() {
+        let run_inline = |s: &str| {
+            with_marks(s, |plain, start, end| {
+                let ls = plain[..start].rfind('\n').map_or(0, |i| i + 1);
+                let le = plain[end..].find('\n').map_or(plain.len(), |i| end + i);
+                inline_math_edits(&plain[ls..start], &plain[start..end], &plain[end..le], start)
+            })
+        };
+        assert_eq!(run_inline("let |x + 1| be").as_deref(), Ok("let $|x + 1|$ be"));
+        assert_eq!(run_inline("let $|x + 1|$ be").as_deref(), Ok("let |x + 1| be"));
+        assert_eq!(run_inline("let |$x + 1$| be").as_deref(), Ok("let |x + 1| be"));
+        assert_eq!(run_inline("let \\(|x|\\) be").as_deref(), Ok("let |x| be"));
+        assert_eq!(run_inline("a |b").as_deref(), Ok("a $|$b"));
+        assert_eq!(run_inline("a $|$b").as_deref(), Ok("a |b"));
+
+        let run_display = |s: &str| with_marks(s, display_math_edits);
+        assert_eq!(
+            run_display("  |x = 1|").as_deref(),
+            Ok("  \\[\n  |x = 1|\n  \\]")
+        );
+        assert_eq!(
+            run_display("  \\[\n  |x = 1|\n  \\]").as_deref(),
+            Ok("  |x = 1|")
+        );
+        assert_eq!(
+            run_display("a |x| b").as_deref(),
+            Ok("a \\[|x|\\] b")
+        );
+        assert_eq!(
+            run_display("a \\[|x|\\] b").as_deref(),
+            Ok("a |x| b")
+        );
+        assert_eq!(
+            run_display("  |").as_deref(),
+            Ok("  \\[\n    |\n  \\]")
+        );
+    }
+
+    #[test]
+    fn fraction_and_smart_quotes() {
+        let run_frac = |s: &str| {
+            with_marks(s, |plain, start, end| {
+                let ls = plain[..start].rfind('\n').map_or(0, |i| i + 1);
+                fraction_edits(&plain[ls..start], &plain[start..end], start)
+            })
+        };
+        assert_eq!(run_frac("$|$").as_deref(), Ok("$\\frac{|}{}$"));
+        assert_eq!(run_frac("$|a+b|$").as_deref(), Ok("$\\frac{a+b}{|}$"));
+
+        let run_quotes = |s: &str| {
+            with_marks(s, |plain, start, end| {
+                let ls = plain[..start].rfind('\n').map_or(0, |i| i + 1);
+                let le = plain[end..].find('\n').map_or(plain.len(), |i| end + i);
+                smart_quotes_edits(&plain[ls..start], &plain[start..end], &plain[end..le], start)
+            })
+        };
+        assert_eq!(run_quotes("say |hello| now").as_deref(), Ok("say ``|hello|'' now"));
+        assert_eq!(run_quotes("say ``|hello|'' now").as_deref(), Ok("say |hello| now"));
+        assert_eq!(run_quotes("a |b").as_deref(), Ok("a ``|''b"));
+    }
+
+    #[test]
+    fn duplicate_and_move_lines() {
+        let run_dup = |s: &str| {
+            with_marks(s, |plain, start, end| Ok(duplicate_edits(plain, start, end)))
+        };
+        assert_eq!(run_dup("one\ntw|o\nthree").as_deref(), Ok("one\ntwo\ntw|o\nthree"));
+        assert_eq!(run_dup("a |word| b").as_deref(), Ok("a word|word| b"));
+
+        let run_move = |s: &str, up: bool| {
+            with_marks(s, |plain, start, end| {
+                move_lines_edits(plain, start, end, up).ok_or("edge")
+            })
+        };
+        assert_eq!(run_move("one\ntw|o\nthree", true).as_deref(), Ok("tw|o\none\nthree"));
+        assert_eq!(run_move("one\ntw|o\nthree", false).as_deref(), Ok("one\nthree\ntw|o"));
+        assert_eq!(run_move("on|e\ntwo", true), Err("edge"));
+        assert_eq!(run_move("one\ntw|o", false), Err("edge"));
+        assert_eq!(
+            run_move("a\n|b\nc|\nd", true).as_deref(),
+            Ok("|b\nc|\na\nd")
+        );
     }
 }

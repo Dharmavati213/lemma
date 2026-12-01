@@ -42,9 +42,9 @@ pub fn set_launcher(launcher: Option<Launcher>) {
     LAUNCHER.with_borrow_mut(|l| *l = launcher);
 }
 
-/// Opens `main` in a new Lemma window: a new `lemma` process (Lemma is one window per
-/// process), rooted at its folder.
-fn launch(main: &Path) -> Result<(), String> {
+/// Opens `main` (a file or a project folder) in a new Lemma window: a new `lemma` process
+/// (Lemma is one window per process), rooted at its folder.
+pub(crate) fn launch(main: &Path) -> Result<(), String> {
     if let Some(result) = LAUNCHER.with_borrow(|l| l.as_ref().map(|f| f(main))) {
         return result;
     }

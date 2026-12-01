@@ -47,6 +47,11 @@ const ACTIONS: &[(&str, &str, &[&str])] = &[
         &["<Control><Shift>e"],
     ),
     (
+        "wrap-environment",
+        "Wrap in Environment…",
+        &["<Control><Alt>e"],
+    ),
+    (
         "toggle-environment-star",
         "Toggle Environment Star",
         &["<Control>asterisk"],
@@ -263,6 +268,112 @@ fn whole_line(text: &str, line: Range<usize>) -> Range<usize> {
     }
 }
 
+/// The edits that wrap `start..end` (or the cursor's line when empty) in `\begin{name}…\end{name}`
+/// and the byte offset where the cursor should land afterwards.
+pub fn wrap_edits(text: &str, start: usize, end: usize, name: &str) -> (Vec<TextEdit>, usize) {
+    let first = line_bounds(text, start);
+    let crlf = text[..first.end].ends_with('\r');
+    let eol = if crlf { "\r\n" } else { "\n" };
+
+    // Blank line with no selection: insert an empty environment and place the cursor inside.
+    if start == end {
+        let content_end = first.end - usize::from(crlf);
+        let line = &text[first.start..content_end];
+        let base = indent_of(line);
+        let step = if base.starts_with('\t') { "\t" } else { "  " };
+        if line.trim().is_empty() {
+            let body_prefix = format!("{base}\\begin{{{name}}}{eol}{base}{step}");
+            let cursor = first.start + body_prefix.len();
+            let inserted = format!("{body_prefix}{eol}{base}\\end{{{name}}}");
+            return (
+                vec![TextEdit {
+                    range: first.start..content_end,
+                    text: inserted,
+                }],
+                cursor,
+            );
+        }
+        let body_prefix = format!("{base}\\begin{{{name}}}{eol}{step}");
+        let inserted = format!("{body_prefix}{line}{eol}{base}\\end{{{name}}}");
+        let cursor = first.start + body_prefix.len() + line.len();
+        return (
+            vec![TextEdit {
+                range: first.start..content_end,
+                text: inserted,
+            }],
+            cursor,
+        );
+    }
+
+    // Non-empty selection: check whether it spans whole lines (ignoring leading/trailing spaces).
+    let mut adj_end = end;
+    if adj_end > start && text.as_bytes()[adj_end - 1] == b'\n' {
+        adj_end -= 1;
+        if adj_end > start && text.as_bytes()[adj_end - 1] == b'\r' {
+            adj_end -= 1;
+        }
+    }
+    let last = line_bounds(text, adj_end);
+    let last_crlf = text[..last.end].ends_with('\r');
+    let last_content_end = last.end - usize::from(last_crlf);
+    let before_sel = &text[first.start..start];
+    let after_sel = &text[adj_end..last_content_end];
+
+    if !before_sel.trim().is_empty() || !after_sel.trim().is_empty() {
+        let base = indent_of(&text[first.start..first.end]);
+        let step = if base.starts_with('\t') { "\t" } else { "  " };
+        let selected = &text[start..end];
+        let body_prefix = format!("\\begin{{{name}}}{eol}{base}{step}");
+        let inserted = format!("{body_prefix}{selected}{eol}{base}\\end{{{name}}}");
+        let cursor = start + body_prefix.len() + selected.len();
+        return (
+            vec![TextEdit {
+                range: start..end,
+                text: inserted,
+            }],
+            cursor,
+        );
+    }
+
+    let block = &text[first.start..last_content_end];
+    let base = block
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| indent_of(l.trim_end_matches('\r')))
+        .min_by_key(|i| i.len())
+        .unwrap_or("");
+    let step = if base.starts_with('\t') { "\t" } else { "  " };
+    let mut indented = String::with_capacity(block.len() + 64);
+    indented.push_str(base);
+    indented.push_str("\\begin{");
+    indented.push_str(name);
+    indented.push('}');
+    indented.push_str(eol);
+    let body_start = first.start + indented.len();
+    for (i, raw_line) in block.split('\n').enumerate() {
+        if i > 0 {
+            indented.push_str(eol);
+        }
+        let line = raw_line.trim_end_matches('\r');
+        if !line.trim().is_empty() {
+            indented.push_str(step);
+        }
+        indented.push_str(line);
+    }
+    indented.push_str(eol);
+    indented.push_str(base);
+    indented.push_str("\\end{");
+    indented.push_str(name);
+    indented.push('}');
+    (
+        vec![TextEdit {
+            range: first.start..last_content_end,
+            text: indented,
+        }],
+        body_start,
+    )
+}
+
 // ───────────── Commands ─────────────
 
 /// Adds the actions, their default accelerators and their palette descriptions.
@@ -300,6 +411,10 @@ fn run(state: &Rc<WindowState>, action: &str) {
     let result = match action {
         "change-environment" => {
             open_prompt(state, &editor);
+            Ok(())
+        }
+        "wrap-environment" => {
+            open_wrap_prompt(state, &editor);
             Ok(())
         }
         "toggle-environment-star" => toggle_star_in(&editor),
@@ -358,6 +473,29 @@ pub fn delete_environment_in(editor: &Editor) -> Result<(), String> {
         .document()
         .with_text(|text| delete_edits(text, &span));
     apply(editor, &edits)
+}
+
+/// Wraps the current selection (or line) of `editor` in `\begin{name}…\end{name}`.
+pub fn wrap_environment_in(editor: &Editor, name: &str) -> Result<(), String> {
+    if !super::completion::is_latex(editor.document().path()) {
+        return Err("Wrap in Environment works in LaTeX documents".into());
+    }
+    if let Some(problem) = name_problem(name) {
+        return Err(problem.to_owned());
+    }
+    let doc = editor.document();
+    let buffer = editor.buffer();
+    let (start, end) = match buffer.selection_bounds() {
+        Some((a, b)) => (doc.byte_offset(&a), doc.byte_offset(&b)),
+        None => {
+            let at = editor.cursor_offset();
+            (at, at)
+        }
+    };
+    let (edits, cursor) = doc.with_text(|text| wrap_edits(text, start, end, name));
+    apply(editor, &edits)?;
+    editor.place_cursor_at(cursor);
+    Ok(())
 }
 
 // ───────────── The Change Environment popover ─────────────
@@ -460,6 +598,93 @@ fn open_prompt(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         let popover = popover.clone();
         let weak_view = weak_view.clone();
         // Unparented after the close finishes; refocus the editor.
+        glib::idle_add_local_once(move || {
+            PROMPT.with_borrow_mut(|p| {
+                if p.as_ref().is_some_and(|p| p.popover == popover) {
+                    *p = None;
+                }
+            });
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+            if let Some(view) = weak_view.upgrade() {
+                view.grab_focus();
+            }
+        });
+    });
+    PROMPT.set(Some(Prompt {
+        editor: Rc::downgrade(editor),
+        popover: popover.clone(),
+        entry: entry.clone(),
+    }));
+    popover.popup();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+fn open_wrap_prompt(state: &Rc<WindowState>, editor: &Rc<Editor>) {
+    close_prompt();
+    if !super::completion::is_latex(editor.document().path()) {
+        state.toast("Wrap in Environment works in LaTeX documents");
+        return;
+    }
+    let heading = gtk::Label::builder()
+        .label("Wrap in Environment")
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    let entry = gtk::Entry::builder()
+        .text("equation")
+        .placeholder_text("equation, align, itemize…")
+        .width_chars(24)
+        .build();
+    entry.update_property(&[gtk::accessible::Property::Label("Environment name")]);
+    let hint = gtk::Label::builder()
+        .label("Enter wraps selection in \\begin and \\end · Esc cancels")
+        .xalign(0.0)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.append(&heading);
+    content.append(&entry);
+    content.append(&hint);
+    let popover = gtk::Popover::builder()
+        .child(&content)
+        .position(gtk::PositionType::Bottom)
+        .autohide(true)
+        .build();
+    popover.add_css_class("lemma-change-env");
+    let view = editor.view();
+    view.adopt_popover(&popover);
+    let at = editor.cursor_offset();
+    if let Some(rect) = editor.range_rect(at..at, at) {
+        let x = rect.x().clamp(0, (view.width() - 1).max(0));
+        let y = rect.y().clamp(0, (view.height() - 1).max(0));
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
+            x,
+            y,
+            rect.width().max(1),
+            rect.height().max(1),
+        )));
+    }
+    let (weak_state, weak_editor) = (Rc::downgrade(state), Rc::downgrade(editor));
+    entry.connect_activate(move |entry| {
+        let (Some(state), Some(editor)) = (weak_state.upgrade(), weak_editor.upgrade()) else {
+            return;
+        };
+        let name = entry.text();
+        match wrap_environment_in(&editor, name.trim()) {
+            Ok(()) => {
+                close_prompt();
+                editor.view().grab_focus();
+            }
+            Err(message) => state.toast(&message),
+        }
+    });
+    let weak_view = view.downgrade();
+    popover.connect_closed(move |popover| {
+        let popover = popover.clone();
+        let weak_view = weak_view.clone();
         glib::idle_add_local_once(move || {
             PROMPT.with_borrow_mut(|p| {
                 if p.as_ref().is_some_and(|p| p.popover == popover) {
@@ -944,5 +1169,31 @@ mod tests {
         assert_eq!(arguments_len(" {a{b}c}", false), 8);
         assert_eq!(arguments_len("{unclosed", false), 0);
         assert_eq!(arguments_len("x", false), 0);
+    }
+
+    #[test]
+    fn wrap_environment_tables() {
+        // Blank indented line: inserts empty environment with cursor inside.
+        let text = "  \n";
+        let (edits, cursor) = wrap_edits(text, 2, 2, "equation");
+        let out = apply_all(text, &edits);
+        assert_eq!(out, "  \\begin{equation}\n    \n  \\end{equation}\n");
+        assert_eq!(&out[cursor..cursor + 1], "\n");
+
+        // Multi-line selection: indents body lines and preserves base indent.
+        let text = "  a = 1\n  b = 2\n";
+        let (edits, _) = wrap_edits(text, 0, text.len(), "align");
+        assert_eq!(
+            apply_all(text, &edits),
+            "  \\begin{align}\n    a = 1\n    b = 2\n  \\end{align}\n"
+        );
+
+        // Single non-blank line with cursor (no selection).
+        let text = "x + y\n";
+        let (edits, _) = wrap_edits(text, 2, 2, "equation*");
+        assert_eq!(
+            apply_all(text, &edits),
+            "\\begin{equation*}\n  x + y\n\\end{equation*}\n"
+        );
     }
 }

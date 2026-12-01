@@ -255,3 +255,7 @@ harness = false
 [[test]]
 name = "gtk_improve_editor"
 harness = false
+
+[[test]]
+name = "gtk_qol_improvements"
+harness = false

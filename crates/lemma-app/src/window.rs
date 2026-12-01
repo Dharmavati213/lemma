@@ -237,6 +237,8 @@ pub struct WindowState {
     /// Saves the session [`SessionTiming::debounce`] after the last change.
     session_timer: RefCell<Option<glib::SourceId>>,
     session: SessionTiming,
+    /// Recently closed file paths (most recent last, capped at 20) for Reopen Closed Tab.
+    closed_tabs: RefCell<Vec<PathBuf>>,
 }
 
 /// When the session is saved (see [`WindowState::session_changed`]).
@@ -414,6 +416,7 @@ impl WindowState {
                 autosave: Cell::new(None),
                 debounce: Cell::new(SESSION_DEBOUNCE),
             },
+            closed_tabs: RefCell::new(Vec::new()),
         });
         state.install_actions();
         state.install_m3_actions();
@@ -463,8 +466,10 @@ impl WindowState {
         crate::bibimport::install(self);
         crate::autosave::install(self);
         crate::recovery::install(self);
-        // Editing commands (Toggle Comment, Bold, Italic, Emphasize).
+        // Editing commands (Toggle Comment, Bold, Italic, Emphasize, Math, etc.).
         crate::editor::editing::install(self);
+        // Project folder navigation (Open Folder, Recent Projects, Switch Project).
+        crate::projects::install(self);
     }
 
     /// The M3 per-editor hooks, after the M2 ones: the hover and goto registries first, so the
@@ -504,22 +509,112 @@ impl WindowState {
 
     // ----- documents and editors -----
 
-    /// Keeps the project root where it is: the user chose it (`lemma DIR`), so the first
-    /// document opened does not move it (see [`WindowState::open_file`]).
+    /// Keeps the project root where it is: the user chose it (`lemma DIR`), so opening a document
+    /// inside it does not move it (see [`WindowState::open_file`]).
     pub fn pin_root(&self) {
         self.root_pinned.set(true);
     }
 
+    /// Allows opening a document in an empty window to move the project root again.
+    pub fn unpin_root(&self) {
+        self.root_pinned.set(false);
+    }
+
+    /// Switches the window's project root to `root`, refreshing the UI and firing all
+    /// `root_hooks` (local history, review persistence, file watcher, outline, completion,
+    /// labels, and the agent bridge) if the path changed. Returns `true` when it moved.
+    pub fn switch_project_root(self: &Rc<Self>, root: lemma_core::ProjectRoot) -> bool {
+        let moved = root.path() != self.workspace.root().path();
+        self.workspace.set_root(root);
+        if moved {
+            self.refresh_status();
+            for f in self.root_hooks.snapshot() {
+                f(self);
+            }
+        }
+        moved
+    }
+
     /// Whether [`WindowState::open_file`] of `path` leaves it inside the project root: it lies
-    /// under the root, or it is the first document and moves the root to its directory.
+    /// under the root, or the workspace is empty (so opening it moves the root to its project).
     pub fn opens_inside_root(&self, path: &Path) -> bool {
-        normalize(path).starts_with(self.workspace.root().path())
-            || (!self.root_pinned.get() && self.workspace.is_empty())
+        normalize(path).starts_with(self.workspace.root().path()) || self.workspace.is_empty()
+    }
+
+    /// Interactive file open (Open dialog, New File dialog, macOS Finder): keeps the file inside
+    /// an active project so the agent can always edit it.
+    ///
+    /// - If `path` is inside the current project root or the workspace is empty, opens it in this
+    ///   window (moving the root to the file's detected project root if empty).
+    /// - If `path`'s detected project root is an ancestor of the current root (e.g. you opened
+    ///   `chapters/intro.tex` and now open `main.tex` in the parent folder), expands the window's
+    ///   project root upward in place so all tabs stay in the same project.
+    /// - Otherwise (`path` belongs to another project while this window has tabs open), launches
+    ///   a new Lemma window rooted at `path`'s project, falling back to opening here with a
+    ///   one-click switch toast if launching fails.
+    pub async fn open_user_file(
+        self: &Rc<Self>,
+        path: &Path,
+    ) -> Result<Option<Rc<Editor>>, String> {
+        let normalized = normalize(path);
+        let current_root = self.workspace.root().path().to_path_buf();
+        if normalized.starts_with(&current_root) {
+            return self.open_file(path).await.map(Some);
+        }
+        if self.workspace.is_empty() {
+            // An interactive open on an empty window always follows the chosen file's project,
+            // even if a previous session had pinned the old project root.
+            self.unpin_root();
+            return self.open_file(path).await.map(Some);
+        }
+        let detected = crate::workspace::detect_project_root(&normalized)
+            .or_else(|| normalized.parent().map(Path::to_path_buf));
+        if let Some(dir) = detected.as_ref()
+            && current_root.starts_with(dir)
+            && let Ok(root) = lemma_core::ProjectRoot::new(dir)
+        {
+            self.unpin_root();
+            if self.switch_project_root(root) {
+                self.toast(&format!(
+                    "Project folder expanded to {}",
+                    self.root_display()
+                ));
+            }
+            return self.open_file(path).await.map(Some);
+        }
+        if !self.scripted && crate::templates::launch(&normalized).is_ok() {
+            let name = normalized
+                .file_name()
+                .map_or_else(|| normalized.display().to_string(), |n| n.to_string_lossy().into_owned());
+            self.toast(&format!("Opening “{name}” in a new window"));
+            return Ok(None);
+        }
+        let editor = self.open_file(path).await?;
+        self.offer_switch_project_for_file(&normalized);
+        Ok(Some(editor))
+    }
+
+    /// Shows a toast noting that `path` lies outside the current project root, with a one-click
+    /// button to switch the window's project root to it so the agent can edit it.
+    pub(crate) fn offer_switch_project_for_file(&self, path: &Path) {
+        let name = path
+            .file_name()
+            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let toast = adw::Toast::builder()
+            .title(format!(
+                "“{name}” is outside the current project folder — the agent cannot edit it here"
+            ))
+            .use_markup(false)
+            .button_label("_Switch Project Here")
+            .action_name("win.switch-project-to-file")
+            .timeout(10)
+            .build();
+        self.toasts.add_toast(toast);
     }
 
     /// Opens `path` (loading it if needed) in a tab and selects it. The first document of an
-    /// empty workspace moves the project root to its directory (unless that is `/`, or the root
-    /// is pinned, see [`WindowState::pin_root`]).
+    /// empty workspace moves the project root to its detected project directory (unless that is
+    /// `/`, or the root is pinned and the file lies inside it, see [`WindowState::pin_root`]).
     pub async fn open_file(self: &Rc<Self>, path: &Path) -> Result<Rc<Editor>, String> {
         let doc = self.open_document(path).await?;
         self.show_document(&doc)
@@ -568,20 +663,14 @@ impl WindowState {
                 ));
             }
         }
-        if !self.root_pinned.get()
-            && self.workspace.is_empty()
-            && let Some(dir) = normalized.parent()
-            && dir.parent().is_some()
-            && let Ok(root) = lemma_core::ProjectRoot::new(dir)
+        let outside_root = !normalized.starts_with(self.workspace.root().path());
+        if self.workspace.is_empty()
+            && !self.root_pinned.get()
+            && outside_root
+            && let Some(dir) = crate::workspace::detect_project_root(&normalized)
+            && let Ok(root) = lemma_core::ProjectRoot::new(&dir)
         {
-            let moved = root.path() != self.workspace.root().path();
-            self.workspace.set_root(root);
-            if moved {
-                self.refresh_status();
-                for f in self.root_hooks.snapshot() {
-                    f(self);
-                }
-            }
+            self.switch_project_root(root);
         }
         self.workspace.open(path).await
     }
@@ -615,7 +704,7 @@ impl WindowState {
         let page = self.tab_view.append(editor.widget());
         // The tooltip is Pango markup ('&' in "Smith & Jones" would make it invalid).
         page.set_tooltip(&glib::markup_escape_text(&doc.path().display().to_string()));
-        self.update_tab_title(&editor);
+        self.refresh_tab_titles();
         self.connect_editor(&editor);
         // Highlighting first: tags created later (review, diagnostics) take precedence.
         highlight::attach(self, &editor);
@@ -747,17 +836,90 @@ impl WindowState {
         });
     }
 
-    fn update_tab_title(&self, editor: &Editor) {
-        let Some(page) = self.page_of(editor) else {
+    fn update_tab_title(&self, _editor: &Editor) {
+        self.refresh_tab_titles();
+    }
+
+    /// Updates every open tab's title, disambiguating duplicate basenames with their parent
+    /// folder names (e.g. `ch1/sec.tex` vs `ch2/sec.tex`) while keeping unique basenames short.
+    fn refresh_tab_titles(&self) {
+        let editors = self.editors.borrow();
+        let paths: Vec<&Path> = editors.iter().map(|e| e.document().path()).collect();
+        let names = disambiguated_tab_names(&paths);
+        for (editor, name) in editors.iter().zip(names) {
+            let Some(page) = self.page_of(editor) else {
+                continue;
+            };
+            let title = if editor.document().is_dirty() {
+                format!("• {name}")
+            } else {
+                name
+            };
+            page.set_title(&title);
+        }
+    }
+
+    /// Switches to the next (`forward = true`) or previous (`forward = false`) tab, wrapping
+    /// around.
+    pub fn step_tab(&self, forward: bool) {
+        let n = self.tab_view.n_pages();
+        if n <= 1 {
+            return;
+        }
+        let Some(selected) = self.tab_view.selected_page() else {
             return;
         };
-        let doc = editor.document();
-        let title = if doc.is_dirty() {
-            format!("• {}", doc.display_name())
+        let pos = self.tab_view.page_position(&selected);
+        let next = if forward {
+            (pos + 1) % n
         } else {
-            doc.display_name()
+            (pos + n - 1) % n
         };
-        page.set_title(&title);
+        let page = self.tab_view.nth_page(next);
+        self.tab_view.set_selected_page(&page);
+        if let Some(editor) = self.active_editor() {
+            editor.view().grab_focus();
+        }
+    }
+
+    /// Closes every open tab other than the active one (prompting for unsaved changes as usual).
+    pub fn close_other_tabs(&self) {
+        let Some(selected) = self.tab_view.selected_page() else {
+            return;
+        };
+        let others: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
+            .map(|i| self.tab_view.nth_page(i))
+            .filter(|p| p != &selected)
+            .collect();
+        for page in others {
+            self.tab_view.close_page(&page);
+        }
+    }
+
+    /// Reopens the most recently closed tab whose file still exists and is not already open.
+    pub fn reopen_closed_tab(self: &Rc<Self>) {
+        let next = {
+            let mut stack = self.closed_tabs.borrow_mut();
+            let mut chosen = None;
+            while let Some(path) = stack.pop() {
+                let already_open = self.editors.borrow().iter().any(|e| e.document().path() == path);
+                if !already_open && path.is_file() {
+                    chosen = Some(path);
+                    break;
+                }
+            }
+            chosen
+        };
+        let Some(path) = next else {
+            self.toast("No recently closed tab");
+            return;
+        };
+        let state = self.clone();
+        glib::spawn_future_local(async move {
+            if let Err(e) = state.open_file(&path).await {
+                state.toast(&e);
+            }
+        });
     }
 
     fn is_active(&self, editor: &Rc<Editor>) -> bool {
@@ -774,6 +936,16 @@ impl WindowState {
             index.map(|i| editors.remove(i))
         };
         if let Some(editor) = editor {
+            let closed_path = editor.document().path().to_path_buf();
+            {
+                let mut stack = self.closed_tabs.borrow_mut();
+                stack.retain(|p| p != &closed_path);
+                stack.push(closed_path);
+                if stack.len() > 20 {
+                    let excess = stack.len() - 20;
+                    stack.drain(0..excess);
+                }
+            }
             find_bar::detach(self, &editor);
             agent::inline::detach(self, &editor);
             self.detach_m3(&editor);
@@ -800,6 +972,7 @@ impl WindowState {
             editor.tab_closed();
             self.trim_heap_soon();
         }
+        self.refresh_tab_titles();
         self.refresh_status();
     }
 
@@ -1405,7 +1578,7 @@ impl WindowState {
         let path = self.workspace.root().path().join(path);
         let state = self.clone();
         glib::spawn_future_local(async move {
-            if let Err(e) = state.open_file(&path).await {
+            if let Err(e) = state.open_user_file(&path).await {
                 state.toast(&e);
             }
         });
@@ -1752,6 +1925,10 @@ impl WindowState {
                 s.tab_view.close_page(&page);
             }
         });
+        simple("close-other-tabs", |s| s.close_other_tabs());
+        simple("reopen-closed-tab", |s| s.reopen_closed_tab());
+        simple("next-tab", |s| s.step_tab(true));
+        simple("prev-tab", |s| s.step_tab(false));
         simple("build", |s| s.request_build(Reason::Manual));
 
         let vim = gio::SimpleAction::new_stateful("toggle-vim", None, &self.vim_enabled().into());
@@ -2432,4 +2609,88 @@ pub fn size_overridden() -> bool {
 /// True when GTK draws offscreen (Broadway, as every test and scripted snapshot does).
 fn offscreen() -> bool {
     gtk::gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkBroadwayDisplay")
+}
+
+/// Computes short display labels for open tabs. A tab whose basename is unique shows just its
+/// file name (`main.tex`); tabs that share a basename include as many parent path components as
+/// needed to tell them apart (`ch1/sec.tex`, `ch2/sec.tex`).
+pub fn disambiguated_tab_names(paths: &[&Path]) -> Vec<String> {
+    let components: Vec<Vec<String>> = paths
+        .iter()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let label_at = |i: usize, depth: usize| -> String {
+        let comps = &components[i];
+        if comps.is_empty() {
+            return paths[i].display().to_string();
+        }
+        let take = depth.min(comps.len());
+        comps[comps.len() - take..].join("/")
+    };
+    let mut depths = vec![1usize; paths.len()];
+    for _ in 0..4 {
+        let mut counts: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, &depth) in depths.iter().enumerate() {
+            counts.entry(label_at(i, depth)).or_default().push(i);
+        }
+        let mut changed = false;
+        for group in counts.into_values() {
+            if group.len() <= 1 {
+                continue;
+            }
+            for i in group {
+                if depths[i] < components[i].len() {
+                    depths[i] += 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..paths.len()).map(|i| label_at(i, depths[i])).collect()
+}
+
+#[cfg(test)]
+mod tab_name_tests {
+    use super::*;
+
+    #[test]
+    fn unique_basenames_stay_short() {
+        let paths = [Path::new("/proj/main.tex"), Path::new("/proj/ch1/intro.tex")];
+        assert_eq!(disambiguated_tab_names(&paths), vec!["main.tex", "intro.tex"]);
+    }
+
+    #[test]
+    fn duplicate_basenames_show_distinguishing_parents() {
+        let paths = [
+            Path::new("/proj/ch1/sec.tex"),
+            Path::new("/proj/ch2/sec.tex"),
+            Path::new("/proj/main.tex"),
+        ];
+        assert_eq!(
+            disambiguated_tab_names(&paths),
+            vec!["ch1/sec.tex", "ch2/sec.tex", "main.tex"]
+        );
+    }
+
+    #[test]
+    fn deeply_duplicate_basenames_walk_up_until_distinct() {
+        let paths = [
+            Path::new("/proj/part1/sub/notes.tex"),
+            Path::new("/proj/part2/sub/notes.tex"),
+        ];
+        assert_eq!(
+            disambiguated_tab_names(&paths),
+            vec!["part1/sub/notes.tex", "part2/sub/notes.tex"]
+        );
+    }
 }

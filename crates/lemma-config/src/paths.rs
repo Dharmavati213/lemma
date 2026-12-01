@@ -120,6 +120,11 @@ impl Paths {
         self.state_dir.join("projects.toml")
     }
 
+    /// `state_dir/recent_projects.json` (recently opened project folders).
+    pub fn recent_projects_file(&self) -> PathBuf {
+        self.state_dir.join("recent_projects.json")
+    }
+
     /// `state_dir/review/` (persisted agent-edit reviews).
     pub fn review_dir(&self) -> PathBuf {
         self.state_dir.join("review")

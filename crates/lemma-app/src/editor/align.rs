@@ -78,10 +78,17 @@ pub const TABLE_FAMILY: &[&str] = &[
     "smallmatrix",
 ];
 
+/// List environments where Insert Row Below inserts a new `\item ` line.
+pub const LIST_FAMILY: &[&str] = &["itemize", "enumerate", "description"];
+
 /// The actions (without `win.`), their labels and default accelerators.
 const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("align-columns", "Align Columns", &["<Control><Shift>a"]),
-    ("insert-row-below", "Insert Row Below", &[]),
+    (
+        "insert-row-below",
+        "Insert Row / Item Below",
+        &["<Control><Shift>Return"],
+    ),
     ("add-column", "Add Column", &[]),
 ];
 
@@ -510,7 +517,13 @@ pub fn install(state: &Rc<WindowState>) {
         state.window.add_action(&action);
         app::describe_action(&format!("win.{name}"), label, ShortcutGroup::Editing, None);
     }
-    app::set_default_accels(state, &[("win.align-columns", ACTIONS[0].2)]);
+    app::set_default_accels(
+        state,
+        &[
+            ("win.align-columns", ACTIONS[0].2),
+            ("win.insert-row-below", ACTIONS[1].2),
+        ],
+    );
 }
 
 /// The innermost environment of `family` around `editor`'s cursor.
@@ -523,6 +536,43 @@ fn enclosing(editor: &Editor, family: &[&str]) -> Option<EnvSpan> {
         }
         offset = span.begin.start.checked_sub(1)?;
     }
+}
+
+/// The innermost environment matching either `ALIGN_FAMILY` or `LIST_FAMILY`.
+fn enclosing_row_or_list(editor: &Editor) -> Option<EnvSpan> {
+    let mut offset = editor.cursor_offset();
+    loop {
+        let span = pairs::enclosing_env(editor, offset)?;
+        if in_family(ALIGN_FAMILY, &span.name) || in_family(LIST_FAMILY, &span.name) {
+            return Some(span);
+        }
+        offset = span.begin.start.checked_sub(1)?;
+    }
+}
+
+/// Inserts a new `\item ` line below the cursor inside a list environment (`itemize`,
+/// `enumerate`, `description`), matching the current line's indentation (or `\begin` + 2 spaces).
+pub fn insert_list_item_edits(
+    text: &str,
+    span: &EnvSpan,
+    cursor: usize,
+) -> Option<(Vec<TextEdit>, usize)> {
+    let line = line_bounds(text, cursor);
+    let crlf = text[..line.end].ends_with('\r');
+    let content_end = line.end - usize::from(crlf);
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let begin_line = line_bounds(text, span.begin.start);
+    let base = indent_of(&text[begin_line.clone()]);
+    let cur_line = &text[line.start..content_end];
+    let indent = if line.start == begin_line.start || cur_line.trim().is_empty() {
+        let step = if base.starts_with('\t') { "\t" } else { "  " };
+        format!("{base}{step}")
+    } else {
+        indent_of(cur_line).to_owned()
+    };
+    let item_text = format!("{eol}{indent}\\item ");
+    let cursor_at = content_end + item_text.len();
+    Some((vec![TextEdit::insert(content_end, item_text)], cursor_at))
 }
 
 fn apply(editor: &Editor, edits: &[TextEdit]) -> Result<(), String> {
@@ -543,13 +593,20 @@ pub fn align_in(editor: &Editor) -> Result<(), String> {
 
 /// `win.insert-row-below` in `editor`.
 pub fn insert_row_in(editor: &Editor) -> Result<(), String> {
-    let span = enclosing(editor, ALIGN_FAMILY)
-        .ok_or("Put the cursor inside a tabular, array or matrix environment")?;
+    let span = enclosing_row_or_list(editor)
+        .ok_or("Put the cursor inside a tabular, align, matrix or list environment")?;
     let cursor = editor.cursor_offset();
-    let (edits, at) = editor
-        .document()
-        .with_text(|t| insert_row_edits(t, &span, cursor))
-        .ok_or("Put the cursor on a row")?;
+    let (edits, at) = if in_family(LIST_FAMILY, &span.name) {
+        editor
+            .document()
+            .with_text(|t| insert_list_item_edits(t, &span, cursor))
+            .ok_or("Put the cursor inside the list")?
+    } else {
+        editor
+            .document()
+            .with_text(|t| insert_row_edits(t, &span, cursor))
+            .ok_or("Put the cursor on a row")?
+    };
     apply(editor, &edits)?;
     editor.place_cursor_at(at);
     Ok(())
@@ -778,5 +835,21 @@ mod tests {
         assert!(!in_family(ALIGN_FAMILY, "equation"));
         assert!(in_family(TABLE_FAMILY, "pmatrix"));
         assert!(!in_family(TABLE_FAMILY, "align"));
+        assert!(in_family(LIST_FAMILY, "itemize"));
+        assert!(in_family(LIST_FAMILY, "enumerate*"));
+        assert!(in_family(LIST_FAMILY, "description"));
+    }
+
+    #[test]
+    fn insert_list_item_table() {
+        let text = "\\begin{itemize}\n  \\item First\n\\end{itemize}\n";
+        let s = span(text, "itemize");
+        let (edits, cursor) = insert_list_item_edits(text, &s, text.find("First").unwrap()).unwrap();
+        let out = apply_all(text, &edits);
+        assert_eq!(
+            out,
+            "\\begin{itemize}\n  \\item First\n  \\item \n\\end{itemize}\n"
+        );
+        assert_eq!(&out[cursor..cursor + 1], "\n");
     }
 }

@@ -82,6 +82,10 @@ pub const DEFAULT_ACCELS: &[(&str, &[&str])] = &[
     ("win.goto-line", &["<Control>g"]),
     ("win.new-file", &["<Control>n"]),
     ("win.save-as", &["<Control><Shift>s"]),
+    // Tab navigation & reopen closed tab.
+    ("win.next-tab", &["<Control>Page_Down"]),
+    ("win.prev-tab", &["<Control>Page_Up"]),
+    ("win.reopen-closed-tab", &["<Control><Shift>t"]),
 ];
 
 /// Accelerators that several actions share, because the shell never enables two of them at the
@@ -191,6 +195,10 @@ pub const ACTIONS: &[ActionInfo] = {
         info("win.save-as", "Save As…", General),
         info("win.save-all", "Save All", General),
         info("win.close-tab", "Close Tab", General),
+        info("win.close-other-tabs", "Close Other Tabs", General),
+        info("win.reopen-closed-tab", "Reopen Closed Tab", General),
+        info("win.next-tab", "Next Tab", Navigation),
+        info("win.prev-tab", "Previous Tab", Navigation),
         info("win.command-palette", "Command Palette", General),
         info("win.preferences", "Preferences", General),
         info("win.shortcuts", "Keyboard Shortcuts", General),
@@ -823,7 +831,11 @@ fn is_directory(file: &Path) -> bool {
 fn project_root(file: Option<&Path>) -> Result<ProjectRoot, String> {
     let wanted = match file {
         Some(dir) if is_directory(dir) => Some(normalize(dir)),
-        Some(file) => normalize(file).parent().map(Path::to_path_buf),
+        Some(file) => {
+            let norm = normalize(file);
+            crate::workspace::detect_project_root(&norm)
+                .or_else(|| norm.parent().map(Path::to_path_buf))
+        }
         None => std::env::current_dir().ok(),
     };
     // The whole file system is never a project.
@@ -1015,7 +1027,7 @@ fn open_handed_files(app: &adw::Application, shared: &Rc<Shared>, files: &[gio::
         let mut documents = Vec::new();
         for path in paths {
             if is_directory(&path) {
-                state.toast("A folder opens as a project from the command line: lemma DIR");
+                crate::projects::open_folder(&state, path);
             } else {
                 documents.push(path);
             }
@@ -1024,7 +1036,7 @@ fn open_handed_files(app: &adw::Application, shared: &Rc<Shared>, files: &[gio::
         let shown = documents.len().saturating_sub(1);
         for (i, path) in documents.iter().enumerate() {
             let opened = if i == shown {
-                state.open_file(path).await
+                state.open_user_file(path).await
             } else {
                 state.open_file_in_background(path).await
             };
@@ -1074,7 +1086,7 @@ async fn open_with_dialog(state: Rc<WindowState>) {
         state.toast("Only local files can be opened");
         return;
     };
-    if let Err(e) = state.open_file(&path).await {
+    if let Err(e) = state.open_user_file(&path).await {
         state.toast(&e);
     }
 }

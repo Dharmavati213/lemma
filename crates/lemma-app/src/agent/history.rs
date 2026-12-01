@@ -54,6 +54,10 @@ pub enum HistoryReason {
     Save,
     /// Before agent turn `n`.
     Turn(u32),
+    /// After agent turn `n` finished with changes.
+    TurnAfter(u32),
+    /// After the user accepted review changes.
+    Accept,
     /// Before a Reject wrote the file.
     Reject,
 }
@@ -64,6 +68,8 @@ impl HistoryReason {
         match self {
             Self::Save => "save".to_owned(),
             Self::Turn(n) => format!("turn:{n}"),
+            Self::TurnAfter(n) => format!("turn_after:{n}"),
+            Self::Accept => "accept".to_owned(),
             Self::Reject => "reject".to_owned(),
         }
     }
@@ -72,18 +78,34 @@ impl HistoryReason {
     pub fn from_index_str(s: &str) -> Option<Self> {
         match s {
             "save" => Some(Self::Save),
+            "accept" => Some(Self::Accept),
             "reject" => Some(Self::Reject),
-            _ => s.strip_prefix("turn:")?.parse().ok().map(Self::Turn),
+            _ => {
+                if let Some(n) = s.strip_prefix("turn_after:") {
+                    n.parse().ok().map(Self::TurnAfter)
+                } else {
+                    s.strip_prefix("turn:")?.parse().ok().map(Self::Turn)
+                }
+            }
         }
     }
 
-    /// How the restore dialog names it.
+    /// How the timeline and restore dialogs name it.
     pub fn label(self) -> String {
         match self {
             Self::Save => "Saved".to_owned(),
             Self::Turn(n) => format!("Before agent turn {n}"),
+            Self::TurnAfter(n) => format!("After agent turn {n}"),
+            Self::Accept => "Accepted changes".to_owned(),
             Self::Reject => "Before a reject".to_owned(),
         }
+    }
+
+    /// Whether recording this milestone should still append an index line when the text hash
+    /// equals the newest `Save` entry (so explicit review/turn milestones remain visible in the
+    /// project diff history without duplicating identical consecutive milestones).
+    fn is_milestone(self) -> bool {
+        matches!(self, Self::TurnAfter(_) | Self::Accept | Self::Reject)
     }
 }
 
@@ -97,6 +119,8 @@ pub struct HistoryEntry {
     /// When it was taken (seconds since the Unix epoch).
     pub unix: u64,
     pub reason: HistoryReason,
+    /// Shared identifier for multi-file events (e.g. a turn or multi-file accept/reject).
+    pub group: Option<u64>,
 }
 
 /// One line of `index.jsonl`.
@@ -106,6 +130,8 @@ struct IndexLine {
     hash: String,
     unix: u64,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<u64>,
 }
 
 impl IndexLine {
@@ -115,6 +141,7 @@ impl IndexLine {
             hash: u64::from_str_radix(&self.hash, 16).ok()?,
             unix: self.unix,
             reason: HistoryReason::from_index_str(&self.reason)?,
+            group: self.group,
         })
     }
 }
@@ -147,6 +174,7 @@ struct Pending {
     text: String,
     reason: HistoryReason,
     unix: u64,
+    group: Option<u64>,
 }
 
 /// Work for the jobs thread, done in order.
@@ -173,6 +201,10 @@ enum Job {
         path: PathBuf,
         reply: async_channel::Sender<Vec<HistoryEntry>>,
     },
+    AllEntries {
+        dir: PathBuf,
+        reply: async_channel::Sender<Vec<HistoryEntry>>,
+    },
     /// Resolves after every job before it.
     Barrier(async_channel::Sender<()>),
 }
@@ -182,8 +214,8 @@ struct Store {
     state: Weak<WindowState>,
     /// The project's directory in the history store; `None` without a home directory.
     dir: RefCell<Option<PathBuf>>,
-    /// The newest written entry's hash per file (kept by the job runner).
-    newest: RefCell<HashMap<PathBuf, u64>>,
+    /// The newest written entry's `(hash, reason)` per file (kept by the job runner).
+    newest: RefCell<HashMap<PathBuf, (u64, HistoryReason)>>,
     /// When each file last got (or was queued) a save entry.
     last_save: RefCell<HashMap<PathBuf, u64>>,
     /// Saves within the interval: the newest text, written when the interval is over.
@@ -232,6 +264,13 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn next_group_id(unix: u64) -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff;
+    (unix << 16) | seq
 }
 
 /// The history directory of the project at `root`.
@@ -299,6 +338,28 @@ fn install_action(state: &Rc<WindowState>) {
         .append(Some("Restore from _History…"), Some("win.history-restore"));
 }
 
+/// Every snapshot of every file in `state`'s project, newest first.
+pub fn all_entries(state: &Rc<WindowState>) -> impl Future<Output = Vec<HistoryEntry>> + use<> {
+    let store = store_of(state);
+    async move {
+        let Some(store) = store else {
+            return Vec::new();
+        };
+        let Some(dir) = store.dir.borrow().clone() else {
+            return Vec::new();
+        };
+        let (reply, answer) = async_channel::bounded(1);
+        if store
+            .jobs
+            .try_send(Job::AllEntries { dir, reply })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        answer.recv().await.unwrap_or_default()
+    }
+}
+
 /// The snapshots of `path` in `state`'s project, newest first.
 pub fn entries(
     state: &Rc<WindowState>,
@@ -361,13 +422,44 @@ pub fn text_with_hash(
 /// content (for other modules: e.g. `reason = Reject` before a reject writes the file).
 pub fn record(state: &Rc<WindowState>, path: &Path, text: &str, reason: HistoryReason) {
     if let Some(store) = store_of(state) {
+        let unix = unix_now();
         store.enqueue(vec![Pending {
             path: normalize(path),
             text: text.to_owned(),
             reason,
-            unix: unix_now(),
+            unix,
+            group: None,
         }]);
     }
+}
+
+/// Records a batch of project files together as one grouped event in the project diff history
+/// (e.g. accepting or rejecting changes across one or more files). Files outside the project root
+/// are skipped.
+pub fn record_batch(
+    state: &Rc<WindowState>,
+    files: Vec<(PathBuf, String)>,
+    reason: HistoryReason,
+) {
+    let Some(store) = store_of(state) else {
+        return;
+    };
+    let root = state.workspace.root().path().to_path_buf();
+    let unix = unix_now();
+    let group = (files.len() > 1 || reason.is_milestone()).then(|| next_group_id(unix));
+    let entries: Vec<Pending> = files
+        .into_iter()
+        .map(|(p, text)| (normalize(&p), text))
+        .filter(|(p, _)| p.starts_with(&root))
+        .map(|(path, text)| Pending {
+            path,
+            text,
+            reason,
+            unix,
+            group,
+        })
+        .collect();
+    store.enqueue(entries);
 }
 
 /// The turn-start trigger: records every project file (the workspace's documents and the
@@ -378,6 +470,7 @@ pub fn record_turn(state: &Rc<WindowState>, turn: u32, snapshot: &TurnSnapshot) 
     };
     let root = state.workspace.root().path().to_path_buf();
     let unix = unix_now();
+    let group = Some(next_group_id(unix));
     let mut entries: Vec<Pending> = state
         .workspace
         .documents()
@@ -388,6 +481,7 @@ pub fn record_turn(state: &Rc<WindowState>, turn: u32, snapshot: &TurnSnapshot) 
             text: d.text(),
             reason: HistoryReason::Turn(turn),
             unix,
+            group,
         })
         .collect();
     entries.extend(snapshot.files.iter().map(|(path, text)| Pending {
@@ -395,8 +489,22 @@ pub fn record_turn(state: &Rc<WindowState>, turn: u32, snapshot: &TurnSnapshot) 
         text: text.clone(),
         reason: HistoryReason::Turn(turn),
         unix,
+        group,
     }));
     store.enqueue(entries);
+}
+
+/// The turn-end trigger: records every project file that currently holds reviewable changes after
+/// agent turn `turn` finishes, grouped together as one chronological event in the project diff
+/// history.
+pub fn record_turn_end(state: &Rc<WindowState>, turn: u32) {
+    let files: Vec<(PathBuf, String)> = review_ui::reviewed_documents(&state.workspace)
+        .into_iter()
+        .map(|d| (d.path().to_path_buf(), d.text()))
+        .collect();
+    if !files.is_empty() {
+        record_batch(state, files, HistoryReason::TurnAfter(turn));
+    }
 }
 
 /// Resolves once every recording asked for so far is on disk (tests).
@@ -584,6 +692,7 @@ impl Store {
             text,
             reason: HistoryReason::Save,
             unix,
+            group: None,
         }]);
     }
 
@@ -616,7 +725,7 @@ impl Store {
                 match write_entries_until(&dir, entries, &newest, Some(deadline)) {
                     Ok(written) => {
                         for entry in written {
-                            newest.insert(entry.path, entry.hash);
+                            newest.insert(entry.path, (entry.hash, entry.reason));
                         }
                     }
                     Err(e) => tracing::warn!("local history: {e}"),
@@ -637,6 +746,7 @@ impl Store {
                     text,
                     reason: HistoryReason::Save,
                     unix: unix_now(),
+                    group: None,
                 }
             })
             .collect();
@@ -702,7 +812,7 @@ async fn run_jobs(store: Weak<Store>, queue: async_channel::Receiver<Job>) {
                     (Some(store), Ok(Ok(written))) => {
                         let mut newest = store.newest.borrow_mut();
                         for entry in written {
-                            newest.insert(entry.path, entry.hash);
+                            newest.insert(entry.path, (entry.hash, entry.reason));
                         }
                     }
                     (_, Ok(Err(e))) => tracing::warn!("local history: {e}"),
@@ -711,6 +821,12 @@ async fn run_jobs(store: Weak<Store>, queue: async_channel::Receiver<Job>) {
             }
             Job::Entries { dir, path, reply } => {
                 let entries = gio::spawn_blocking(move || read_entries(&dir, &path))
+                    .await
+                    .unwrap_or_default();
+                let _ = reply.try_send(entries);
+            }
+            Job::AllEntries { dir, reply } => {
+                let entries = gio::spawn_blocking(move || read_all_entries(&dir))
                     .await
                     .unwrap_or_default();
                 let _ = reply.try_send(entries);
@@ -881,11 +997,12 @@ fn is_same_file(file: &std::fs::File, path: &Path) -> bool {
 }
 
 /// Appends the entries whose text differs from the file's newest entry (`known`, then the
-/// entries before it in this batch); returns those written.
+/// entries before it in this batch), or milestone entries whose reason differs from the newest
+/// entry; returns those written.
 fn write_entries(
     dir: &Path,
     entries: Vec<Pending>,
-    known: &HashMap<PathBuf, u64>,
+    known: &HashMap<PathBuf, (u64, HistoryReason)>,
 ) -> Result<Vec<HistoryEntry>, String> {
     write_entries_until(dir, entries, known, None)
 }
@@ -895,7 +1012,7 @@ fn write_entries(
 fn write_entries_until(
     dir: &Path,
     entries: Vec<Pending>,
-    known: &HashMap<PathBuf, u64>,
+    known: &HashMap<PathBuf, (u64, HistoryReason)>,
     deadline: Option<Instant>,
 ) -> Result<Vec<HistoryEntry>, String> {
     let _lock = lock_index_until(dir, deadline.unwrap_or_else(|| Instant::now() + LOCK_WAIT))?;
@@ -913,7 +1030,10 @@ fn write_entries_until(
             continue;
         }
         let hash = fnv1a64(&[pending.text.as_bytes()]);
-        if newest.get(&pending.path) == Some(&hash) {
+        if let Some(&(prev_hash, prev_reason)) = newest.get(&pending.path)
+            && prev_hash == hash
+            && (!pending.reason.is_milestone() || prev_reason == pending.reason)
+        {
             continue;
         }
         if !object_path(dir, hash, true).exists() && !object_path(dir, hash, false).exists() {
@@ -934,6 +1054,7 @@ fn write_entries_until(
             hash: format!("{hash:016x}"),
             unix: pending.unix,
             reason: pending.reason.as_index_str(),
+            group: pending.group,
         };
         let Ok(json) = serde_json::to_string(&line) else {
             // A path that is not UTF-8 cannot be recorded.
@@ -941,12 +1062,13 @@ fn write_entries_until(
         };
         lines.push_str(&json);
         lines.push('\n');
-        newest.insert(pending.path.clone(), hash);
+        newest.insert(pending.path.clone(), (hash, pending.reason));
         written.push(HistoryEntry {
             path: pending.path,
             hash,
             unix: pending.unix,
             reason: pending.reason,
+            group: pending.group,
         });
     }
     if left_out > 0 {
@@ -984,14 +1106,14 @@ fn ends_with_line_break(file: &mut std::fs::File) -> std::io::Result<bool> {
     Ok(last[0] == b'\n')
 }
 
-/// Garbage collection (age, then size, then unreferenced objects) and the newest hash of every
+/// Garbage collection (age, then size, then unreferenced objects) and the newest entry of every
 /// file, holding the index's lock ([`lock_index`]).
 fn open_dir(
     dir: &Path,
     max_bytes: u64,
     max_age: u64,
     now: u64,
-) -> Result<HashMap<PathBuf, u64>, String> {
+) -> Result<HashMap<PathBuf, (u64, HistoryReason)>, String> {
     if !dir.exists() {
         return Ok(HashMap::new());
     }
@@ -1005,7 +1127,7 @@ fn collect(
     max_bytes: u64,
     max_age: u64,
     now: u64,
-) -> Result<HashMap<PathBuf, u64>, String> {
+) -> Result<HashMap<PathBuf, (u64, HistoryReason)>, String> {
     // An index that cannot be read leaves everything as it is (its objects are not garbage).
     let lines =
         read_index(dir).map_err(|e| format!("cannot read the index of {}: {e}", dir.display()))?;
@@ -1076,7 +1198,7 @@ fn collect(
     let mut newest = HashMap::new();
     for line in keep {
         if let Some(entry) = line.entry() {
-            newest.insert(entry.path, entry.hash);
+            newest.insert(entry.path, (entry.hash, entry.reason));
         }
     }
     Ok(newest)
@@ -1128,17 +1250,23 @@ fn sweep(history_dir: &Path, current: &Path, max_bytes: u64, max_age: u64, now: 
     }
 }
 
-fn read_entries(dir: &Path, path: &Path) -> Vec<HistoryEntry> {
+fn read_all_entries(dir: &Path) -> Vec<HistoryEntry> {
     let mut entries: Vec<HistoryEntry> = read_index(dir)
         .unwrap_or_default()
         .iter()
         .filter_map(IndexLine::entry)
-        .filter(|e| e.path == path)
         .collect();
     // Newest first; entries of the same second keep their order reversed.
     entries.reverse();
     entries.sort_by_key(|e| std::cmp::Reverse(e.unix));
     entries
+}
+
+fn read_entries(dir: &Path, path: &Path) -> Vec<HistoryEntry> {
+    read_all_entries(dir)
+        .into_iter()
+        .filter(|e| e.path == path)
+        .collect()
 }
 
 fn read_object(dir: &Path, hash: u64) -> Result<String, String> {
@@ -1296,6 +1424,7 @@ mod tests {
             text: text.to_owned(),
             reason: HistoryReason::Save,
             unix,
+            group: None,
         }
     }
 
@@ -1303,8 +1432,10 @@ mod tests {
     fn reasons_round_trip() {
         for reason in [
             HistoryReason::Save,
+            HistoryReason::Accept,
             HistoryReason::Reject,
             HistoryReason::Turn(17),
+            HistoryReason::TurnAfter(17),
         ] {
             assert_eq!(
                 HistoryReason::from_index_str(&reason.as_index_str()),
@@ -1312,6 +1443,7 @@ mod tests {
             );
         }
         assert_eq!(HistoryReason::from_index_str("turn:x"), None);
+        assert_eq!(HistoryReason::from_index_str("turn_after:x"), None);
         assert_eq!(HistoryReason::from_index_str("other"), None);
     }
 
@@ -1349,7 +1481,10 @@ mod tests {
             "newest first"
         );
         // Known newest hashes skip unchanged files.
-        let known = HashMap::from([(PathBuf::from("/p/b.tex"), fnv1a64(&[b"x"]))]);
+        let known = HashMap::from([(
+            PathBuf::from("/p/b.tex"),
+            (fnv1a64(&[b"x"]), HistoryReason::Save),
+        )]);
         assert!(
             write_entries(&dir, vec![pending("/p/b.tex", "x", 20)], &known)
                 .unwrap()

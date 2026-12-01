@@ -37,6 +37,7 @@ pub mod lint;
 pub mod outline_panel;
 pub mod palette;
 pub mod prefs;
+pub mod projects;
 pub mod quick_open;
 pub mod quickfix;
 pub mod search_panel;

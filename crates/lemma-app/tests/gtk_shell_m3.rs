@@ -263,6 +263,10 @@ fn actions() {
         ("win.goto-line", "<Control>g"),
         ("win.new-file", "<Control>n"),
         ("win.save-as", "<Control><Shift>s"),
+        // Tab navigation & reopen closed tab.
+        ("win.next-tab", "<Control>Page_Down"),
+        ("win.prev-tab", "<Control>Page_Up"),
+        ("win.reopen-closed-tab", "<Control><Shift>t"),
     ];
     assert_eq!(m3_accels().len(), expected.len());
     for (action, accel) in expected {

@@ -102,6 +102,7 @@ impl ChangesPanel {
             .css_classes(["heading"])
             .xalign(0.0)
             .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let undo_turn = gtk::Button::builder()
             .icon_name("document-revert-symbolic")
@@ -110,6 +111,13 @@ impl ChangesPanel {
             .visible(false)
             .build();
         undo_turn.update_property(&[gtk::accessible::Property::Label("Undo Last Turn")]);
+        let history_button = gtk::Button::builder()
+            .icon_name("document-open-recent-symbolic")
+            .action_name("win.project-history")
+            .css_classes(["flat"])
+            .tooltip_text("Project Diff History (Ctrl+Alt+H)")
+            .build();
+        history_button.update_property(&[gtk::accessible::Property::Label("Project Diff History")]);
         let diff_toggle = gtk::ToggleButton::builder()
             .label("Plain Diff")
             .css_classes(["flat"])
@@ -125,6 +133,7 @@ impl ChangesPanel {
             .build();
         header.append(&title);
         header.append(&undo_turn);
+        header.append(&history_button);
         header.append(&diff_toggle);
 
         let lists = gtk::Box::builder()
@@ -192,10 +201,16 @@ impl ChangesPanel {
             .vexpand(true)
             .build();
 
+        let empty_history = gtk::Button::builder()
+            .label("Diff History")
+            .action_name("win.project-history")
+            .halign(gtk::Align::Center)
+            .build();
         let empty = adw::StatusPage::builder()
             .icon_name("document-edit-symbolic")
             .title("No Changes")
             .description("Edits made by the agent appear here for review.")
+            .child(&empty_history)
             .css_classes(["compact", "dim-label"])
             .build();
         let stack = gtk::Stack::builder().vexpand(true).build();

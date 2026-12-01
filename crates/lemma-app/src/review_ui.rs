@@ -1533,7 +1533,7 @@ pub fn decide_turn(state: &Rc<WindowState>, turn: u32, decision: Decision) -> Tu
         }
     }
     let docs: Vec<&Document> = decided_docs.iter().map(|d| &**d).collect();
-    record_decision(state, &docs);
+    record_decision(state, &docs, decision);
     // Those hunks are neither kept nor rejected: they stay to be decided.
     let shared = match outcome.mixed {
         0 => String::new(),
@@ -1613,7 +1613,7 @@ pub fn undo_last_turn(state: &Rc<WindowState>) -> TurnOutcome {
 pub fn decide_hunks(state: &Rc<WindowState>, doc: &DocRef, ids: &[HunkId], decision: Decision) {
     let picked = decide_picked(state, doc, Pick::Hunks(ids), decision);
     if picked.decided + picked.partly > 0 {
-        record_decision(state, &[&**doc]);
+        record_decision(state, &[&**doc], decision);
     }
 }
 
@@ -1858,7 +1858,7 @@ pub fn decide(
                 recompute_against(doc, &text);
                 return Err(format!("Could not accept the change: {e}"));
             }
-            record_decision(state, &[&**doc]);
+            record_decision(state, &[&**doc], Decision::Accept);
             recompute_against(doc, &text);
         }
         Decision::Reject => {
@@ -1888,16 +1888,33 @@ pub fn decide(
             // Recorded after `finish_reject`, as every decision is: a file it trashes belongs
             // to this decision (see `trash_new_file`).
             finish_reject(state, doc, touched, &text);
-            record_decision(state, &[&**doc]);
+            record_decision(state, &[&**doc], Decision::Reject);
         }
     }
     Ok(())
 }
 
-/// Journals one decision (on one or more documents) for Alt+U.
-fn record_decision(state: &WindowState, docs: &[&Document]) {
+/// Journals one decision (on one or more documents) for Alt+U, and records an unthrottled
+/// milestone in the project's local diff history so accepted/rejected diffs remain inspectable
+/// after hunks leave the Changes panel.
+fn record_decision(state: &Rc<WindowState>, docs: &[&Document], decision: Decision) {
     if let Some(inner) = controller(state) {
         inner.record_decision(docs);
+    }
+    if docs.is_empty() {
+        return;
+    }
+    let reason = match decision {
+        Decision::Accept => crate::agent::history::HistoryReason::Accept,
+        Decision::Reject => crate::agent::history::HistoryReason::Reject,
+    };
+    let files: Vec<(PathBuf, String)> = docs
+        .iter()
+        .filter(|d| !(decision == Decision::Reject && is_new_file(d) && d.with_text(str::is_empty)))
+        .map(|d| (d.path().to_path_buf(), d.text()))
+        .collect();
+    if !files.is_empty() {
+        crate::agent::history::record_batch(state, files, reason);
     }
 }
 
@@ -2162,7 +2179,7 @@ fn advance(state: &Rc<WindowState>, doc: &DocRef, line: u32) {
 /// Accepts or rejects every hunk of `doc`.
 pub fn decide_document(state: &Rc<WindowState>, doc: &DocRef, decision: Decision) {
     if decide_all_in(state, doc, decision) {
-        record_decision(state, &[&**doc]);
+        record_decision(state, &[&**doc], decision);
     }
 }
 
@@ -2220,7 +2237,7 @@ pub fn decide_everything(state: &Rc<WindowState>, decision: Decision) {
         .filter(|doc| decide_all_in(state, doc, decision))
         .collect();
     let docs: Vec<&Document> = docs.iter().map(|d| &**d).collect();
-    record_decision(state, &docs);
+    record_decision(state, &docs, decision);
 }
 
 /// Alt+U: reverts the most recent accept or reject (§4.4) in every file it changed, and moves
