@@ -67,22 +67,37 @@ const ACCELS: &[(&str, &[&str])] = &[
 
 /// The pane's backdrop is a shade darker than the window, so the pages stand out.
 const CSS: &str = "
-pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 86%, black); }
+pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 88%, black); }
 @media (prefers-color-scheme: dark) {
-  pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 62%, black); }
+  pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 64%, black); }
 }
-.lemma-pdf-toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.1);
+.lemma-pdf-toolbar { min-height: 45px; padding: 0 8px; border-bottom: 1px solid alpha(currentColor, 0.1);
                      background-color: var(--window-bg-color); }
-.lemma-pdf-toolbar entry { min-height: 26px; padding: 0 6px; }
-.lemma-pdf-toolbar button { min-height: 26px; min-width: 26px; padding: 2px; }
-.lemma-pdf-toolbar .zoom-label { min-width: 3.4em; }
-.lemma-pdf-sync { margin: 6px; opacity: 0.75; }
+.lemma-pdf-toolbar entry { min-height: 26px; padding: 0 6px; border-radius: 6px;
+                           font-feature-settings: 'tnum'; }
+.lemma-pdf-toolbar button { min-height: 28px; min-width: 28px; padding: 2px; border-radius: 6px; }
+.lemma-pdf-toolbar separator { margin: 8px 2px; min-width: 1px; background-color: alpha(currentColor, 0.14); }
+.lemma-pdf-toolbar .zoom-label { min-width: 3.4em; font-feature-settings: 'tnum'; }
+.lemma-pdf-sync { margin: 10px; border-radius: 999px;
+                  background-color: color-mix(in srgb, var(--window-bg-color) 92%, transparent);
+                  border: 1px solid alpha(currentColor, 0.14);
+                  box-shadow: 0 2px 8px alpha(black, 0.14);
+                  opacity: 0.88; transition: opacity 140ms ease; }
 .lemma-pdf-sync:hover { opacity: 1; }
-.lemma-pdf-sync button { min-height: 20px; min-width: 0; padding: 0 7px; font-size: 0.8em; }
-.lemma-pdf-sync button image { -gtk-icon-size: 10px; }
-.lemma-pdf-content searchbar > revealer > box { padding: 4px 6px; }
-.lemma-pdf-content searchbar entry { min-height: 26px; }
-.lemma-pdf-content searchbar button { min-height: 26px; min-width: 26px; padding: 2px; }
+.lemma-pdf-sync button { min-height: 24px; min-width: 0; padding: 0 10px; font-size: 0.8em;
+                         font-weight: 500; background: transparent; border: none; box-shadow: none;
+                         border-radius: 0; }
+.lemma-pdf-sync button:first-child { border-radius: 999px 0 0 999px;
+                                     border-right: 1px solid alpha(currentColor, 0.12); }
+.lemma-pdf-sync button:last-child { border-radius: 0 999px 999px 0; }
+.lemma-pdf-sync button:hover { background-color: alpha(currentColor, 0.08); }
+.lemma-pdf-sync button:active { background-color: alpha(currentColor, 0.14); }
+.lemma-pdf-sync button image { -gtk-icon-size: 11px; opacity: 0.78; }
+.lemma-pdf-content searchbar > revealer > box { padding: 5px 8px;
+                                                border-bottom: 1px solid alpha(currentColor, 0.1);
+                                                background-color: var(--window-bg-color); }
+.lemma-pdf-content searchbar entry { min-height: 28px; }
+.lemma-pdf-content searchbar button { min-height: 28px; min-width: 28px; padding: 2px; }
 .lemma-pdf-search-count { min-width: 4.5em; }
 ";
 
@@ -964,7 +979,7 @@ fn build_toolbar() -> Toolbar {
     let page = gtk::Entry::builder()
         .width_chars(3)
         .max_width_chars(4)
-        .xalign(1.0)
+        .xalign(0.5)
         .input_purpose(gtk::InputPurpose::Digits)
         .tooltip_text("Go to Page")
         .valign(gtk::Align::Center)
@@ -1060,7 +1075,7 @@ fn build_sync_buttons() -> gtk::Box {
             .tooltip_text(tooltip)
             .action_name(action)
             .focus_on_click(false)
-            .css_classes(["osd"])
+            .css_classes(["flat"])
             .build();
         button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
         button

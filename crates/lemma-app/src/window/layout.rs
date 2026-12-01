@@ -68,18 +68,25 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         .action_name("win.open-folder")
         .css_classes(["pill"])
         .build();
+    let template_button = gtk::Button::builder()
+        .label("New from _Template…")
+        .use_underline(true)
+        .action_name("win.new-from-template")
+        .css_classes(["pill"])
+        .build();
     let empty_actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
+        .spacing(10)
         .halign(gtk::Align::Center)
         .homogeneous(true)
         .build();
     empty_actions.append(&open_button);
     empty_actions.append(&folder_button);
+    empty_actions.append(&template_button);
     let empty = adw::StatusPage::builder()
         .icon_name("text-editor-symbolic")
         .title("No Document Open")
-        .description("Open a LaTeX file (Ctrl+O) or a project folder (Ctrl+Shift+O)")
+        .description("Open a LaTeX file (Ctrl+O), a project folder (Ctrl+Shift+O), or start from a template")
         .child(&empty_actions)
         .build();
     let editor_stack = gtk::Stack::builder()
@@ -128,6 +135,7 @@ pub(super) fn build(app: &adw::Application) -> Layout {
     sidebar.split.set_content(Some(&agent_split));
 
     let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::RaisedBorder);
     toolbar.add_top_bar(&header.bar);
     toolbar.add_top_bar(&banner);
     toolbar.set_content(Some(&sidebar.split));
@@ -239,9 +247,14 @@ fn build_header() -> Header {
         .build();
     let build_indicator = adw::Bin::new();
     let review_summary = adw::Bin::new();
+    let pane_sep = gtk::Separator::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .css_classes(["lemma-header-sep"])
+        .build();
     bar.pack_end(&menu_button);
     bar.pack_end(&agent_button);
     bar.pack_end(&pdf_button);
+    bar.pack_end(&pane_sep);
     bar.pack_end(&build_button);
     bar.pack_end(&build_indicator);
     bar.pack_end(&review_summary);

@@ -737,12 +737,13 @@ thread_local! {
 }
 
 const CSS: &str = "
-dialog.lemma-picker searchentry { min-height: 38px; }
-dialog.lemma-picker .lemma-picker-list { background: none; }
-dialog.lemma-picker .lemma-picker-list > row { margin: 1px 6px; padding: 6px 10px; }
+dialog.lemma-picker searchentry { min-height: 40px; border-radius: 10px; }
+dialog.lemma-picker .lemma-picker-list { background: none; padding: 4px 0 6px 0; }
+dialog.lemma-picker .lemma-picker-list > row { margin: 2px 8px; padding: 7px 10px; border-radius: 8px; }
 dialog.lemma-picker .lemma-picker-title { font-weight: normal; }
-dialog.lemma-picker .lemma-picker-badge { font-size: 0.85em; }
-dialog.lemma-picker shortcut-label { font-size: 0.9em; }
+dialog.lemma-picker .lemma-picker-badge { font-size: 0.8em; padding: 1px 7px; border-radius: 999px;
+                                          background-color: alpha(currentColor, 0.07); }
+dialog.lemma-picker shortcut-label { font-size: 0.88em; }
 ";
 
 impl Picker {
@@ -812,6 +813,7 @@ impl Picker {
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
+            .margin_bottom(10)
             .child(&list)
             .build();
         let empty = adw::StatusPage::builder()

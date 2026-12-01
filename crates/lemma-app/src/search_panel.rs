@@ -96,14 +96,15 @@ const FILL_MAX_ROWS: usize = 64;
 const FILL_FRAME_WAIT: Duration = Duration::from_millis(30);
 
 const CSS: &str = "
-.lemma-search-controls { padding: 8px 8px 4px 8px; }
+.lemma-search-controls { padding: 8px 10px 8px 10px; border-bottom: 1px solid alpha(currentColor, 0.08); }
 .lemma-search-replace { margin-top: 6px; }
-button.lemma-search-option { min-width: 30px; min-height: 26px; padding: 0 5px; }
-button.lemma-search-option label { font-weight: 700; font-size: 0.9em; }
-.lemma-search-status { margin: 2px 12px 4px 12px; }
-listview.lemma-search-results > row { padding: 2px 8px; }
-.lemma-search-file { margin-top: 4px; }
-.lemma-search-current { box-shadow: inset 2px 0 @accent_color; }
+button.lemma-search-option { min-width: 30px; min-height: 26px; padding: 0 6px; border-radius: 6px; }
+button.lemma-search-option:checked { background-color: alpha(@accent_bg_color, 0.22); color: @accent_color; }
+button.lemma-search-option label { font-weight: 600; font-size: 0.88em; }
+.lemma-search-status { margin: 6px 12px 4px 12px; }
+listview.lemma-search-results > row { padding: 3px 8px; margin: 1px 4px; border-radius: 7px; }
+.lemma-search-file { margin-top: 6px; }
+.lemma-search-current { box-shadow: inset 3px 0 @accent_color; background-color: alpha(@accent_bg_color, 0.08); }
 .lemma-search-file-name { font-weight: 700; }
 ";
 

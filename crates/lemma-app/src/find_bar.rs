@@ -71,10 +71,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 const CSS: &str = "
+.lemma-find-bar > revealer > box { padding: 5px 8px; border-bottom: 1px solid alpha(currentColor, 0.1);
+                                   background-color: var(--window-bg-color); }
 .lemma-find-bar .lemma-find-count { font-feature-settings: 'tnum'; margin: 0 4px; }
 .lemma-find-bar .lemma-find-replace { margin-top: 6px; }
-.lemma-find-bar button.lemma-find-option { min-width: 30px; min-height: 26px; padding: 0 5px; }
-.lemma-find-bar button.lemma-find-option label { font-weight: 700; font-size: 0.9em; }
+.lemma-find-bar button.lemma-find-option { min-width: 30px; min-height: 26px; padding: 0 6px;
+                                           border-radius: 6px; }
+.lemma-find-bar button.lemma-find-option:checked { background-color: alpha(@accent_bg_color, 0.22);
+                                                   color: @accent_color; }
+.lemma-find-bar button.lemma-find-option label { font-weight: 600; font-size: 0.88em; }
 ";
 
 /// The entries' smallest width in characters (the rows wrap before they get narrower).

@@ -2054,8 +2054,10 @@ const MAX_RESULTS: usize = 300;
 const MAX_COLLAPSED: usize = 4096;
 
 const CSS: &str = "
-.lemma-outline-header { margin: 6px 6px 2px 6px; }
-.lemma-outline listview.navigation-sidebar > row { min-height: 28px; padding-top: 0; padding-bottom: 0; }
+.lemma-outline-header { margin: 0; padding: 8px 8px 8px 8px;
+                        border-bottom: 1px solid alpha(currentColor, 0.08); }
+.lemma-outline listview.navigation-sidebar > row { min-height: 29px; padding-top: 0; padding-bottom: 0;
+                                                   margin: 1px 6px; border-radius: 7px; }
 .lemma-outline-row { padding-top: 3px; padding-bottom: 3px; }
 .lemma-outline-row .number { font-feature-settings: 'tnum'; }
 .lemma-outline-row.kind-heading .number { color: alpha(currentColor, 0.55); }

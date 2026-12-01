@@ -149,6 +149,7 @@ impl ChangesPanel {
             .label("Accept All")
             .action_name("win.review-accept-all")
             .tooltip_text(tooltip("Accept", "win.review-accept-all"))
+            .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
         let reject_all = gtk::Button::builder()
@@ -220,6 +221,7 @@ impl ChangesPanel {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&header);
+        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&stack);
 
         let panel = Rc::new(Self {

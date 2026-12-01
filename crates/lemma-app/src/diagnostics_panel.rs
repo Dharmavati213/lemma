@@ -64,16 +64,23 @@ const WARNING_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="
 
 /// Styles of the Problems page.
 pub(crate) const CSS: &str = "
-.lemma-problems-summary { margin: 6px 12px 0 12px; }
+.lemma-problems-summary { margin: 8px 12px 2px 12px; font-size: 0.88em; }
 .lemma-problems > header { padding: 0; font-weight: normal; }
-.lemma-problems-heading { margin: 20px 12px 6px 12px; }
+.lemma-problems-heading { margin: 18px 12px 6px 12px; }
 .lemma-problems-heading.first { margin-top: 10px; }
-.lemma-problems-header { margin: 10px 8px 2px 8px; }
-.lemma-problems row { padding-top: 3px; padding-bottom: 3px; }
-.lemma-problems-filter { margin: 8px 10px 2px 10px; }
+.lemma-problems-header { margin: 12px 14px 4px 10px; }
+.lemma-problems row { padding: 4px 8px; margin: 1px 4px; border-radius: 7px; }
+.lemma-problems-filter { margin: 8px 10px 4px 10px; }
 .lemma-problems-section { margin: 16px 12px 0 12px; }
-.lemma-problem-details { margin: 4px 0 2px 24px; }
-.lemma-problem-details button { padding: 2px 10px; min-height: 24px; }
+.lemma-problem-details { margin: 6px 2px 2px 22px; padding: 8px 10px; border-radius: 8px;
+                         background-color: alpha(currentColor, 0.045);
+                         border: 1px solid alpha(currentColor, 0.08); }
+.lemma-problem-details button { padding: 3px 11px; min-height: 26px; border-radius: 7px;
+                                font-size: 0.9em; }
+.lemma-problem-details button.lemma-ask-agent { background-color: alpha(currentColor, 0.07);
+                                                border: 1px solid alpha(currentColor, 0.1);
+                                                font-weight: 500; box-shadow: none; }
+.lemma-problem-details button.lemma-ask-agent:hover { background-color: alpha(currentColor, 0.13); }
 .lemma-problem-toggle { min-width: 22px; min-height: 22px; padding: 0; margin: -2px 0; }
 .lemma-problems-more { margin: 4px 2px; }
 ";
@@ -2902,7 +2909,7 @@ fn ask_agent_button() -> gtk::Button {
     gtk::Button::builder()
         .label("Ask Agent")
         .tooltip_text("Ask the agent to fix this")
-        .css_classes(["flat"])
+        .css_classes(["lemma-ask-agent"])
         .build()
 }
 

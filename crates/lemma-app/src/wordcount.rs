@@ -40,10 +40,16 @@ use std::time::Duration;
 
 /// Styles of the status item and its popover.
 const CSS: &str = "
-.lemma-wordcount { padding: 0 6px; min-height: 0; }
+.lemma-wordcount { padding: 0; min-height: 0; }
+.lemma-wordcount > button, .lemma-wordcount > toggle {
+  padding: 1px 7px; min-height: 0; font-weight: 400; border-radius: 5px;
+}
+.lemma-wordcount > button label, .lemma-wordcount > toggle label {
+  font-weight: 400; font-feature-settings: 'tnum';
+}
 .lemma-wordcount-popover { min-width: 280px; }
 .lemma-wordcount-popover .lemma-wordcount-total { font-size: 1.25em; font-weight: 700; }
-.lemma-wordcount-popover row { padding: 2px 4px; min-height: 0; }
+.lemma-wordcount-popover row { padding: 3px 6px; min-height: 0; border-radius: 6px; }
 ";
 
 /// One part of the document (texcount's subcounts).

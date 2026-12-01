@@ -66,7 +66,12 @@ const ACCELS: &[(&str, &[&str])] = &[("win.stop-build", &["<Shift>F5"])];
 pub const LATEXMK_MISSING: &str = "latexmk was not found: install TeX Live, MacTeX or MiKTeX \
                                    (with Perl on Windows), or set [build] latexmk in config.toml";
 
-const CSS: &str = ".lemma-build-indicator { padding: 2px 6px; }";
+const CSS: &str = "
+.lemma-build-indicator { padding: 2px 9px; min-height: 26px; border-radius: 999px;
+                         background-color: alpha(currentColor, 0.06); }
+.lemma-build-indicator:hover { background-color: alpha(currentColor, 0.11); }
+.lemma-build-indicator:active { background-color: alpha(currentColor, 0.16); }
+";
 
 /// Answers "Choose the Main Document" instead of the file dialog (see [`set_root_dialog_hook`]):
 /// the file chosen, `None` for Cancel.
