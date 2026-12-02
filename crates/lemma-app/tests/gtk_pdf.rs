@@ -1557,6 +1557,24 @@ fn sync_buttons() {
         );
     }
     let buffer = editor.buffer();
+    // Page 1's center sits on the Table of Contents (main.toc): Source must skip the generated
+    // file and jump to main.tex instead of opening a main.toc tab.
+    view.goto_page(0);
+    wait_for_pages(&state);
+    buffer.place_cursor(&buffer.start_iter());
+    let before_p1 = cursor(&state);
+    button("win.sync-inverse").emit_clicked();
+    common::pump_until(TIMEOUT, || cursor(&state) != before_p1);
+    assert_eq!(
+        state.active_editor().map(|e| e.document().path().to_path_buf()),
+        Some(dir.join("main.tex")),
+        "Source on page 1 must jump to main.tex, not main.toc"
+    );
+    assert_eq!(
+        state.editors().len(),
+        1,
+        "Source on page 1 must not open a phantom main.toc tab"
+    );
     buffer.place_cursor(&buffer.start_iter());
     view.goto_page(2);
     wait_for_pages(&state);
@@ -1662,7 +1680,9 @@ fn forward_search_shows_the_pane() {
         state.pdf_pane.is_visible(),
         "Show Cursor in PDF shows the pane"
     );
-    common::pump_until(TIMEOUT, || view.highlight().is_some_and(|(p, _)| p == 2));
+    common::pump_until(TIMEOUT, || {
+        view.highlight().is_some_and(|(p, _)| p == 2) && view.visible_pages().contains(&2)
+    });
     state.close_editor(&editor, true);
     common::pump_until(TIMEOUT, || state.active_editor().is_none());
     activate(&state, "win.sync-forward");

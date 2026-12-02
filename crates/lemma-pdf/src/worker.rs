@@ -484,6 +484,7 @@ struct Parsed {
 enum SyncQuery {
     Forward { file: PathBuf, line: u32 },
     Inverse { page: u32, x_bp: f64, y_bp: f64 },
+    InversePoints { points: Vec<(u32, f64, f64)> },
 }
 
 /// Frees a scanner nothing wants any more on a thread of its own: freeing takes libsynctex's
@@ -643,6 +644,9 @@ impl<'a> Worker<'a> {
             PdfCmd::Forward { file, line } => self.sync_query(SyncQuery::Forward { file, line }),
             PdfCmd::Inverse { page, x_bp, y_bp } => {
                 self.sync_query(SyncQuery::Inverse { page, x_bp, y_bp })
+            }
+            PdfCmd::InversePoints { points } => {
+                self.sync_query(SyncQuery::InversePoints { points })
             }
             PdfCmd::Links { page } => {
                 let (generation, links) = self.doc.as_mut().map_or((0, Vec::new()), |doc| {
@@ -1060,6 +1064,23 @@ impl<'a> Worker<'a> {
                     self.scanner()
                         .and_then(|s| s.inverse(page, x_bp as f32, y_bp as f32))
                 });
+                self.report_sizes()?;
+                self.emit(PdfEvent::Inverse { target })
+            }
+            SyncQuery::InversePoints { points } => {
+                let mapped: Vec<(u32, f32, f32)> = points
+                    .into_iter()
+                    .filter_map(|(page, x_bp, y_bp)| {
+                        let (x_bp, y_bp) = match &mut self.doc {
+                            Some(doc) => doc.point_from_display(page, (x_bp, y_bp)),
+                            None => (x_bp, y_bp),
+                        };
+                        Some((page.checked_add(1)?, x_bp as f32, y_bp as f32))
+                    })
+                    .collect();
+                let target = self
+                    .scanner()
+                    .and_then(|s| s.inverse_first_of(&mapped));
                 self.report_sizes()?;
                 self.emit(PdfEvent::Inverse { target })
             }

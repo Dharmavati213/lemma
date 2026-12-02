@@ -69,14 +69,14 @@ const CSS: &str = "
 .lemma-pdf-strip { background-color: var(--sidebar-bg-color); }
 .lemma-pdf-strip .lemma-pdf-strip-switcher { margin: 6px 8px; }
 .lemma-pdf-strip listview { background: none; }
-.lemma-pdf-thumbs > row { padding: 6px 12px 4px 12px; border-radius: 10px; margin: 0 4px; }
+.lemma-pdf-thumbs > row { padding: 6px 12px 4px 12px; border-radius: 6px; margin: 0 4px; }
 .lemma-pdf-thumbs > row:selected { background: none; }
 .lemma-pdf-thumbs > row:hover { background-color: alpha(currentColor, 0.05); }
 .lemma-pdf-thumbs pagepicture { box-shadow: 0 1px 3px alpha(black, 0.28); }
 .lemma-pdf-thumbs > row:selected pagepicture {
   box-shadow: 0 0 0 2px var(--accent-color), 0 1px 3px alpha(black, 0.28);
 }
-.lemma-pdf-thumbs .lemma-thumb-label { margin-top: 5px; padding: 0 7px; border-radius: 999px; }
+.lemma-pdf-thumbs .lemma-thumb-label { margin-top: 5px; padding: 0 7px; border-radius: 4px; }
 .lemma-pdf-thumbs > row:selected .lemma-thumb-label {
   background-color: var(--accent-bg-color); color: var(--accent-fg-color);
 }

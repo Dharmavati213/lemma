@@ -139,6 +139,8 @@ impl Scanner {
     ///
     /// `file` is the canonical path of the input when it exists, re-anchored at the PDF's
     /// directory tree if the project was moved since the build; otherwise the recorded path.
+    /// Generated build artifacts (`.toc`, `.bbl`, `.aux`, …) and TeX distribution files
+    /// (`texmf-dist`, …) are skipped so inverse search lands on user source files.
     pub fn inverse(&mut self, page: u32, x_bp: f32, y_bp: f32) -> Option<SyncTarget> {
         let page = c_int::try_from(page).ok().filter(|&p| p > 0)?;
         if !(x_bp.is_finite() && y_bp.is_finite()) {
@@ -146,27 +148,44 @@ impl Scanner {
         }
         let raw = self.raw.as_ptr();
         // SAFETY: `raw` is live; result nodes are only used before the next query.
-        let (tag, line) = with_library(|| unsafe {
+        let candidates: Vec<(i32, u32)> = with_library(|| unsafe {
             if ffi::synctex_edit_query(raw, page, x_bp, y_bp) <= 0 {
-                return None;
+                return Vec::new();
             }
+            let mut out = Vec::new();
             loop {
                 let node = ffi::synctex_scanner_next_result(raw);
                 if node.is_null() {
-                    return None;
+                    break;
                 }
                 let line = ffi::synctex_node_line(node);
                 if line > 0 {
-                    return Some((ffi::synctex_node_tag(node), line.unsigned_abs()));
+                    out.push((ffi::synctex_node_tag(node), line.unsigned_abs()));
                 }
             }
-        })?;
-        let i = self.inputs.binary_search_by_key(&tag, |i| i.tag).ok()?;
-        let file = match self.location_of(i) {
-            Some(location) => location.clone(),
-            None => self.expected_path(&self.inputs[i]),
-        };
-        Some(SyncTarget { file, line })
+            out
+        });
+        for (tag, line) in candidates {
+            let Ok(i) = self.inputs.binary_search_by_key(&tag, |i| i.tag) else {
+                continue;
+            };
+            let file = match self.location_of(i) {
+                Some(location) => location.clone(),
+                None => self.expected_path(&self.inputs[i]),
+            };
+            if !is_generated_or_system(&file) {
+                return Some(SyncTarget { file, line });
+            }
+        }
+        None
+    }
+
+    /// Tries [`Scanner::inverse`] on each `(1-based page, x_bp, y_bp)` candidate in order and
+    /// returns the first user source location found.
+    pub fn inverse_first_of(&mut self, points: &[(u32, f32, f32)]) -> Option<SyncTarget> {
+        points
+            .iter()
+            .find_map(|&(page, x_bp, y_bp)| self.inverse(page, x_bp, y_bp))
     }
 
     /// The inputs that are `file`, as indices into `self.inputs`.
@@ -337,7 +356,8 @@ const MAX_OUTDIR_DEPTH: usize = 3;
 fn tex_cwd(inputs: &[Input], pdf_dir: &Path) -> Option<PathBuf> {
     let root = inputs.first()?;
     if let Some(cwd) = &root.cwd
-        && pdf_dir.starts_with(cwd)
+        && (pdf_dir.starts_with(cwd)
+            || lemma_core::canonicalize(cwd).is_ok_and(|c| pdf_dir.starts_with(&c)))
     {
         return Some(cwd.clone());
     }
@@ -350,6 +370,66 @@ fn tex_cwd(inputs: &[Input], pdf_dir: &Path) -> Option<PathBuf> {
         .find(|dir| dir.join(rel).is_file() && recorded.is_none_or(|cwd| is_copy(dir, cwd, inputs)))
         .or(recorded.map(PathBuf::as_path))
         .map(Path::to_path_buf)
+}
+
+/// Generated LaTeX auxiliary file extensions that inverse search should skip rather than opening
+/// in the editor.
+const GENERATED_EXTS: &[&str] = &[
+    "aux",
+    "toc",
+    "lof",
+    "lot",
+    "bbl",
+    "blg",
+    "bcf",
+    "idx",
+    "ind",
+    "ilg",
+    "glo",
+    "gls",
+    "glg",
+    "acn",
+    "acr",
+    "alg",
+    "out",
+    "nav",
+    "snm",
+    "vrb",
+    "tdo",
+    "brf",
+    "loa",
+    "lol",
+    "fls",
+    "fdb_latexmk",
+    "log",
+    "xdv",
+    "dvi",
+    "pdf",
+    "synctex",
+    "gz",
+    "xml",
+];
+
+/// True when `path` is a generated LaTeX build artifact or lives inside a TeX distribution tree
+/// (`texmf-dist`, `texlive`, `miktex`).
+fn is_generated_or_system(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && GENERATED_EXTS
+            .iter()
+            .any(|g| ext.eq_ignore_ascii_case(g))
+    {
+        return true;
+    }
+    path.components().any(|c| match c {
+        std::path::Component::Normal(s) => s.to_str().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower == "texmf"
+                || lower.starts_with("texmf-")
+                || lower == "texlive"
+                || lower == "miktex"
+        }),
+        _ => false,
+    })
 }
 
 /// True when `dir` looks like a copy of the project TeX ran in at `cwd` (which still exists),

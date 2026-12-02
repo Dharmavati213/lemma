@@ -171,6 +171,20 @@ fn a_copied_project_maps_to_the_copy() {
 }
 
 #[test]
+#[cfg(unix)]
+fn inverse_skips_generated_toc_and_finds_source_via_probe() {
+    let (dir, mut s) = open_fixture();
+    // Middle of page 1 sits on the Table of Contents (main.toc), which must be skipped.
+    assert_eq!(s.inverse(1, 306.0, 396.0), None);
+    // Multi-point probe falls back to the surrounding user source on page 1.
+    let t = s
+        .inverse_first_of(&[(1, 306.0, 396.0), (1, 306.0, 300.0), (1, 306.0, 500.0)])
+        .expect("a real source line on page 1");
+    assert_eq!(t.file, dir.join("main.tex"));
+    assert!(t.line > 0);
+}
+
+#[test]
 fn scanners_move_between_threads_and_run_concurrently() {
     fn assert_send<T: Send>() {}
     assert_send::<Scanner>();

@@ -730,23 +730,14 @@ pub fn install_css(display: &gtk::gdk::Display, cfg: &EditorCfg) {
 }
 
 const SHELL_CSS: &str = "
-.lemma-header-sep { margin: 7px 2px; min-width: 1px; background-color: alpha(currentColor, 0.14); }
-.lemma-statusbar { padding: 4px 12px; min-height: 25px; font-size: 0.85em;
-                   background-color: var(--headerbar-bg-color);
-                   border-top: 1px solid alpha(currentColor, 0.1); }
-.lemma-statusbar .numeric { font-feature-settings: 'tnum'; }
-.lemma-statusbar .mode { font-weight: 600; padding: 1px 7px; border-radius: 5px;
+.lemma-statusbar { padding: 3px 10px; min-height: 22px; font-size: 0.86em;
+                   border-top: 1px solid alpha(currentColor, 0.12); }
+.lemma-statusbar .mode { font-weight: bold; padding: 0 6px; border-radius: 4px;
                          background: alpha(@accent_bg_color, 0.18); }
-.lemma-statusbar .mode.insert { background: alpha(@success_color, 0.22); }
-.lemma-statusbar .mode.visual { background: alpha(@warning_color, 0.22); }
-.lemma-sidebar { border-right: 1px solid alpha(currentColor, 0.08); }
-.lemma-sidebar stackswitcher { margin: 0; padding: 5px 8px; border-bottom: 1px solid alpha(currentColor, 0.08);
-                               background-color: var(--sidebar-bg-color); }
-.lemma-sidebar stackswitcher.linked > button { padding: 4px 4px; min-width: 0; min-height: 28px;
-                                               font-size: 0.9em; border-radius: 7px; margin: 0 2px;
-                                               border: none; box-shadow: none; background: transparent; }
-.lemma-sidebar stackswitcher.linked > button:hover { background-color: alpha(currentColor, 0.07); }
-.lemma-sidebar stackswitcher.linked > button:checked { background-color: alpha(currentColor, 0.12); }
+.lemma-statusbar .mode.insert { background: alpha(@success_color, 0.25); }
+.lemma-statusbar .mode.visual { background: alpha(@warning_color, 0.25); }
+.lemma-sidebar stackswitcher { margin: 6px; }
+.lemma-sidebar stackswitcher button { padding: 2px 4px; min-width: 0; font-size: 0.9em; }
 ";
 
 /// CSS for a Pango font description such as `"Monospace 11"` or `"Fira Code, Monospace Bold 12"`.

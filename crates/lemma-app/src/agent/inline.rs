@@ -223,11 +223,11 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         .build();
     hint.add_css_class("caption");
     hint.add_css_class("dim-label");
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.set_margin_top(8);
-    content.set_margin_bottom(8);
-    content.set_margin_start(10);
-    content.set_margin_end(10);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.set_margin_top(4);
+    content.set_margin_bottom(4);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
     content.append(&heading);
     content.append(&entry);
     content.append(&status_row);

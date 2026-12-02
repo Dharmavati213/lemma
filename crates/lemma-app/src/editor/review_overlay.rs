@@ -1991,18 +1991,15 @@ pub fn install_css(display: &gdk::Display) {
 const REVIEW_CSS: &str = "
 .lemma-review-bar { font-family: initial; font-size: 0.8rem; }
 .lemma-review-bar > button { min-height: 0; min-width: 0; padding: 1px 8px; margin: 0;
-                             border-radius: 5px; font-weight: 600;
-                             transition: background-color 120ms ease; }
+                             border-radius: 5px; font-weight: 600; box-shadow: none; }
 .lemma-review-bar > button.accept { background-color: alpha(@success_color, 0.16);
-                                    box-shadow: inset 0 0 0 1px alpha(@success_color, 0.28);
                                     color: @success_color; }
 .lemma-review-bar > button.accept:hover { background-color: alpha(@success_color, 0.28); }
 .lemma-review-bar > button.reject { background-color: alpha(@error_color, 0.13);
-                                    box-shadow: inset 0 0 0 1px alpha(@error_color, 0.26);
                                     color: @error_color; }
 .lemma-review-bar > button.reject:hover { background-color: alpha(@error_color, 0.25); }
 .lemma-review-bar .key { font-weight: normal; opacity: 0.75; }
-.lemma-review-bar .position { opacity: 0.6; margin: 0 2px 0 4px; font-feature-settings: 'tnum'; }
+.lemma-review-bar .position { opacity: 0.6; margin: 0 2px 0 4px; }
 ";
 
 #[cfg(test)]

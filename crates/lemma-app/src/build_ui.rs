@@ -66,12 +66,7 @@ const ACCELS: &[(&str, &[&str])] = &[("win.stop-build", &["<Shift>F5"])];
 pub const LATEXMK_MISSING: &str = "latexmk was not found: install TeX Live, MacTeX or MiKTeX \
                                    (with Perl on Windows), or set [build] latexmk in config.toml";
 
-const CSS: &str = "
-.lemma-build-indicator { padding: 2px 9px; min-height: 26px; border-radius: 999px;
-                         background-color: alpha(currentColor, 0.06); }
-.lemma-build-indicator:hover { background-color: alpha(currentColor, 0.11); }
-.lemma-build-indicator:active { background-color: alpha(currentColor, 0.16); }
-";
+const CSS: &str = ".lemma-build-indicator { padding: 2px 6px; }";
 
 /// Answers "Choose the Main Document" instead of the file dialog (see [`set_root_dialog_hook`]):
 /// the file chosen, `None` for Cancel.
@@ -1474,7 +1469,40 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
     state.window.add_action(&clean);
     set_default_accels(state, ACCELS);
 
-    // Show the PDF of an earlier build as soon as a document is shown and no PDF is.
+    // Switching project roots drops stale root detections and loads the new project's PDF when
+    // the preview still shows one from outside the new root.
+    let weak = Rc::downgrade(&inner);
+    state.connect_root_changed(move |state| {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let root = state.workspace.root().path().to_path_buf();
+        inner.tab_detections.borrow_mut().by_document.clear();
+        if inner
+            .remembered_root
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| !r.starts_with(&root))
+        {
+            inner.remembered_root.replace(None);
+        }
+        let stale_pdf = state
+            .pdf
+            .get()
+            .and_then(|p| p.requested_pdf())
+            .is_some_and(|pdf| !pdf.starts_with(&root));
+        if stale_pdf && state.active_editor().is_some() {
+            let inner = inner.clone();
+            glib::spawn_future_local(async move {
+                if let Err(e) = inner.show_existing_pdf(false).await {
+                    tracing::debug!("no earlier PDF in new project root: {e}");
+                }
+            });
+        }
+    });
+
+    // Show the PDF of an earlier build as soon as a document is shown and no PDF in the current
+    // project root is.
     let weak = Rc::downgrade(&inner);
     state.tab_view.connect_selected_page_notify(move |_| {
         let Some(inner) = weak.upgrade() else {
@@ -1483,7 +1511,12 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
         let has_pdf = inner
             .state
             .upgrade()
-            .and_then(|s| s.pdf.get().map(|p| p.requested_pdf().is_some()))
+            .and_then(|s| {
+                let root = s.workspace.root();
+                s.pdf
+                    .get()
+                    .map(|p| p.requested_pdf().is_some_and(|pdf| pdf.starts_with(root.path())))
+            })
             .unwrap_or(true);
         if !has_pdf {
             glib::spawn_future_local(async move {

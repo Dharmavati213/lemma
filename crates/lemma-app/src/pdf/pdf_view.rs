@@ -183,6 +183,9 @@ struct Model {
     current_match: Option<(u32, usize)>,
     /// An anchor kept through relayouts until the instant given (see [`PdfView::hold_anchor`]).
     held: Option<(Anchor, Instant)>,
+    /// A forward-search box waiting to be scrolled into view once the view has a non-zero
+    /// allocation (e.g. when `win.sync-forward` just unhid the PDF pane).
+    pending_reveal: Option<(u64, u32, PageRect, Reveal)>,
 }
 
 impl Default for Model {
@@ -208,6 +211,7 @@ impl Default for Model {
             search: HashMap::new(),
             current_match: None,
             held: None,
+            pending_reveal: None,
         }
     }
 }
@@ -834,7 +838,7 @@ mod imp {
             let (x, y) = self.scroll();
             let mut refit = false;
             let mut first_render = false;
-            let (x, y, stale) = {
+            let (x, y, stale, revealed) = {
                 let mut model = self.model.borrow_mut();
                 let model = &mut *model;
                 let mut target = (x, y);
@@ -861,6 +865,40 @@ mod imp {
                 } else if let (Some(doc), Some(anchor)) = (&model.doc, held) {
                     target = (anchor.x, doc.layout.y_for_anchor(anchor, model.zoom));
                 }
+                // Apply a forward-search reveal that arrived while the pane was still hidden or
+                // unallocated.
+                let mut revealed = None;
+                if width > 0.0
+                    && height > 0.0
+                    && let Some((generation, page, rect, reveal)) = model.pending_reveal
+                    && let Some(doc) = &model.doc
+                {
+                    model.pending_reveal = None;
+                    if generation == doc.generation && page < doc.layout.page_count() {
+                        let zoom = model.zoom;
+                        let (bx, by, bw, bh) = rect;
+                        let (rx, ry) = doc.layout.to_view(page, bx, by, zoom, width);
+                        let box_rect = Rect::new(rx, ry, bw * zoom, bh * zoom);
+                        let view = Rect::new(target.0, target.1, width, height);
+                        let scroll = match reveal {
+                            Reveal::IfHidden if view.contains(&box_rect) => None,
+                            _ => {
+                                let new_x = if box_rect.x >= target.0
+                                    && box_rect.x + box_rect.width <= target.0 + width
+                                {
+                                    target.0
+                                } else {
+                                    box_rect.x + box_rect.width / 2.0 - width / 2.0
+                                };
+                                Some((new_x, box_rect.y - height / 3.0))
+                            }
+                        };
+                        if let Some(s) = scroll {
+                            target = s;
+                        }
+                        revealed = Some((generation, page, rect, zoom));
+                    }
+                }
                 if model.doc.is_some() && model.target_q == 0 && width > 0.0 {
                     model.target_q = scale_q(model.zoom, model.device_scale);
                     first_render = true;
@@ -868,9 +906,19 @@ mod imp {
                 // The render scale lags the zoom (e.g. after a rebuild changed the fitted zoom).
                 let stale = model.target_q != 0
                     && model.target_q != scale_q(model.zoom, model.device_scale);
-                (target.0, target.1, stale)
+                (target.0, target.1, stale, revealed)
             };
             self.configure_adjustments(x, y);
+            if let Some((generation, page, rect, zoom)) = revealed {
+                let scroll = self.scroll();
+                self.model.borrow_mut().synced = Some(Synced {
+                    page,
+                    rect,
+                    generation,
+                    zoom,
+                    scroll,
+                });
+            }
             let pending = self.rerender_timer.borrow().is_some();
             if !first_render && (refit || (stale && !pending)) {
                 self.schedule_rerender();
@@ -878,7 +926,7 @@ mod imp {
             if width > 0.0 && height > 0.0 {
                 self.schedule_update();
             }
-            if refit {
+            if refit || revealed.is_some() {
                 self.emit_changed();
             }
         }
@@ -1211,6 +1259,7 @@ impl PdfView {
         {
             let mut model = self.imp().model.borrow_mut();
             model.doc = None;
+            model.pending_reveal = None;
             model.cache.retain(|_| false);
         }
         self.set_document(generation, page_sizes);
@@ -1418,6 +1467,7 @@ impl PdfView {
         let y = {
             let mut model = imp.model.borrow_mut();
             model.held = None;
+            model.pending_reveal = None;
             let Some(doc) = &model.doc else {
                 return;
             };
@@ -1436,7 +1486,11 @@ impl PdfView {
     /// Scrolls to document coordinates `(x, y)` (clamped to the scrollable range).
     pub fn set_scroll_position(&self, x: f64, y: f64) {
         let imp = self.imp();
-        imp.model.borrow_mut().held = None;
+        {
+            let mut model = imp.model.borrow_mut();
+            model.held = None;
+            model.pending_reveal = None;
+        }
         if let Some(h) = imp.hadj() {
             h.set_value(x);
         }
@@ -1569,28 +1623,37 @@ impl PdfView {
         let imp = self.imp();
         let (width, height) = imp.view_size();
         let (sx, sy) = imp.scroll();
+        let allocated = width > 0.0 && height > 0.0 && self.is_mapped();
         let target = {
             let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
             let Some(doc) = &model.doc else {
                 return;
             };
             if page >= doc.layout.page_count() {
                 return;
             }
-            let zoom = model.zoom;
-            let (x, y) = doc.layout.to_view(page, bx, by, zoom, width);
-            let target = Rect::new(x, y, bw * zoom, bh * zoom);
-            let view = Rect::new(sx, sy, width, height);
-            let scroll = match reveal {
-                Reveal::IfHidden if view.contains(&target) => None,
-                _ => {
-                    let new_x = if target.x >= sx && target.x + target.width <= sx + width {
-                        sx
-                    } else {
-                        target.x + target.width / 2.0 - width / 2.0
-                    };
-                    Some((new_x, target.y - height / 3.0))
+            let generation = doc.generation;
+            let scroll = if allocated {
+                model.pending_reveal = None;
+                let zoom = model.zoom;
+                let (x, y) = doc.layout.to_view(page, bx, by, zoom, width);
+                let target = Rect::new(x, y, bw * zoom, bh * zoom);
+                let view = Rect::new(sx, sy, width, height);
+                match reveal {
+                    Reveal::IfHidden if view.contains(&target) => None,
+                    _ => {
+                        let new_x = if target.x >= sx && target.x + target.width <= sx + width {
+                            sx
+                        } else {
+                            target.x + target.width / 2.0 - width / 2.0
+                        };
+                        Some((new_x, target.y - height / 3.0))
+                    }
                 }
+            } else {
+                model.pending_reveal = Some((generation, page, (bx, by, bw, bh), reveal));
+                None
             };
             model.flash = Some(Flash {
                 page,
@@ -1687,6 +1750,51 @@ impl PdfView {
             && (synced.scroll.0 - sx).abs() < 0.5
             && (synced.scroll.1 - sy).abs() < 0.5;
         unmoved.then_some((synced.page, synced.rect))
+    }
+
+    /// Prioritized candidate points of what the view shows for the Source button (`win.sync-inverse`):
+    /// starts with [`PdfView::sync_point`] (the center of the visible portion of the current page),
+    /// then probes outward vertically and across left/right columns so a Table of Contents, figure,
+    /// bibliography, or two-column gutter at the center still resolves to user source on that page.
+    pub fn sync_points(&self) -> Vec<(u32, f64, f64)> {
+        let mut points = Vec::new();
+        if let Some((page, (x, y, w, h))) = self.shown_highlight() {
+            points.push((page, x + w / 2.0, y + h / 2.0));
+        }
+        let imp = self.imp();
+        let page = self.current_page();
+        let (width, height) = imp.view_size();
+        let (sx, sy) = imp.scroll();
+        let model = imp.model.borrow();
+        let Some(doc) = model.doc.as_ref() else {
+            return points;
+        };
+        let rect = page_rect(&doc.layout, page, model.zoom, width);
+        if rect.width <= 0.0 || rect.height <= 0.0 || model.zoom <= 0.0 {
+            return points;
+        }
+        let span = |start: f64, len: f64, scroll: f64, extent: f64| {
+            let (a, b) = (start.max(scroll), (start + len).min(scroll + extent));
+            if a < b {
+                ((a - start) / model.zoom, (b - start) / model.zoom)
+            } else {
+                (0.0, len / model.zoom)
+            }
+        };
+        let (x0, x1) = span(rect.x, rect.width, sx, width);
+        let (y0, y1) = span(rect.y, rect.height, sy, height);
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        // Center first, then outward vertically and across left/right columns.
+        const Y_FRACS: &[f64] = &[0.50, 0.35, 0.65, 0.22, 0.78, 0.12, 0.88];
+        const X_FRACS: &[f64] = &[0.50, 0.28, 0.72];
+        for &yf in Y_FRACS {
+            let y = lerp(y0, y1, yf);
+            for &xf in X_FRACS {
+                let x = lerp(x0, x1, xf);
+                points.push((page, x, y));
+            }
+        }
+        points
     }
 
     /// The middle of the part of the current page ([`PdfView::current_page`], the toolbar's

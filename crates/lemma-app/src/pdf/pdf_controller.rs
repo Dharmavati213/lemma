@@ -67,37 +67,22 @@ const ACCELS: &[(&str, &[&str])] = &[
 
 /// The pane's backdrop is a shade darker than the window, so the pages stand out.
 const CSS: &str = "
-pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 88%, black); }
+pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 86%, black); }
 @media (prefers-color-scheme: dark) {
-  pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 64%, black); }
+  pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 62%, black); }
 }
-.lemma-pdf-toolbar { min-height: 45px; padding: 0 8px; border-bottom: 1px solid alpha(currentColor, 0.1);
+.lemma-pdf-toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.1);
                      background-color: var(--window-bg-color); }
-.lemma-pdf-toolbar entry { min-height: 26px; padding: 0 6px; border-radius: 6px;
-                           font-feature-settings: 'tnum'; }
-.lemma-pdf-toolbar button { min-height: 28px; min-width: 28px; padding: 2px; border-radius: 6px; }
-.lemma-pdf-toolbar separator { margin: 8px 2px; min-width: 1px; background-color: alpha(currentColor, 0.14); }
-.lemma-pdf-toolbar .zoom-label { min-width: 3.4em; font-feature-settings: 'tnum'; }
-.lemma-pdf-sync { margin: 10px; border-radius: 999px;
-                  background-color: color-mix(in srgb, var(--window-bg-color) 92%, transparent);
-                  border: 1px solid alpha(currentColor, 0.14);
-                  box-shadow: 0 2px 8px alpha(black, 0.14);
-                  opacity: 0.88; transition: opacity 140ms ease; }
+.lemma-pdf-toolbar entry { min-height: 26px; padding: 0 6px; }
+.lemma-pdf-toolbar button { min-height: 26px; min-width: 26px; padding: 2px; }
+.lemma-pdf-toolbar .zoom-label { min-width: 3.4em; }
+.lemma-pdf-sync { margin: 6px; opacity: 0.75; }
 .lemma-pdf-sync:hover { opacity: 1; }
-.lemma-pdf-sync button { min-height: 24px; min-width: 0; padding: 0 10px; font-size: 0.8em;
-                         font-weight: 500; background: transparent; border: none; box-shadow: none;
-                         border-radius: 0; }
-.lemma-pdf-sync button:first-child { border-radius: 999px 0 0 999px;
-                                     border-right: 1px solid alpha(currentColor, 0.12); }
-.lemma-pdf-sync button:last-child { border-radius: 0 999px 999px 0; }
-.lemma-pdf-sync button:hover { background-color: alpha(currentColor, 0.08); }
-.lemma-pdf-sync button:active { background-color: alpha(currentColor, 0.14); }
-.lemma-pdf-sync button image { -gtk-icon-size: 11px; opacity: 0.78; }
-.lemma-pdf-content searchbar > revealer > box { padding: 5px 8px;
-                                                border-bottom: 1px solid alpha(currentColor, 0.1);
-                                                background-color: var(--window-bg-color); }
-.lemma-pdf-content searchbar entry { min-height: 28px; }
-.lemma-pdf-content searchbar button { min-height: 28px; min-width: 28px; padding: 2px; }
+.lemma-pdf-sync button { min-height: 20px; min-width: 0; padding: 0 7px; font-size: 0.8em; }
+.lemma-pdf-sync button image { -gtk-icon-size: 10px; }
+.lemma-pdf-content searchbar > revealer > box { padding: 4px 6px; }
+.lemma-pdf-content searchbar entry { min-height: 26px; }
+.lemma-pdf-content searchbar button { min-height: 26px; min-width: 26px; padding: 2px; }
 .lemma-pdf-search-count { min-width: 4.5em; }
 ";
 
@@ -511,19 +496,47 @@ impl Inner {
         match searched {
             Some((file, line, ..)) => self.show_source(file, line),
             None => {
-                self.view.inverse_search_current();
+                let points = self.view.sync_points();
+                if points.is_empty() {
+                    if let Some(state) = self.state.upgrade() {
+                        state.toast("No source location found at this point");
+                    }
+                } else {
+                    self.send(PdfCmd::InversePoints { points });
+                }
             }
         }
     }
 
     /// Opens `file` at the 1-based `line`. From a PDF in its own window, the editor's window
-    /// comes forward.
+    /// comes forward. Reuses an already-open tab (including across symlinks) and never creates
+    /// a blank tab for a missing source file.
     fn show_source(&self, file: PathBuf, line: u32) {
         let Some(state) = self.state.upgrade() else {
             return;
         };
         if detach::is_detached(&state) {
             state.window.present();
+        }
+        let normalized = crate::workspace::normalize(&file);
+        let existing = state
+            .editors()
+            .into_iter()
+            .find(|e| e.document().path() == normalized)
+            .or_else(|| {
+                let target = lemma_core::canonicalize(&file).ok()?;
+                state.editors().into_iter().find(|e| {
+                    lemma_core::canonicalize(e.document().path()).ok().as_ref() == Some(&target)
+                })
+            });
+        if let Some(editor) = existing {
+            state.select_editor(&editor);
+            diagnostics_panel::goto_line(&editor, line);
+            return;
+        }
+        if !file.is_file() {
+            state.toast(&format!("Source file not found: {}", file.display()));
+            return;
         }
         glib::spawn_future_local(async move {
             let opened = diagnostics_panel::open_at_line(&state, &file, Some(line)).await;
@@ -567,7 +580,16 @@ impl Inner {
                 Some(target) => self.show_source(target.file, target.line),
                 None => {
                     if let Some(state) = self.state.upgrade() {
-                        state.toast("No source location found at this point");
+                        let missing_synctex = self
+                            .shown
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|(_, pdf)| !has_synctex(pdf));
+                        if missing_synctex {
+                            state.toast("This PDF has no SyncTeX data; build with F5");
+                        } else {
+                            state.toast("No source location found at this point");
+                        }
                     }
                 }
             },
@@ -735,7 +757,11 @@ impl Inner {
             if reveal.is_some()
                 && let Some(state) = self.state.upgrade()
             {
-                state.toast("This line has no position in the PDF");
+                if shown.as_deref().is_some_and(|pdf| !has_synctex(pdf)) {
+                    state.toast("This PDF has no SyncTeX data; build with F5");
+                } else {
+                    state.toast("This line has no position in the PDF");
+                }
             }
             return;
         };
@@ -921,6 +947,11 @@ impl Drop for Inner {
     }
 }
 
+/// True when `pdf` has a `.synctex.gz` or `.synctex` file next to it.
+fn has_synctex(pdf: &Path) -> bool {
+    pdf.with_extension("synctex.gz").is_file() || pdf.with_extension("synctex").is_file()
+}
+
 /// Hands `pdf` to the system: its default application for PDFs, or the file manager with the
 /// file selected.
 async fn launch(
@@ -979,7 +1010,7 @@ fn build_toolbar() -> Toolbar {
     let page = gtk::Entry::builder()
         .width_chars(3)
         .max_width_chars(4)
-        .xalign(0.5)
+        .xalign(1.0)
         .input_purpose(gtk::InputPurpose::Digits)
         .tooltip_text("Go to Page")
         .valign(gtk::Align::Center)
@@ -1075,7 +1106,7 @@ fn build_sync_buttons() -> gtk::Box {
             .tooltip_text(tooltip)
             .action_name(action)
             .focus_on_click(false)
-            .css_classes(["flat"])
+            .css_classes(["osd"])
             .build();
         button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
         button

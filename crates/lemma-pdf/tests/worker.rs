@@ -501,6 +501,17 @@ fn forward_and_inverse_go_through_synctex() {
         }
         other => panic!("expected an Inverse target, got {other:?}"),
     }
+    pdf.send(PdfCmd::InversePoints {
+        points: vec![(0, 306.0, 396.0), (0, 306.0, 300.0)],
+    });
+    match next(&rx) {
+        PdfEvent::Inverse {
+            target: Some(target),
+        } => {
+            assert!(target.file.ends_with("main.tex"), "{target:?}");
+        }
+        other => panic!("expected Inverse target on page 1, got {other:?}"),
+    }
     pdf.send(PdfCmd::Forward {
         file: fixture("proj/chapters/yoneda.tex"),
         line: 26,

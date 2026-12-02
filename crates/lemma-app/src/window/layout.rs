@@ -76,7 +76,7 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         .build();
     let empty_actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
+        .spacing(8)
         .halign(gtk::Align::Center)
         .homogeneous(true)
         .build();
@@ -135,7 +135,6 @@ pub(super) fn build(app: &adw::Application) -> Layout {
     sidebar.split.set_content(Some(&agent_split));
 
     let toolbar = adw::ToolbarView::new();
-    toolbar.set_top_bar_style(adw::ToolbarStyle::RaisedBorder);
     toolbar.add_top_bar(&header.bar);
     toolbar.add_top_bar(&banner);
     toolbar.set_content(Some(&sidebar.split));
@@ -247,14 +246,9 @@ fn build_header() -> Header {
         .build();
     let build_indicator = adw::Bin::new();
     let review_summary = adw::Bin::new();
-    let pane_sep = gtk::Separator::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .css_classes(["lemma-header-sep"])
-        .build();
     bar.pack_end(&menu_button);
     bar.pack_end(&agent_button);
     bar.pack_end(&pdf_button);
-    bar.pack_end(&pane_sep);
     bar.pack_end(&build_button);
     bar.pack_end(&build_indicator);
     bar.pack_end(&review_summary);

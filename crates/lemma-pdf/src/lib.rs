@@ -278,6 +278,10 @@ pub enum PdfCmd {
     /// Inverse search at a point of the 0-based `page` (bp, top-left origin, on the page as displayed);
     /// answered with [`PdfEvent::Inverse`].
     Inverse { page: u32, x_bp: f64, y_bp: f64 },
+    /// Inverse search over a prioritized list of candidate `(0-based page, x_bp, y_bp)` points
+    /// (on the page as displayed), returning the first user source location found in one
+    /// [`PdfEvent::Inverse`].
+    InversePoints { points: Vec<(u32, f64, f64)> },
     /// The links of the 0-based `page`; answered with [`PdfEvent::Links`].
     Links { page: u32 },
     /// Searches every page of the current document for `query`, from the 0-based page `start`

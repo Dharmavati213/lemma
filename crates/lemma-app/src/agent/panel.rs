@@ -2209,13 +2209,12 @@ impl Inner {
         let mode_picker = picker("Mode");
         let model_picker = picker("Model");
         let effort_picker = picker("Effort");
-        let pickers = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        pickers.set_margin_top(2);
+        let pickers = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         pickers.append(&mode_picker);
         pickers.append(&model_picker);
         pickers.append(&effort_picker);
         pickers.set_visible(false);
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 2);
         header.add_css_class("lemma-agent-header");
         header.append(&top);
         header.append(&pickers);
@@ -2319,10 +2318,10 @@ impl Inner {
         let prompt = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
-            .top_margin(8)
-            .bottom_margin(8)
-            .left_margin(10)
-            .right_margin(10)
+            .top_margin(4)
+            .bottom_margin(4)
+            .left_margin(4)
+            .right_margin(4)
             .build();
         prompt.add_css_class("lemma-agent-prompt-text");
         // The visible placeholder is a separate label a screen reader does not connect.
@@ -2334,8 +2333,8 @@ impl Inner {
             .label("Ask Claude…")
             .xalign(0.0)
             .yalign(0.0)
-            .margin_start(11)
-            .margin_top(8)
+            .margin_start(6)
+            .margin_top(4)
             .can_target(false)
             .build();
         placeholder.add_css_class("dim-label");
@@ -2344,7 +2343,7 @@ impl Inner {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
             .max_content_height(200)
-            .min_content_height(46)
+            .min_content_height(40)
             .hexpand(true)
             .build();
         let prompt_overlay = gtk::Overlay::builder().child(&prompt_scroller).build();
@@ -6579,62 +6578,40 @@ fn add_actions(state: &Rc<WindowState>) {
 }
 
 const CSS: &str = "
-.lemma-agent-panel { border-left: 1px solid alpha(currentColor, 0.08); }
-.lemma-agent-header { padding: 8px 8px 6px 12px; border-bottom: 1px solid alpha(currentColor, 0.08);
-                      background-color: var(--window-bg-color); }
-.lemma-agent-header dropdown > button { padding: 2px 8px; min-height: 24px; font-size: 0.88em;
-                                        border-radius: 6px; background-color: alpha(currentColor, 0.055); }
-.lemma-agent-header dropdown > button:hover { background-color: alpha(currentColor, 0.11); }
+.lemma-agent-header { padding: 6px 6px 4px 12px; border-bottom: 1px solid alpha(currentColor, 0.1); }
+.lemma-agent-header dropdown > button { padding: 2px 6px; min-height: 24px; font-size: 0.9em; }
 .lemma-agent-transcript { background: none; }
-.lemma-agent-transcript > row { padding: 5px 12px; background: none; }
+.lemma-agent-transcript > row { padding: 4px 10px; background: none; }
 .lemma-agent-transcript > row:hover, .lemma-agent-transcript > row:selected { background: none; }
-.lemma-agent-user { background-color: alpha(@accent_bg_color, 0.12);
-                    border: 1px solid alpha(@accent_color, 0.22);
-                    border-radius: 12px; padding: 8px 12px; }
-.lemma-agent-message label { line-height: 1.25; }
+.lemma-agent-user { background-color: alpha(@accent_bg_color, 0.12); border-radius: 6px; padding: 6px 10px; }
+.lemma-agent-message label { line-height: 1.15; }
 .lemma-agent-thought { font-style: italic; }
-.lemma-md-code { background-color: alpha(currentColor, 0.055);
-                 border: 1px solid alpha(currentColor, 0.08);
-                 border-radius: 8px; padding: 4px 10px 8px 10px; }
+.lemma-md-code { background-color: alpha(currentColor, 0.06); border-radius: 6px; padding: 2px 8px 6px 8px; }
 .lemma-md-code-text { font-size: 0.92em; }
 .lemma-md-copy { min-height: 20px; min-width: 20px; padding: 0; }
 .lemma-md-quote { border-left: 3px solid alpha(currentColor, 0.25); padding-left: 8px; }
-.lemma-md-table { border: 1px solid alpha(currentColor, 0.15); border-radius: 6px; }
-.lemma-md-table label { padding: 3px 8px; }
-.lemma-tool-card { padding: 6px 10px; border-radius: 8px;
-                   background-color: alpha(currentColor, 0.045);
-                   border: 1px solid alpha(currentColor, 0.07); }
-button.lemma-tool-card:hover { background-color: alpha(currentColor, 0.085); }
+.lemma-md-table { border: 1px solid alpha(currentColor, 0.15); border-radius: 4px; }
+.lemma-md-table label { padding: 2px 6px; }
+.lemma-tool-card { padding: 4px 8px; border-radius: 6px; background-color: alpha(currentColor, 0.04); }
 .lemma-tool-link { color: @accent_color; }
-.lemma-agent-plan { padding: 8px 12px; border-radius: 10px;
-                    background-color: alpha(currentColor, 0.045);
-                    border: 1px solid alpha(currentColor, 0.08); }
-.lemma-permission { padding: 10px 12px; border-radius: 12px; border: 1px solid alpha(@warning_color, 0.55);
+.lemma-agent-plan { padding: 6px 10px; border-radius: 6px; background-color: alpha(currentColor, 0.04); }
+.lemma-permission { padding: 8px 10px; border-radius: 6px; border: 1px solid alpha(@warning_color, 0.6);
                     background-color: alpha(@warning_color, 0.08); }
 .lemma-permission:focus-visible { outline: 2px solid alpha(@accent_color, 0.8); outline-offset: -2px; }
 .lemma-tool-quiet { padding: 0 8px; }
 .lemma-agent-notice { font-size: 0.92em; opacity: 0.8; }
 .lemma-agent-error { color: @error_color; }
-.lemma-agent-setup { margin: 8px 10px; padding: 10px 12px; border-radius: 10px;
-                     background-color: alpha(currentColor, 0.05);
-                     border: 1px solid alpha(currentColor, 0.08); }
+.lemma-agent-setup { margin: 6px 8px; padding: 8px 10px; border-radius: 6px; background-color: alpha(currentColor, 0.05); }
 .lemma-agent-setup textview { font-size: 0.85em; background: none; }
-.lemma-agent-hint { margin: 4px 10px 6px 10px; padding: 8px 10px; border-radius: 8px;
-                    background-color: alpha(@accent_bg_color, 0.12);
-                    border: 1px solid alpha(@accent_color, 0.2); }
-.lemma-agent-prompt-area { padding: 8px 10px 8px 10px; border-top: 1px solid alpha(currentColor, 0.09);
-                           background-color: var(--window-bg-color); }
-.lemma-agent-prompt { border-radius: 12px; border: 1px solid alpha(currentColor, 0.16);
-                      background-color: @view_bg_color;
-                      transition: border-color 140ms ease, box-shadow 140ms ease; }
-.lemma-agent-prompt:focus-within { border-color: alpha(@accent_color, 0.85);
-                                   box-shadow: 0 0 0 2px alpha(@accent_color, 0.2); }
+.lemma-agent-hint { margin: 0 8px 6px 8px; padding: 6px 8px; border-radius: 6px; background-color: alpha(@accent_bg_color, 0.12); }
+.lemma-agent-prompt-area { padding: 6px 8px 6px 8px; border-top: 1px solid alpha(currentColor, 0.1); }
+.lemma-agent-prompt { border-radius: 6px; border: 1px solid alpha(currentColor, 0.15); background-color: @view_bg_color; }
+.lemma-agent-prompt:focus-within { border-color: alpha(@accent_color, 0.8); }
 .lemma-agent-prompt textview, .lemma-agent-prompt textview text { background: none; }
-.lemma-agent-chip { font-size: 0.85em; padding: 2px 9px; border-radius: 99px;
-                    background-color: alpha(@accent_bg_color, 0.15); }
-.lemma-agent-suggest row { padding: 3px 10px; }
+.lemma-agent-chip { font-size: 0.85em; padding: 1px 6px; border-radius: 4px; background-color: alpha(@accent_bg_color, 0.15); }
+.lemma-agent-suggest row { padding: 2px 8px; }
 .lemma-agent-attachments > flowboxchild { padding: 0; }
-.lemma-agent-attachment { font-size: 0.85em; padding: 2px 2px 2px 6px; border-radius: 8px;
+.lemma-agent-attachment { font-size: 0.85em; padding: 2px 2px 2px 4px; border-radius: 6px;
                           background-color: alpha(currentColor, 0.07); }
 .lemma-agent-attachment button { min-height: 20px; min-width: 20px; padding: 0; }
 .lemma-agent-attachment-preview { border-radius: 4px; }
