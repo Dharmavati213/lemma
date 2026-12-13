@@ -14,6 +14,7 @@
 
 mod batch;
 mod check;
+mod gap_text;
 mod ids;
 mod journal;
 mod model;
@@ -32,6 +33,7 @@ use crate::{
     EditClass, Hunk, HunkDelta, HunkId, PersistedHunk, PersistedReview, ReviewError, ReviewEvent,
     TurnEdit, TurnRange, UndoAction,
 };
+use gap_text::GapText;
 use journal::{Accepted, Entry, Journal};
 use lemma_core::{Origin, TextEdit, fnv1a64};
 use records::{Kind, Records, Step, covers};
@@ -96,7 +98,7 @@ fn hunk_id(old: &str, new: &str, occurrence: u64) -> HunkId {
 /// [`on_edit`]: FileReview::on_edit
 #[derive(Clone, Debug)]
 pub struct FileReview {
-    baseline: String,
+    baseline: GapText,
     hunks: Vec<Hunk>,
     meta: Vec<Meta>,
     events: Vec<ReviewEvent>,
@@ -204,7 +206,7 @@ impl FileReview {
             .map_or(0, |d| d.as_secs());
         Self {
             current_len: baseline.len(),
-            baseline,
+            baseline: GapText::from(baseline),
             hunks: Vec::new(),
             meta: Vec::new(),
             events: Vec::new(),
@@ -243,7 +245,7 @@ impl FileReview {
     /// The baseline: the text before the agent's edits, plus accepted hunks and the user's own
     /// edits outside hunks.
     pub fn baseline(&self) -> &str {
-        &self.baseline
+        self.baseline.as_str()
     }
 
     /// All hunks, in text order, non-overlapping.
@@ -298,7 +300,7 @@ impl FileReview {
     /// undoable: so each change drops the records of Lemma's own edits that only they would take
     /// up (an agent edit's, a reject's once undone), and while the text is in no buffer, agent
     /// edits are not recorded. The records of rejects stay, for Alt+U
-    /// ([`undo_review_action`](Self::undo_review_action)).
+    /// ([`undo_last_review_action`](Self::undo_last_review_action)).
     pub fn set_in_buffer(&mut self, in_buffer: bool) {
         self.records.set_closed(!in_buffer);
         self.baseline_changed();
@@ -629,14 +631,13 @@ impl FileReview {
     fn slide_context(&self, k: usize, a: usize, end: usize) -> (Vec<u8>, Vec<u8>) {
         let (h, text) = (&self.hunks[k], self.meta[k].new_text.as_bytes());
         let (cs, ce) = (h.cur_bytes.start, h.cur_bytes.end);
-        let base = self.baseline.as_bytes();
         // Gap before the hunk: current [lo, cs) is baseline [bs - (cs - lo), bs).
         let lo = k.checked_sub(1).map_or(0, |p| self.hunks[p].cur_bytes.end);
         let from = a.saturating_sub(turns::MAX_SLIDE).max(lo);
         let mut before = Vec::with_capacity(a - from);
         if from < cs {
             let bs = h.base_bytes.start;
-            before.extend_from_slice(&base[bs - (cs - from)..bs]);
+            self.baseline.push_bytes(bs - (cs - from)..bs, &mut before);
         }
         before.extend_from_slice(&text[from.max(cs) - cs..a - cs]);
         // Gap after it: current [ce, hi) is baseline [be, be + (hi - ce)).
@@ -649,7 +650,7 @@ impl FileReview {
         after.extend_from_slice(&text[end - cs..to.min(ce).max(end) - cs]);
         if to > ce {
             let be = h.base_bytes.end;
-            after.extend_from_slice(&base[be..be + (to - ce)]);
+            self.baseline.push_bytes(be..be + (to - ce), &mut after);
         }
         (before, after)
     }
@@ -736,16 +737,45 @@ impl FileReview {
     /// follows the formula above.
     pub fn on_edit(&mut self, e: &TextEdit, origin: Origin) -> EditClass {
         let (a, b) = (e.range.start, e.range.end);
-        if a > b
-            || b > self.expected_len()
-            || !self.is_char_boundary(a)
-            || !self.is_char_boundary(b)
-        {
+        if a > b || b > self.expected_len() {
             // A change bypassed on_edit; `recompute` resynchronizes the hunks with the buffer.
             debug_assert!(false, "edit {:?} does not fit the reviewed text", e.range);
             return EditClass::Outside;
         }
-        let (class, first) = self.classify(a, b);
+        let first = self.first_ending_after(a);
+        let mut growth_first: Option<isize> = None;
+        let a_ok = match self.hunks.get(first) {
+            Some(h) if h.cur_bytes.start <= a => self.meta[first]
+                .new_text
+                .is_char_boundary(a - h.cur_bytes.start),
+            _ => {
+                let g = self.growth_before(first);
+                growth_first = Some(g);
+                self.baseline.is_char_boundary(offset(a, -g))
+            }
+        };
+        let b_ok = a_ok
+            && (b == a
+                || if let Some(g) = growth_first
+                    && self.hunks.get(first).is_none_or(|h| b < h.cur_bytes.start)
+                {
+                    self.baseline.is_char_boundary(offset(b, -g))
+                } else if let Some(h) = self.hunks.get(first)
+                    && h.cur_bytes.start <= b
+                    && b <= h.cur_bytes.end
+                {
+                    self.meta[first]
+                        .new_text
+                        .is_char_boundary(b - h.cur_bytes.start)
+                } else {
+                    self.is_char_boundary(b)
+                });
+        if !b_ok {
+            // A change bypassed on_edit; `recompute` resynchronizes the hunks with the buffer.
+            debug_assert!(false, "edit {:?} does not fit the reviewed text", e.range);
+            return EditClass::Outside;
+        }
+        let class = self.classify_at(first, a, b);
         if a == b && e.text.is_empty() {
             return class;
         }
@@ -795,7 +825,7 @@ impl FileReview {
         }
         // What the user's edit replaces, to record it.
         let replaced = (origin == Origin::User)
-            .then(|| self.current_text(&(a..b)))
+            .then(|| self.current_text_at(&(a..b), first, growth_first))
             .flatten();
         self.journal.track(a, b, e.text.len());
         // Whether the text the edit takes out is the agent's (not accepted), for the user's
@@ -837,7 +867,7 @@ impl FileReview {
             (origin == Origin::History
                 && user_step.is_none()
                 && claim.is_none_or(|c| c.record.is_none()))
-            .then(|| self.current_text(&(a..b)))
+            .then(|| self.current_text_at(&(a..b), first, growth_first))
             .flatten()
         });
         // What the edit takes out, and where the change it reverses went (see `Stepped`).
@@ -1056,7 +1086,11 @@ impl FileReview {
                 }
             }
             (None, Origin::User | Origin::History, EditClass::Outside) => {
-                if let Some(at) = self.fold_into_baseline(first, a, b, &e.text) {
+                let at = offset(
+                    a,
+                    -growth_first.unwrap_or_else(|| self.growth_before(first)),
+                );
+                if self.fold_at(first, at, a, b, &e.text) {
                     actual = whole(Some(at));
                     self.current_len = grown;
                     if a < b {
@@ -1086,7 +1120,10 @@ impl FileReview {
             (None, Origin::User | Origin::History, EditClass::Inside(_))
                 if !undoes_inside && self.inside_unchanged(first, a, b) =>
             {
-                let at = offset(a, -self.growth_before(first));
+                let at = offset(
+                    a,
+                    -growth_first.unwrap_or_else(|| self.growth_before(first)),
+                );
                 if self.fold_both(a, b, at, &e.text) {
                     actual = whole(Some(at));
                     self.current_len = grown;
@@ -1272,28 +1309,26 @@ impl FileReview {
     /// Hunks keep their [`HunkId`] when their texts are unchanged, `user_touched` carries over to
     /// the hunks that overlap a touched one, and a hunk re-opened by undoing a reject gets its old
     /// id back. The delta is relative to the previous `recompute`: hunks that appeared in between
-    /// (from `on_edit`, `accept`, `undo_review_action`) count as added when they remain.
+    /// (from `on_edit`, `accept`, `undo_last_review_action`) count as added when they remain.
     pub fn recompute(&mut self, current: &str) -> HunkDelta {
         self.generation += 1;
-        let diff = LineDiff::new(&self.baseline, current);
+        let base = self.baseline.as_str();
+        let diff = LineDiff::new(base, current);
         let mut raw = diff.hunks(false);
         let candidates: Vec<ids::Candidate> = raw
             .iter()
             .map(|h| ids::Candidate {
                 cur: h.new_bytes.clone(),
-                pair: pair_hash(
-                    &self.baseline[h.old_bytes.clone()],
-                    &current[h.new_bytes.clone()],
-                ),
+                pair: pair_hash(&base[h.old_bytes.clone()], &current[h.new_bytes.clone()]),
             })
             .collect();
-        let exact = self.word_spans(&diff, &mut raw, &candidates, current);
+        let exact = self.word_spans(&diff, &mut raw, &candidates, base, current);
         let inherited = ids::inherit(&self.hunks, &self.meta, current, &candidates);
         let mut hunks = Vec::with_capacity(raw.len());
         let mut meta = Vec::with_capacity(raw.len());
         let all = raw.into_iter().zip(candidates).zip(inherited).zip(exact);
         for (((h, c), inherited), exact_words) in all {
-            let old_text = self.baseline[h.old_bytes.clone()].to_owned();
+            let old_text = base[h.old_bytes.clone()].to_owned();
             let new_text = current[h.new_bytes.clone()].to_owned();
             hunks.push(Hunk {
                 id: hunk_id(&old_text, &new_text, inherited.occurrence),
@@ -1348,6 +1383,7 @@ impl FileReview {
         diff: &LineDiff,
         raw: &mut [LineHunk],
         candidates: &[ids::Candidate],
+        base: &str,
         current: &str,
     ) -> Vec<bool> {
         let known: HashMap<u64, usize> = self
@@ -1359,7 +1395,7 @@ impl FileReview {
             .collect();
         diff.refine_words(raw, Instant::now() + WORD_TIMEOUT, |i, h| {
             let k = *known.get(&candidates[i].pair)?;
-            let same = self.hunks[k].old_text == self.baseline[h.old_bytes.clone()]
+            let same = self.hunks[k].old_text == base[h.old_bytes.clone()]
                 && self.meta[k].new_text == current[h.new_bytes.clone()];
             same.then(|| self.hunks[k].words.clone())
         })
@@ -1379,8 +1415,8 @@ impl FileReview {
     /// Returns the buffer edit that restores old_text; caller applies it with Origin::Review, then recomputes.
     ///
     /// The edit is trimmed to the bytes that differ. A `Rejected` event is queued, and the reject
-    /// is journalled for [`undo_review_action`](Self::undo_review_action) and recorded so that
-    /// buffer undo of the applied edit re-opens the hunk.
+    /// is journalled for [`undo_last_review_action`](Self::undo_last_review_action) and recorded so
+    /// that buffer undo of the applied edit re-opens the hunk.
     pub fn reject(&mut self, id: HunkId, current: &str) -> Result<TextEdit, ReviewError> {
         let k = self.index_of(id)?;
         self.check(current, k..k + 1)?;
@@ -1406,7 +1442,7 @@ impl FileReview {
                 .extend(self.hunks.iter().map(|h| ReviewEvent::Accepted {
                     lines: h.cur_lines.clone(),
                 }));
-            self.baseline = current.to_owned();
+            self.baseline = GapText::from(current.to_owned());
             self.current_len = current.len();
             self.hunks.clear();
             self.meta.clear();
@@ -1446,7 +1482,7 @@ impl FileReview {
             self.attribution.clear();
             self.segments.clear();
             self.unknown.clear();
-            return minimal_edits(current, &self.baseline);
+            return minimal_edits(current, self.baseline.as_str());
         }
         self.records.begin_decision();
         let mut edits = Vec::new();
@@ -1473,22 +1509,7 @@ impl FileReview {
     /// An accept is reverted in the baseline ([`UndoAction::Unaccepted`]); a reject returns the
     /// edits that re-apply the proposal (apply them as `Origin::Review`, one action). Call
     /// [`recompute`](Self::recompute) afterwards either way; the hunk comes back with its old id.
-    /// Actions whose text has been edited since, or that buffer undo already reverted, cannot be
-    /// reverted and are skipped. `None` when nothing is left to revert or `current` is stale.
-    pub fn undo_review_action(&mut self, current: &str) -> Option<UndoAction> {
-        if current.len() != self.expected_len() {
-            return None;
-        }
-        while let Some(entry) = self.journal.pop() {
-            if let Some(action) = self.undo_entry(entry, current) {
-                return Some(action);
-            }
-        }
-        None
-    }
-
-    /// Like [`undo_review_action`](Self::undo_review_action), but only ever the most recent
-    /// accept or reject: when it cannot be reverted (its text was edited since, or buffer undo
+    /// When the most recent decision cannot be reverted (its text was edited since, or buffer undo
     /// already reverted it), it is dropped from the journal and `None` is returned; older ones
     /// stay as they are. `None` too when nothing is journalled or `current` is stale.
     pub fn undo_last_review_action(&mut self, current: &str) -> Option<UndoAction> {
@@ -1532,7 +1553,7 @@ impl FileReview {
     pub fn to_persisted(&self, path: PathBuf, current: &str) -> PersistedReview {
         PersistedReview {
             path,
-            baseline: self.baseline.clone(),
+            baseline: self.baseline.to_owned_string(),
             current_hash: fnv1a64(&[current.as_bytes()]),
             created_unix: self.created_unix,
             attribution: self
@@ -1715,7 +1736,8 @@ impl FileReview {
         let mut next = picked.iter().copied().peekable();
         for (k, (h, m)) in self.hunks.iter_mut().zip(&self.meta).enumerate() {
             if next.next_if_eq(&k).is_some() {
-                baseline.push_str(&self.baseline[pos..h.base_bytes.start]);
+                self.baseline
+                    .push_range(pos..h.base_bytes.start, &mut baseline);
                 baseline.push_str(&m.new_text);
                 pos = h.base_bytes.end;
                 delta += signed(m.new_text.len()) - signed(h.old_text.len());
@@ -1725,8 +1747,9 @@ impl FileReview {
                 shift_lines(&mut h.base_lines, lines);
             }
         }
-        baseline.push_str(&self.baseline[pos..]);
-        self.baseline = baseline;
+        self.baseline
+            .push_range(pos..self.baseline.len(), &mut baseline);
+        self.baseline = GapText::from(baseline);
         let mut regions = Vec::with_capacity(picked.len());
         let mut events = Vec::with_capacity(picked.len());
         for &k in picked.iter().rev() {
@@ -1863,7 +1886,7 @@ impl FileReview {
             return None;
         }
         let bs = crate::text::offset(s, -self.growth_before(i));
-        if self.baseline.get(bs..bs + (e - s)) != Some(r.new_text.as_str()) {
+        if !self.baseline.range_eq(bs..bs + (e - s), &r.new_text) {
             return None;
         }
         let (cur_line, base_line) = self.gap_lines(i, bs);

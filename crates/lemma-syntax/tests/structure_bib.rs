@@ -20,6 +20,7 @@ fn entry(
         year: year.map(str::to_owned),
         title: title.map(str::to_owned),
         line,
+        ..BibEntry::default()
     }
 }
 
@@ -58,22 +59,31 @@ fn fixture_refs_bib() {
     assert_eq!(
         scan_bib(&text),
         vec![
-            entry(
-                "SGA1",
-                "book",
-                Some("Grothendieck, Alexander"),
-                Some("1971"),
-                Some("Rev{\\^e}tements {\\'e}tales et groupe fondamental (SGA 1)"),
-                0
-            ),
-            entry(
-                "Vistoli",
-                "incollection",
-                Some("Vistoli, Angelo"),
-                Some("2005"),
-                Some("Grothendieck topologies, fibered categories and descent theory"),
-                8
-            ),
+            BibEntry {
+                venue: Some("Springer".into()),
+                volume: Some("224".into()),
+                ..entry(
+                    "SGA1",
+                    "book",
+                    Some("Grothendieck, Alexander"),
+                    Some("1971"),
+                    Some("Rev{\\^e}tements {\\'e}tales et groupe fondamental (SGA 1)"),
+                    0
+                )
+            },
+            BibEntry {
+                venue: Some("Fundamental Algebraic Geometry".into()),
+                volume: Some("123".into()),
+                pages: Some("1--104".into()),
+                ..entry(
+                    "Vistoli",
+                    "incollection",
+                    Some("Vistoli, Angelo"),
+                    Some("2005"),
+                    Some("Grothendieck topologies, fibered categories and descent theory"),
+                    8
+                )
+            },
             entry(
                 "Stacks",
                 "misc",
@@ -82,14 +92,17 @@ fn fixture_refs_bib() {
                 Some("The Stacks project"),
                 18
             ),
-            entry(
-                "MacLane",
-                "book",
-                Some("Mac Lane, Saunders"),
-                Some("1998"),
-                Some("Categories for the Working Mathematician"),
-                24
-            ),
+            BibEntry {
+                venue: Some("Springer".into()),
+                ..entry(
+                    "MacLane",
+                    "book",
+                    Some("Mac Lane, Saunders"),
+                    Some("1998"),
+                    Some("Categories for the Working Mathematician"),
+                    24
+                )
+            },
         ]
     );
 }
@@ -211,4 +224,96 @@ fn empty_and_garbage() {
         scan_bib("@misc{k, title = {é — ü}}")[0].title.as_deref(),
         Some("é — ü")
     );
+}
+
+#[test]
+fn captures_rich_publication_and_preprint_metadata() {
+    let text = r#"
+@article{deligne,
+  author = {Deligne, Pierre},
+  title = {La conjecture de Weil. I},
+  publisher = {IHES},
+  journal = {Publ. Math. IH{\'E}S},
+  volume = {43},
+  pages = {273--307},
+  year = {1974},
+  doi = {10.1007/BF02684373},
+  note = {ignored}
+}
+@article{preprint,
+  author = {Scholze, Peter},
+  title = {Perfectoid spaces},
+  journaltitle = {Publ. Math. IHES},
+  eprint = {1111.4914},
+  archivePrefix = {arXiv},
+  primaryClass = {math.NT},
+  date = {2012-11-01}
+}
+@misc{biblatex_preprint,
+  author = {Lurie, Jacob},
+  title = {Higher Topos Theory},
+  eprint = {math/0608040},
+  eprinttype = {arXiv},
+  eprintclass = {math.CT}
+}
+"#;
+    let entries = scan_bib(text);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].venue.as_deref(), Some("Publ. Math. IH{\\'E}S"));
+    assert_eq!(entries[0].volume.as_deref(), Some("43"));
+    assert_eq!(entries[0].pages.as_deref(), Some("273--307"));
+    assert_eq!(entries[0].doi.as_deref(), Some("10.1007/BF02684373"));
+    assert_eq!(entries[0].eprint, None);
+
+    assert_eq!(entries[1].venue.as_deref(), Some("Publ. Math. IHES"));
+    assert_eq!(entries[1].eprint.as_deref(), Some("1111.4914"));
+    assert_eq!(entries[1].archive_prefix.as_deref(), Some("arXiv"));
+    assert_eq!(entries[1].primary_class.as_deref(), Some("math.NT"));
+
+    assert_eq!(entries[2].eprint.as_deref(), Some("math/0608040"));
+    assert_eq!(entries[2].archive_prefix.as_deref(), Some("arXiv"));
+    assert_eq!(entries[2].primary_class.as_deref(), Some("math.CT"));
+}
+
+#[test]
+fn preserves_protecting_braces_on_corporate_authors_with_and() {
+    let text = r#"
+@misc{stacks,
+  author = {{The Stacks project and contributors}},
+  title = {{Algebra and Geometry}},
+  year = {2026}
+}
+@misc{stacks_plain,
+  author = {{The Stacks project authors}},
+  year = {2026}
+}
+@book{ed_corp,
+  editor = {{{Society for Math and Others}}},
+  year = {2025}
+}
+@misc{comma_corp,
+  author = {{Bourbaki, Inc.}},
+  year = {2024}
+}
+"#;
+    let entries = scan_bib(text);
+    assert_eq!(entries.len(), 4);
+    // Preserves one layer of `{...}` on corporate author/editor with `and`, `others`, or `,`.
+    assert_eq!(
+        entries[0].author.as_deref(),
+        Some("{The Stacks project and contributors}")
+    );
+    // Non-author fields still strip outer braces.
+    assert_eq!(entries[0].title.as_deref(), Some("Algebra and Geometry"));
+    // Braced author without `and`/`others`/`,` keeps existing stripped representation.
+    assert_eq!(
+        entries[1].author.as_deref(),
+        Some("The Stacks project authors")
+    );
+    // Multiple brace layers collapse to a single protecting layer.
+    assert_eq!(
+        entries[2].author.as_deref(),
+        Some("{Society for Math and Others}")
+    );
+    assert_eq!(entries[3].author.as_deref(), Some("{Bourbaki, Inc.}"));
 }

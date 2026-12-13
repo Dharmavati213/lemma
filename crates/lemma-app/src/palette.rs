@@ -73,6 +73,8 @@ const RECENT_BONUS: i32 = 10;
 const RECENT_STEP: i32 = 2;
 /// A match on the action's name instead of its label scores this much less.
 const NAME_PENALTY: i32 = 6;
+/// A match on an action's search keywords scores this much less than a direct label match.
+const KEYWORD_PENALTY: i32 = 12;
 /// The reason shown for a disabled action that does not say why.
 const DEFAULT_REASON: &str = "Not available right now";
 /// The reason shown for a disabled quick action that needs a selection.
@@ -98,6 +100,8 @@ pub struct Command {
     pub reason: Option<String>,
     /// The state of a switch (a boolean stateful action), `None` for other actions.
     pub state: Option<bool>,
+    /// Extra search keywords matched below the label.
+    pub keywords: &'static [&'static str],
 }
 
 /// The action `name` (`win.x` / `app.x`) as registered on the window or the application.
@@ -150,7 +154,12 @@ pub fn commands(state: &WindowState) -> Vec<Command> {
             .map(|a| a.to_string())
             .collect()
     };
-    let command = |name: &str, label: String, group: ShortcutGroup, quick, action: &gio::Action| {
+    let command = |name: &str,
+                   label: String,
+                   group: ShortcutGroup,
+                   quick,
+                   keywords: &'static [&'static str],
+                   action: &gio::Action| {
         let enabled = action.is_enabled();
         let state_value = action
             .state()
@@ -166,6 +175,7 @@ pub fn commands(state: &WindowState) -> Vec<Command> {
             enabled,
             reason: None,
             state: state_value,
+            keywords,
         }
     };
     let mut out = Vec::new();
@@ -177,7 +187,14 @@ pub fn commands(state: &WindowState) -> Vec<Command> {
         if action.parameter_type().is_some() || !seen.insert(d.name.clone()) {
             continue;
         }
-        let mut c = command(&d.name, d.label.clone(), d.group, false, &action);
+        let mut c = command(
+            &d.name,
+            d.label.clone(),
+            d.group,
+            false,
+            d.keywords,
+            &action,
+        );
         if !c.enabled {
             c.reason = Some(d.unavailable.unwrap_or_else(|| DEFAULT_REASON.to_owned()));
         }
@@ -205,6 +222,7 @@ pub fn commands(state: &WindowState) -> Vec<Command> {
             template.name.clone(),
             ShortcutGroup::Agent,
             true,
+            &[],
             &action,
         );
         if !c.enabled {
@@ -238,6 +256,7 @@ pub fn commands(state: &WindowState) -> Vec<Command> {
                 label_from_name(&short),
                 ShortcutGroup::General,
                 false,
+                &[],
                 &action,
             );
             if !c.enabled {
@@ -349,6 +368,33 @@ pub fn rank(commands: &[Command], query: &str, recent: &[String]) -> Vec<Ranked>
             }
         }
     }
+    let keywords: Vec<String> = commands
+        .iter()
+        .map(|c| {
+            if c.keywords.is_empty() {
+                String::new()
+            } else {
+                format!("{} {}", c.label, c.keywords.join(" "))
+            }
+        })
+        .collect();
+    for m in matcher.match_list(&keywords) {
+        let index = m.index as usize;
+        if commands[index].keywords.is_empty() {
+            continue;
+        }
+        let score = i32::from(m.score) - KEYWORD_PENALTY;
+        match &mut best[index] {
+            Some(b) => b.score = b.score.max(score),
+            None => {
+                best[index] = Some(Ranked {
+                    index,
+                    score,
+                    positions: Vec::new(),
+                });
+            }
+        }
+    }
     let mut out: Vec<Ranked> = best
         .into_iter()
         .flatten()
@@ -380,6 +426,13 @@ pub fn rank(commands: &[Command], query: &str, recent: &[String]) -> Vec<Ranked>
 thread_local! {
     /// The recently run commands, most recent first; `None` until first loaded.
     static RECENT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// Bumped whenever [`RECENT`] is populated, replaced, or forgotten so an in-flight
+    /// background preload never overwrites a newer state.
+    static RECENT_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump_recent_gen() {
+    RECENT_GEN.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
 /// The file the recent commands are kept in, for interactive windows with a state directory.
@@ -393,19 +446,101 @@ fn recent_file(state: &WindowState) -> Option<PathBuf> {
         .map(|p| p.state_dir.join("palette.json"))
 }
 
-/// The recently run commands, most recent first (read from the state directory the first time).
-pub fn recent_for(state: &WindowState) -> Vec<String> {
-    if let Some(list) = RECENT.with_borrow(Clone::clone) {
-        return list;
-    }
-    let list: Vec<String> = recent_file(state)
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+/// Parses and filters `palette.json` text into at most [`MAX_RECENT`] valid action names.
+fn parse_recent(text: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(text)
         .unwrap_or_default()
         .into_iter()
         .filter(|name| app::is_valid_action_name(name))
         .take(MAX_RECENT)
-        .collect();
+        .collect()
+}
+
+/// Preloads `palette.json` off the main thread after startup / first frame so the first
+/// Ctrl+Shift+P does not block on disk I/O. Safe to call repeatedly: no-ops once recent
+/// commands are loaded or for scripted windows without a state directory.
+pub fn preload_recent(state: &WindowState) {
+    if RECENT.with_borrow(Option::is_some) {
+        return;
+    }
+    let Some(file) = recent_file(state) else {
+        return;
+    };
+    let generation = RECENT_GEN.with(Cell::get);
+    let launched = Rc::new(Cell::new(false));
+    let start: Rc<dyn Fn()> = Rc::new(move || {
+        if launched.replace(true)
+            || RECENT_GEN.with(Cell::get) != generation
+            || RECENT.with_borrow(Option::is_some)
+        {
+            return;
+        }
+        let file = file.clone();
+        glib::spawn_future_local(async move {
+            let Ok(text) = gio::spawn_blocking(move || std::fs::read_to_string(&file).ok()).await
+            else {
+                return;
+            };
+            if RECENT_GEN.with(Cell::get) != generation {
+                return;
+            }
+            let list = text.as_deref().map(parse_recent).unwrap_or_default();
+            RECENT.with_borrow_mut(|r| {
+                if r.is_none() {
+                    *r = Some(list);
+                }
+            });
+        });
+    });
+
+    if state.window.is_mapped() {
+        glib::idle_add_local_full(glib::Priority::LOW, move || {
+            start();
+            glib::ControlFlow::Break
+        });
+        return;
+    }
+    let slot: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let handler = slot.clone();
+    slot.set(Some(state.window.connect_map(move |window| {
+        if let Some(id) = handler.take() {
+            window.disconnect(id);
+        }
+        let start = start.clone();
+        if let Some(clock) = window.frame_clock() {
+            let paint_slot: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
+            let paint_handler = paint_slot.clone();
+            let own_clock = clock.clone();
+            paint_slot.set(Some(clock.connect_after_paint(move |_| {
+                if let Some(id) = paint_handler.take() {
+                    own_clock.disconnect(id);
+                }
+                let start = start.clone();
+                glib::idle_add_local_full(glib::Priority::LOW, move || {
+                    start();
+                    glib::ControlFlow::Break
+                });
+            })));
+        } else {
+            glib::idle_add_local_full(glib::Priority::LOW, move || {
+                start();
+                glib::ControlFlow::Break
+            });
+        }
+    })));
+}
+
+/// The recently run commands, most recent first (read from the state directory the first time
+/// if [`preload_recent`] has not populated them yet).
+pub fn recent_for(state: &WindowState) -> Vec<String> {
+    if let Some(list) = RECENT.with_borrow(Clone::clone) {
+        return list;
+    }
+    let list = recent_file(state)
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| parse_recent(&text))
+        .unwrap_or_default();
+    bump_recent_gen();
     RECENT.with_borrow_mut(|r| *r = Some(list.clone()));
     list
 }
@@ -417,11 +552,13 @@ pub fn recent() -> Vec<String> {
 
 /// Forgets the recently run commands of this process, so the file is read again (tests).
 pub fn forget_recent() {
+    bump_recent_gen();
     RECENT.with_borrow_mut(|r| *r = None);
 }
 
 /// Replaces the recently run commands (tests).
 pub fn set_recent(list: Vec<String>) {
+    bump_recent_gen();
     RECENT.with_borrow_mut(|r| *r = Some(list));
 }
 
@@ -431,21 +568,13 @@ fn remember(state: &WindowState, name: &str) {
     list.retain(|n| n != name);
     list.insert(0, name.to_owned());
     list.truncate(MAX_RECENT);
+    bump_recent_gen();
     RECENT.with_borrow_mut(|r| *r = Some(list.clone()));
     if let Some(file) = recent_file(state) {
         glib::spawn_future_local(async move {
             let written = gio::spawn_blocking(move || -> std::io::Result<()> {
-                if let Some(dir) = file.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
                 let text = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                let tmp = file.with_extension(format!("json.{}", std::process::id()));
-                let written =
-                    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file));
-                if written.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                written
+                crate::fsutil::write_atomic_private(&file, text.as_bytes())
             })
             .await;
             if let Ok(Err(e)) = written {
@@ -738,10 +867,11 @@ thread_local! {
 
 const CSS: &str = "
 dialog.lemma-picker searchentry { min-height: 38px; }
-dialog.lemma-picker .lemma-picker-list { background: none; }
-dialog.lemma-picker .lemma-picker-list > row { margin: 1px 6px; padding: 6px 10px; }
+dialog.lemma-picker .lemma-picker-list { background: none; padding: 6px 0; }
+dialog.lemma-picker .lemma-picker-list > row { margin: 1px 6px; padding: 6px 10px; border-radius: 8px; }
 dialog.lemma-picker .lemma-picker-title { font-weight: normal; }
 dialog.lemma-picker .lemma-picker-badge { font-size: 0.85em; }
+dialog.lemma-picker .lemma-picker-footer { padding: 7px 14px 9px 14px; }
 dialog.lemma-picker shortcut-label { font-size: 0.9em; }
 ";
 
@@ -791,13 +921,14 @@ impl Picker {
                 item.set_focusable(false);
             }
         });
-        factory.connect_bind(|_, item| {
+        let kind = spec.kind;
+        factory.connect_bind(move |_, item| {
             if let Some(item) = item.downcast_ref::<gtk::ListItem>()
                 && let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>()
                 && let Some(child) = item.child()
             {
                 let row = obj.borrow::<PickerRow>();
-                bind_row(&child, &row);
+                bind_row(&child, &row, kind);
                 item.set_activatable(row.enabled);
             }
         });
@@ -830,10 +961,24 @@ impl Picker {
             .margin_end(12)
             .build();
         top.append(&entry);
+        let footer = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["lemma-picker-footer"])
+            .build();
+        let hint = gtk::Label::builder()
+            .label(footer_hint(spec.kind))
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        footer.append(&hint);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&top);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&stack);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&footer);
         let dialog = adw::Dialog::builder()
             .content_width(580)
             .content_height(440)
@@ -890,9 +1035,10 @@ impl Picker {
             // The window's accelerators do not reach a dialog: the palette's and quick open's
             // own keys switch between them here.
             if let Some(state) = p.state.upgrade() {
-                let pickers: [(&str, ShowFn); 2] = [
+                let pickers: [(&str, ShowFn); 3] = [
                     ("win.command-palette", show),
                     ("win.quick-open", crate::quick_open::show),
+                    ("win.goto-symbol", crate::quick_open::show_goto_symbol),
                 ];
                 for (action, open) in pickers {
                     if accel_matches(&state, action, key, mods) {
@@ -909,6 +1055,7 @@ impl Picker {
                 gdk::Key::Page_Up | gdk::Key::KP_Page_Up => -page,
                 gdk::Key::Page_Down | gdk::Key::KP_Page_Down => page,
                 gdk::Key::n | gdk::Key::j if ctrl => 1,
+                gdk::Key::p | gdk::Key::k if ctrl => -1,
                 _ => return glib::Propagation::Proceed,
             };
             p.move_selection(delta);
@@ -1088,8 +1235,79 @@ pub(crate) fn accel_matches(
     })
 }
 
-/// The widgets of one row: titles on the left; the badge, check mark and keycaps on the right.
+/// Keyboard navigation hint shown in the picker's bottom bar.
+fn footer_hint(kind: &str) -> &'static str {
+    match kind {
+        "quick-open" => "↑↓ Navigate · ↵ Select · @symbol · #label · :line · Esc Close",
+        "recent-projects" => "↑↓ Navigate · ↵ Open · Esc Close",
+        _ => "↑↓ Navigate · ↵ Select · Esc Close",
+    }
+}
+
+/// Leading symbolic icon for a picker row, chosen from the picker kind and row metadata.
+fn row_icon(kind: &str, row: &PickerRow) -> Option<&'static str> {
+    match kind {
+        KIND => {
+            let group = row.subtitle.split(" · ").next().unwrap_or("");
+            Some(match group {
+                "Editing" => "document-edit-symbolic",
+                "Navigation" => "go-jump-symbolic",
+                "Review" => "object-select-symbolic",
+                "Agent" | "Agent quick action" => "chat-message-new-symbolic",
+                "Build and PDF" => "x-office-document-symbolic",
+                "Vim" => "utilities-terminal-symbolic",
+                _ => "system-run-symbolic",
+            })
+        }
+        "quick-open" => {
+            if row.key.is_empty()
+                || (row.key.starts_with("line:") && row.title.starts_with("Go to "))
+            {
+                return Some("go-jump-symbolic");
+            }
+            if row.key.starts_with("line:")
+                && !row.badge.as_deref().is_some_and(|b| b.starts_with("Line "))
+            {
+                return Some(if row.subtitle.contains(" · ") {
+                    "go-jump-symbolic"
+                } else {
+                    "view-list-symbolic"
+                });
+            }
+            if row.badge.as_deref() == Some("Unsaved") {
+                return Some("document-edit-symbolic");
+            }
+            let raw_path = row
+                .key
+                .strip_prefix("line:")
+                .and_then(|rest| rest.splitn(3, ':').nth(2))
+                .unwrap_or(&row.key);
+            let path = std::path::Path::new(raw_path);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            Some(match ext.as_deref() {
+                Some("tex" | "ltx" | "dtx" | "ins") => "text-x-generic-symbolic",
+                Some("bib" | "bst") => "x-office-document-symbolic",
+                Some("sty" | "cls" | "def" | "clo") => "package-x-generic-symbolic",
+                _ if path.file_name().is_some_and(|n| n == "latexmkrc") => "system-run-symbolic",
+                _ => "text-x-generic-symbolic",
+            })
+        }
+        "recent-projects" => Some("folder-symbolic"),
+        _ => None,
+    }
+}
+
+/// The widgets of one row: leading icon and titles on the left; badge, check mark and keycaps on the right.
 fn row_widget() -> gtk::Box {
+    let icon = gtk::Image::builder()
+        .pixel_size(16)
+        .valign(gtk::Align::Center)
+        .css_classes(["dim-label"])
+        .visible(false)
+        .build();
     let title = gtk::Label::builder()
         .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -1122,6 +1340,7 @@ fn row_widget() -> gtk::Box {
     let shortcut = adw::ShortcutLabel::new("");
     shortcut.set_valign(gtk::Align::Center);
     let row = gtk::Box::builder().spacing(12).build();
+    row.append(&icon);
     row.append(&titles);
     row.append(&badge);
     row.append(&check);
@@ -1150,8 +1369,21 @@ pub(crate) fn highlight_markup(text: &str, positions: &[usize]) -> String {
     out
 }
 
-fn bind_row(child: &gtk::Widget, row: &PickerRow) {
-    let Some(titles) = child.first_child() else {
+fn bind_row(child: &gtk::Widget, row: &PickerRow, kind: &str) {
+    let Some(icon) = child.first_child().and_downcast::<gtk::Image>() else {
+        return;
+    };
+    match row_icon(kind, row) {
+        Some(name) => {
+            icon.set_icon_name(Some(name));
+            icon.set_visible(true);
+        }
+        None => {
+            icon.set_icon_name(None);
+            icon.set_visible(false);
+        }
+    }
+    let Some(titles) = icon.next_sibling() else {
         return;
     };
     let labels = (
@@ -1202,6 +1434,7 @@ mod tests {
             enabled: true,
             reason: None,
             state: None,
+            keywords: &[],
         }
     }
 
@@ -1252,5 +1485,43 @@ mod tests {
         assert!(names("qqq").is_empty());
         let r = &rank(&list, "zoom", &[])[0];
         assert_eq!(r.positions, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn keywords_match_below_direct_labels() {
+        let mut sync = cmd("win.sync-forward", "Show Cursor in PDF");
+        sync.keywords = &["synctex", "forward"];
+        let mut align = cmd("win.align-columns", "Align Columns");
+        align.keywords = &["ampersand", "matrix"];
+        let mut focus = cmd("win.toggle-focus-mode", "Focus Mode");
+        focus.keywords = &["zen", "focus"];
+        let direct = cmd("win.direct-zen", "Zen");
+        let list = [sync, align, focus, direct];
+        let names = |q: &str| -> Vec<&str> {
+            rank(&list, q, &[])
+                .iter()
+                .map(|r| list[r.index].name.as_str())
+                .collect()
+        };
+        assert_eq!(names("synctex"), ["win.sync-forward"]);
+        assert_eq!(names("ampersand"), ["win.align-columns"]);
+        // Direct label match beats keyword-only match even with the same word.
+        assert_eq!(names("zen")[0], "win.direct-zen");
+        assert!(names("zen").contains(&"win.toggle-focus-mode"));
+    }
+
+    #[test]
+    fn parse_recent_filters_invalid_and_caps_at_max() {
+        let mut raw: Vec<String> = (0..MAX_RECENT + 5)
+            .map(|i| format!("win.action-{i}"))
+            .collect();
+        raw.insert(1, "not an action".into());
+        raw.insert(2, "missing_dot".into());
+        let json = serde_json::to_string(&raw).unwrap();
+        let parsed = parse_recent(&json);
+        assert_eq!(parsed.len(), MAX_RECENT);
+        assert_eq!(parsed[0], "win.action-0");
+        assert_eq!(parsed[1], "win.action-1");
+        assert!(parse_recent("not json").is_empty());
     }
 }

@@ -34,7 +34,6 @@ use crate::review_ui;
 use crate::saver;
 use crate::workspace::{self, Workspace};
 use gio::prelude::*;
-use gtk::prelude::TextBufferExt;
 use lemma_agent::{EditorRequest, ToolContent, ToolReply};
 use lemma_core::{LineIndex, Origin, PathError, TextEdit, agent_text, fnv1a64};
 use lemma_review::{EditError, minimal_edits, str_replace};
@@ -216,7 +215,9 @@ pub(crate) fn perform(
                 read_text(&ws, &path, line, limit).await
             }
             EditorRequest::WriteText { path, content } => write(&ws, call, &path, &content).await,
-            other => Err(ToolError::Unsupported(request_name(&other))),
+            other => Err(ToolError::Unsupported(crate::agent::tools::tool_name(
+                &other,
+            ))),
         };
         let (text, is_error) = match result {
             Ok(text) => (text, false),
@@ -226,23 +227,6 @@ pub(crate) fn perform(
             content: vec![ToolContent::Text(text)],
             is_error,
         }
-    }
-}
-
-fn request_name(req: &EditorRequest) -> &'static str {
-    match req {
-        EditorRequest::ReadFile { .. } => "read_file",
-        EditorRequest::Edit { .. } => "edit",
-        EditorRequest::Write { .. } => "write",
-        EditorRequest::ListFiles => "list_files",
-        EditorRequest::Outline { .. } => "outline",
-        EditorRequest::Compile => "compile",
-        EditorRequest::Diagnostics { .. } => "get_diagnostics",
-        EditorRequest::Selection => "get_selection",
-        EditorRequest::RenderPage { .. } => "render_page",
-        EditorRequest::ReviewState => "get_review_state",
-        EditorRequest::ReadText { .. } => "fs/read_text_file",
-        EditorRequest::WriteText { .. } => "fs/write_text_file",
     }
 }
 
@@ -978,10 +962,7 @@ async fn apply_as_agent(
     let (changed, excerpt) = {
         let index = doc.line_index();
         let changed = changed_lines(edits, &index);
-        let lines_match = doc
-            .buffer()
-            .is_none_or(|b| u32::try_from(b.line_count()).is_ok_and(|n| n == index.line_count()));
-        let excerpt = if lines_match {
+        let excerpt = if doc.gtk_lines_match() {
             excerpt(&index, &changed, |n| doc.line_text(n).unwrap_or_default())
         } else {
             doc.with_text(|text| {

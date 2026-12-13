@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,15 @@ const MAX_SOURCE_BYTES: u64 = 4 << 20;
 const LATEXMK_OUTPUT_BYTES: u64 = 64 << 10;
 const LATEXMK_TAIL_LINES: usize = 5;
 
+#[derive(Debug, Default)]
+struct GroupState {
+    /// Set once [`Build::wait`] (or `Drop`'s reaper) has reaped latexmk and waited for the group;
+    /// later cancels do nothing and any pending SIGKILL escalation exits immediately.
+    finished: bool,
+    /// Set once [`Group::escalate`] has sent `SIGKILL` (Unix), waking [`Group::wait_until_gone`].
+    escalated: bool,
+}
+
 /// The process group of one build: latexmk and every TeX, biber or bibtex it starts. On Windows
 /// it is a job object instead ([`lemma_core::process::Job`]).
 #[derive(Debug)]
@@ -45,8 +54,8 @@ struct Group {
     job: lemma_core::process::Job,
     cancelled: AtomicBool,
     timed_out: AtomicBool,
-    /// Set once [`Build::wait`] has reaped latexmk; later cancels do nothing.
-    finished: AtomicBool,
+    /// Synchronises build exit with SIGKILL escalation and group teardown.
+    state: (Mutex<GroupState>, Condvar),
 }
 
 impl Group {
@@ -56,7 +65,7 @@ impl Group {
             pgid,
             cancelled: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
+            state: (Mutex::new(GroupState::default()), Condvar::new()),
         }
     }
 
@@ -67,15 +76,33 @@ impl Group {
             job,
             cancelled: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
+            state: (Mutex::new(GroupState::default()), Condvar::new()),
         }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finished
+    }
+
+    fn mark_finished(&self) {
+        let mut state = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.finished = true;
+        self.state.1.notify_all();
     }
 
     /// SIGTERM to the whole group now, SIGKILL after [`KILL_GRACE`] if anything survived.
     /// Signalling latexmk alone leaves pdflatex running as an orphan. On Windows, which has no
     /// SIGTERM for these programs, the whole job ends at once.
     fn stop(self: &Arc<Self>, timed_out: bool) {
-        if self.finished.load(Ordering::SeqCst) || self.cancelled.swap(true, Ordering::SeqCst) {
+        if self.is_finished() || self.cancelled.swap(true, Ordering::SeqCst) {
             return;
         }
         if timed_out {
@@ -89,18 +116,45 @@ impl Group {
 
     #[cfg(unix)]
     fn escalate(self: &Arc<Self>) {
-        self.signal(libc::SIGTERM);
+        {
+            let state = self
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.finished {
+                return;
+            }
+            self.signal(libc::SIGTERM);
+        }
         let group = Arc::clone(self);
         let escalate = thread::Builder::new()
             .name("lemma-build-kill".into())
             .spawn(move || {
-                thread::sleep(KILL_GRACE);
-                if group.alive() {
+                let (lock, cvar) = &group.state;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (mut state, _) = cvar
+                    .wait_timeout_while(guard, KILL_GRACE, |s| !s.finished)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.finished && group.alive() {
                     group.signal(libc::SIGKILL);
+                    state.escalated = true;
+                    cvar.notify_all();
                 }
             });
         if escalate.is_err() {
-            self.signal(libc::SIGKILL);
+            let mut state = self
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.finished {
+                self.signal(libc::SIGKILL);
+                state.escalated = true;
+                self.state.1.notify_all();
+            }
         }
     }
 
@@ -133,9 +187,32 @@ impl Group {
     }
 
     fn wait_until_gone(&self, limit: Duration) {
-        let start = Instant::now();
-        while self.alive() && start.elapsed() < limit {
-            thread::sleep(Duration::from_millis(5));
+        if !self.alive() {
+            return;
+        }
+        let deadline = Instant::now() + limit;
+        let mut nap = Duration::from_millis(10);
+        let (lock, cvar) = &self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut saw_escalated = guard.escalated;
+        while self.alive() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = nap.min(remaining);
+            let (next, _) = cvar
+                .wait_timeout_while(guard, wait, |s| !s.finished && s.escalated == saw_escalated)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            if guard.escalated != saw_escalated {
+                saw_escalated = guard.escalated;
+                nap = Duration::from_millis(10);
+            } else {
+                nap = (nap * 2).min(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -424,7 +501,7 @@ impl Build {
         if cancelled {
             self.group.wait_until_gone(GROUP_EXIT_LIMIT);
         }
-        self.group.finished.store(true, Ordering::SeqCst);
+        self.group.mark_finished();
 
         let exit_code = exit.and_then(|status| status.code());
         let status = if self.group.timed_out.load(Ordering::SeqCst) {
@@ -527,14 +604,19 @@ impl Build {
 
 impl Drop for Build {
     fn drop(&mut self) {
-        if self.group.finished.load(Ordering::SeqCst) {
+        if self.group.is_finished() {
             return;
         }
         self.group.stop(false);
         if let Some(mut child) = self.child.take() {
+            let group = Arc::clone(&self.group);
             let _ = thread::Builder::new()
                 .name("lemma-build-reap".into())
-                .spawn(move || child.wait());
+                .spawn(move || {
+                    let _ = child.wait();
+                    group.wait_until_gone(GROUP_EXIT_LIMIT);
+                    group.mark_finished();
+                });
         }
     }
 }
@@ -980,5 +1062,53 @@ Latexmk: Sometimes, the -f option can be used to get latexmk
         let killed = latexmk_failure(PathBuf::from("/p/main.tex"), None, "");
         assert_eq!(killed.message, "latexmk was killed by a signal");
         assert_eq!(killed.context, None);
+    }
+
+    /// A cancelled build whose process ignores SIGTERM is escalated to SIGKILL after `KILL_GRACE`.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_escalates_to_sigkill_when_sigterm_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("stubborn.src");
+        let stubborn = dir.path().join("stubborn");
+        let ready = dir.path().join("ready");
+        fs::write(
+            &source,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\necho ok > '{}'\nwhile true; do sleep 1; done\n",
+                ready.display()
+            ),
+        )
+        .expect("write");
+        let copied = Command::new("cp").arg(&source).arg(&stubborn).status();
+        assert!(copied.is_ok_and(|s| s.success()));
+        fs::set_permissions(&stubborn, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let req = BuildRequest {
+            root: dir.path().join("main.tex"),
+            engine: crate::Engine::PdfLatex,
+            outdir: ".build".into(),
+            mirror_dirs: Vec::new(),
+            timeout: Duration::from_secs(20),
+            latexmk: stubborn,
+        };
+        let build = Build::start(&req).expect("start");
+        let canceller = build.canceller();
+        let waiter = thread::spawn(move || build.wait());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready.is_file(), "stubborn script installed SIGTERM trap");
+        let started = Instant::now();
+        canceller.cancel();
+        let outcome = waiter.join().expect("wait");
+        assert_eq!(outcome.status, BuildStatus::Cancelled);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= KILL_GRACE.saturating_sub(Duration::from_millis(50))
+                && elapsed < Duration::from_secs(3),
+            "expected SIGKILL after KILL_GRACE, got {elapsed:?}"
+        );
     }
 }

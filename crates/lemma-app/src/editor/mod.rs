@@ -35,6 +35,7 @@ pub use tex_view::TexView;
 pub use vim::{Vim, VimMode, VimStatus};
 
 use crate::document::DocRef;
+use gtk::gdk;
 use gtk::prelude::*;
 use lemma_config::EditorCfg;
 use lemma_syntax::{Context, Token, TokenKind};
@@ -350,18 +351,23 @@ impl TextPoint {
         if !line_text.is_char_boundary(column.min(line_text.len())) {
             return None;
         }
-        let token = document.line_states.borrow().as_ref().and_then(|states| {
-            let mut tokens = Vec::new();
-            states.tokens(line, &line_text, &mut tokens);
-            let col = column as u32;
-            tokens
-                .iter()
-                .find(|t| t.start <= col && col < t.end)
-                .or_else(|| tokens.last().filter(|t| t.end <= col))
-                .copied()
-        });
+        let (context, token) = match document.line_states.borrow().as_ref() {
+            Some(states) => {
+                let col = column as u32;
+                let mut tokens = Vec::new();
+                states.tokens(line, &line_text, &mut tokens);
+                let token = tokens
+                    .iter()
+                    .find(|t| t.start <= col && col < t.end)
+                    .or_else(|| tokens.last().filter(|t| t.end <= col))
+                    .copied();
+                let context = states.context_at(line, &line_text, col);
+                (context, token)
+            }
+            None => (Context::Text, None),
+        };
         Some(Self {
-            context: document.context_at_byte(offset),
+            context,
             document: document.clone(),
             offset,
             line,
@@ -510,6 +516,58 @@ fn run_after_paint(widget: &gtk::Widget, run: Rc<dyn Fn()>) {
         glib::idle_add_local_once(move || run());
     })));
     widget.queue_draw();
+}
+
+/// Relative luminance of `c` (Rec. 709 luma coefficients).
+#[allow(dead_code)]
+pub(crate) fn rgba_luminance(c: &gdk::RGBA) -> f32 {
+    0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+}
+
+/// Builds a `gdk::RGBA` from 8-bit RGB channels and an alpha in `0.0..=1.0`.
+#[allow(dead_code)]
+pub(crate) fn rgba_u8(r: u8, g: u8, b: u8, a: f32) -> gdk::RGBA {
+    gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        a,
+    )
+}
+
+/// Whether `buffer`'s style scheme is dark (its `text` background, else the system style).
+#[allow(dead_code)]
+pub(crate) fn buffer_is_dark(buffer: &sourceview5::Buffer) -> bool {
+    let background = buffer
+        .style_scheme()
+        .and_then(|s| s.style("text"))
+        .filter(|s| s.is_background_set())
+        .and_then(|s| s.background())
+        .and_then(|c| gdk::RGBA::parse(c.as_str()).ok());
+    match background {
+        Some(c) => rgba_luminance(&c) < 0.5,
+        None => adw::StyleManager::default().is_dark(),
+    }
+}
+
+/// Whether `s` ends with a backslash that is not itself escaped.
+pub(crate) fn ends_with_unescaped_backslash(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// The leading spaces and tabs of `line`.
+pub(crate) fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// Clamps `rect` to a `width` × `height` view so popovers pointing at it stay on screen.
+#[allow(dead_code)]
+pub(crate) fn clamp_rect_to_view(rect: gdk::Rectangle, width: i32, height: i32) -> gdk::Rectangle {
+    let x = rect.x().clamp(0, (width - 1).max(0));
+    let y = rect.y().clamp(0, (height - 1).max(0));
+    let w = rect.width().min(width - x).max(1);
+    let h = rect.height().min(height - y).max(1);
+    gdk::Rectangle::new(x, y, w, h)
 }
 
 /// Removes `tag` from the ranges it covers, found by walking its toggles. GTK lays out again
@@ -730,14 +788,64 @@ pub fn install_css(display: &gtk::gdk::Display, cfg: &EditorCfg) {
 }
 
 const SHELL_CSS: &str = "
-.lemma-statusbar { padding: 3px 10px; min-height: 22px; font-size: 0.86em;
-                   border-top: 1px solid alpha(currentColor, 0.12); }
-.lemma-statusbar .mode { font-weight: bold; padding: 0 6px; border-radius: 4px;
-                         background: alpha(@accent_bg_color, 0.18); }
-.lemma-statusbar .mode.insert { background: alpha(@success_color, 0.25); }
-.lemma-statusbar .mode.visual { background: alpha(@warning_color, 0.25); }
-.lemma-sidebar stackswitcher { margin: 6px; }
-.lemma-sidebar stackswitcher button { padding: 2px 4px; min-width: 0; font-size: 0.9em; }
+.lemma-statusbar {
+  padding: 3px 10px;
+  min-height: 22px;
+  font-size: 0.86em;
+  border-top: 1px solid var(--border-color);
+}
+.lemma-statusbar .mode {
+  font-weight: bold;
+  padding: 0 6px;
+  border-radius: 4px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+}
+.lemma-statusbar .mode.insert {
+  background-color: color-mix(in srgb, var(--success-color) 25%, transparent);
+}
+.lemma-statusbar .mode.visual {
+  background-color: color-mix(in srgb, var(--warning-color) 25%, transparent);
+}
+.lemma-statusbar .lemma-status-clickable {
+  padding: 1px 5px;
+  border-radius: 4px;
+  transition: background-color 120ms ease;
+}
+.lemma-statusbar .lemma-status-clickable:hover {
+  background-color: color-mix(in srgb, var(--window-fg-color) 8%, transparent);
+}
+.lemma-sidebar .lemma-sidebar-switcher {
+  margin: 6px 8px;
+}
+popover.lemma-hover > contents {
+  padding: 10px 12px;
+}
+.lemma-hover-text {
+  line-height: 1.4;
+}
+popover.lemma-change-env > contents {
+  padding: 10px 12px;
+}
+.lemma-math-live {
+  border-left: 3px solid color-mix(in srgb, var(--accent-bg-color) 65%, transparent);
+}
+.lemma-math-live.has-error {
+  border-left-color: var(--warning-color);
+}
+.lemma-math-live-picture {
+  transition: opacity 140ms ease;
+}
+.lemma-pair-peek {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.85em;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+.lemma-pair-peek:not(.osd) {
+  background-color: color-mix(in srgb, var(--card-bg-color) 94%, var(--window-bg-color));
+  color: var(--window-fg-color);
+  border: 1px solid var(--border-color);
+}
 ";
 
 /// CSS for a Pango font description such as `"Monospace 11"` or `"Fira Code, Monospace Bold 12"`.
@@ -786,7 +894,35 @@ fn font_css(font: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::font_css;
+    use super::{
+        clamp_rect_to_view, ends_with_unescaped_backslash, font_css, indent_of, rgba_luminance,
+        rgba_u8,
+    };
+    use gtk::gdk;
+
+    #[test]
+    fn shared_editor_helpers() {
+        let black = rgba_u8(0, 0, 0, 1.0);
+        let white = rgba_u8(255, 255, 255, 0.5);
+        assert!((rgba_luminance(&black) - 0.0).abs() < 1e-6);
+        assert!((rgba_luminance(&white) - 1.0).abs() < 1e-5);
+        assert!((white.alpha() - 0.5).abs() < 1e-6);
+
+        assert!(!ends_with_unescaped_backslash(""));
+        assert!(ends_with_unescaped_backslash("\\"));
+        assert!(!ends_with_unescaped_backslash("\\\\"));
+        assert!(ends_with_unescaped_backslash("abc\\\\\\"));
+
+        assert_eq!(indent_of("  \t\\item"), "  \t");
+        assert_eq!(indent_of("text"), "");
+
+        let clamped = clamp_rect_to_view(gdk::Rectangle::new(-10, 595, 50, 20), 800, 600);
+        assert_eq!(clamped, gdk::Rectangle::new(0, 595, 50, 5));
+        let past = clamp_rect_to_view(gdk::Rectangle::new(900, 700, 30, 18), 800, 600);
+        assert_eq!(past, gdk::Rectangle::new(799, 599, 1, 1));
+        let empty = clamp_rect_to_view(gdk::Rectangle::new(10, 20, 30, 18), 0, 0);
+        assert_eq!(empty, gdk::Rectangle::new(0, 0, 1, 1));
+    }
 
     #[test]
     fn font_descriptions_become_css() {

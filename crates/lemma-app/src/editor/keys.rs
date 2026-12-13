@@ -214,10 +214,7 @@ pub fn install(
             state,
             vim: (layer.mode)().is_some(),
         };
-        let previous = layer.current.replace(controller.current_event());
-        let result = layer.run(&event);
-        layer.current.replace(previous);
-        result
+        layer.run_with(&event, controller.current_event())
     });
     host.add_controller(controller.clone());
     view.set_key_layer(Some(Rc::new(KeyLayer {

@@ -193,5 +193,25 @@ impl TexView {
         self.set_right_margin(16);
         self.set_top_margin(8);
         self.set_bottom_margin(160);
+        self.apply_editor_layout(0, false, 80);
+    }
+
+    /// Applies editor line spacing and right-margin guide settings.
+    ///
+    /// Line spacing is applied strictly below lines and inside wrapped lines, keeping
+    /// `pixels-above-lines == 0` so `review_overlay`, `review_gutter`, and `math_preview`
+    /// anchor geometry remains exact.
+    pub fn apply_editor_layout(
+        &self,
+        line_spacing: u8,
+        show_right_margin: bool,
+        right_margin_position: u32,
+    ) {
+        let spacing = i32::from(line_spacing);
+        self.set_pixels_above_lines(0);
+        self.set_pixels_below_lines(spacing);
+        self.set_pixels_inside_wrap(spacing);
+        self.set_show_right_margin(show_right_margin);
+        self.set_right_margin_position(right_margin_position);
     }
 }

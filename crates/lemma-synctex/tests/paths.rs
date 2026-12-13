@@ -396,6 +396,34 @@ fn symlinked_paths_match_their_target() {
     );
 }
 
+/// C5: `\input{link}` where `link.tex` is a symlink to `real/chap.tex`. TeX records
+/// `<cwd>/./link.tex`; the editor sends the canonical path `real/chap.tex`. Inverse search maps
+/// the text to `real/chap.tex`, so forward search from that file must find the same boxes.
+#[test]
+#[cfg(unix)]
+fn regress_forward_through_renamed_symlink() {
+    let (_tmp, dir) = tempdir();
+    touch(&dir, &["main.tex", "real/chap.tex"]);
+    std::os::unix::fs::symlink(dir.join("real/chap.tex"), dir.join("link.tex")).unwrap();
+    write_synctex(
+        &dir.join("main.pdf"),
+        &[
+            (1, format!("{}/./main.tex", dir.display())),
+            (2, format!("{}/./link.tex", dir.display())),
+        ],
+        &[(1, 10), (2, 5)],
+    );
+    let mut s = Scanner::open(&dir.join("main.pdf")).unwrap();
+    // Inverse search resolves the symlink to its target ...
+    assert_eq!(inverse(&mut s, 1), target(dir.join("real/chap.tex"), 5));
+    // ... so forward search from the target (what the editor sends) must match it.
+    assert_eq!(
+        forward(&mut s, &dir.join("real/chap.tex"), 5),
+        [node_box(1)],
+        "forward search from the symlink's target"
+    );
+}
+
 #[test]
 fn unreadable_synctex_gives_none() {
     let (_tmp, dir) = tempdir();

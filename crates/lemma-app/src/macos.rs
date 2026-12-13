@@ -19,11 +19,8 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long the login shell may take to print its PATH.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,13 +114,7 @@ fn pixbuf_loader_cache(resources: &Path) -> Option<PathBuf> {
         return Some(path);
     }
     fs::create_dir_all(&dir).ok()?;
-    // Another instance may be writing it too: write a private file and rename it into place.
-    let temp = dir.join(format!(".gdk-pixbuf-loaders.cache.{}", std::process::id()));
-    fs::write(&temp, text).ok()?;
-    if fs::rename(&temp, &path).is_err() {
-        let _ = fs::remove_file(&temp);
-        return None;
-    }
+    crate::fsutil::write_atomic(&path, text.as_bytes()).ok()?;
     Some(path)
 }
 
@@ -165,47 +156,25 @@ fn complete_path() {
 /// where Homebrew, MacTeX's `path_helper`, nvm and mise add theirs); `None` when the shell does
 /// not answer within [`SHELL_TIMEOUT`].
 ///
-/// The shell writes PATH to a file rather than to a pipe: a program started by the shell's
-/// start-up files could keep a pipe open and block the read. No thread is started, because the
-/// environment is changed afterwards.
+/// The shell writes PATH to a file rather than to stdout so start-up messages do not mix with
+/// it. `run_with_timeout` uses scoped threads that are all joined before it returns, so the
+/// process is single-threaded again before the environment is changed afterwards.
 fn login_shell_path() -> Option<OsString> {
     let shell = env::var_os("SHELL")
         .filter(|s| Path::new(s).is_absolute())
         .unwrap_or_else(|| OsString::from("/bin/zsh"));
     let out = tempfile::NamedTempFile::new().ok()?;
-    let mut child = Command::new(&shell)
-        // `printenv` and this redirection work the same in sh, bash, zsh and fish.
-        .args([
-            "-l",
-            "-i",
-            "-c",
-            "/usr/bin/printenv PATH > \"$LEMMA_PATH_OUT\"",
-        ])
-        .env("LEMMA_PATH_OUT", out.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Its own group, so that a shell which hangs is stopped with everything it started.
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + SHELL_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => {
-                if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-                    // SAFETY: killpg only sends a signal; the group is the shell's own.
-                    unsafe {
-                        libc::killpg(pgid, libc::SIGKILL);
-                    }
-                }
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let mut cmd = lemma_core::process::command(&shell);
+    // `printenv` and this redirection work the same in sh, bash, zsh and fish.
+    cmd.args([
+        "-l",
+        "-i",
+        "-c",
+        "/usr/bin/printenv PATH > \"$LEMMA_PATH_OUT\"",
+    ])
+    .env("LEMMA_PATH_OUT", out.path());
+    let output = lemma_core::process::run_with_timeout(&mut cmd, None, SHELL_TIMEOUT, None).ok()?;
+    output.status?;
     let text = fs::read(out.path()).ok()?;
     let path = text.strip_suffix(b"\n").unwrap_or(&text);
     use std::os::unix::ffi::OsStrExt as _;

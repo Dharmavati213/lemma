@@ -75,12 +75,14 @@ impl Attachment {
 
     /// True when `self` and `other` carry the same file (dropping a file twice attaches it once).
     pub fn same_file(&self, other: &Attachment) -> bool {
-        let uri = |b: &PromptBlock| match b {
-            PromptBlock::Image { uri, .. }
-            | PromptBlock::Document { uri, .. }
-            | PromptBlock::Resource { uri, .. } => Some(uri.clone()),
-            PromptBlock::Text(_) => None,
-        };
+        fn uri(b: &PromptBlock) -> Option<&str> {
+            match b {
+                PromptBlock::Image { uri, .. }
+                | PromptBlock::Document { uri, .. }
+                | PromptBlock::Resource { uri, .. } => Some(uri.as_str()),
+                PromptBlock::Text(_) => None,
+            }
+        }
         matches!((uri(&self.block), uri(&other.block)), (Some(a), Some(b)) if !a.is_empty() && a == b)
     }
 }

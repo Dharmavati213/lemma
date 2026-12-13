@@ -105,11 +105,15 @@ pub fn show_project(state: &Rc<WindowState>) {
         return;
     }
     let timeline = Timeline::new(state);
+    timeline.filling.set(true);
     timeline.project_mode.set(true);
     timeline.step_diff.set(true);
-    timeline.project_toggle.set_active(true);
-    timeline.step_toggle.set_active(true);
+    timeline.scope_group.set_active_name(Some(SCOPE_ALL));
+    timeline.diff_group.set_active_name(Some(DIFF_PREV));
+    timeline.dropdown_revealer.set_reveal_child(false);
     timeline.dropdown.set_sensitive(false);
+    timeline.update_restore_button(false, false);
+    timeline.filling.set(false);
     TIMELINES.with(|list| list.borrow_mut().push(timeline.clone()));
     timeline.dialog.present(Some(&state.window));
     let t = timeline.clone();
@@ -120,7 +124,17 @@ pub fn show_project(state: &Rc<WindowState>) {
 /// again.
 pub fn show_for(state: &Rc<WindowState>, path: Option<&Path>) {
     if let Some(open) = timeline(state) {
-        if let Some(path) = path {
+        if open.is_project_mode() {
+            open.filling.set(true);
+            open.project_mode.set(false);
+            open.scope_group.set_active_name(Some(SCOPE_FILE));
+            open.dropdown_revealer.set_reveal_child(true);
+            open.update_restore_button(false, false);
+            open.filling.set(false);
+            let wanted = path.map(normalize);
+            let t = open.clone();
+            open.run(async move { t.load_files(wanted).await });
+        } else if let Some(path) = path {
             open.select_file(path);
         }
         open.dialog.present(Some(&state.window));
@@ -178,22 +192,42 @@ struct Selected {
     same: bool,
 }
 
+const SCOPE_FILE: &str = "file";
+const SCOPE_ALL: &str = "all";
+const REASON_ALL: &str = "all";
+const REASON_AGENT: &str = "agent";
+const DIFF_CURRENT: &str = "current";
+const DIFF_PREV: &str = "previous";
+
 /// The open timeline dialog.
 pub struct Timeline {
     state: Weak<WindowState>,
     pub dialog: adw::Dialog,
     files_model: gtk::StringList,
     files: RefCell<Vec<HistoryFile>>,
+    /// Precomputed display names of deleted files for O(1) lookup in the dropdown factory.
+    deleted_names: RefCell<HashSet<String>>,
     dropdown: gtk::DropDown,
-    project_toggle: gtk::ToggleButton,
-    step_toggle: gtk::ToggleButton,
+    dropdown_revealer: gtk::Revealer,
+    scope_group: adw::ToggleGroup,
+    reason_group: adw::ToggleGroup,
+    diff_group: adw::ToggleGroup,
+    prev_hunk: gtk::Button,
+    next_hunk: gtk::Button,
     list: gtk::ListBox,
+    /// Filtered entries currently listed in single-file mode.
     entries: RefCell<Vec<HistoryEntry>>,
+    /// All unfiltered entries of the selected file (for instant re-filtering and step diffs).
+    all_file_entries: RefCell<Vec<HistoryEntry>>,
+    current_file_path: RefCell<Option<PathBuf>>,
     /// All project snapshots (newest first), used in Project Timeline mode and for Step Diff.
-    all_entries: RefCell<Vec<HistoryEntry>>,
-    /// Grouped project events (newest first), shown in `list` when `project_mode` is true.
+    all_entries: RefCell<Rc<Vec<HistoryEntry>>>,
+    /// Filtered grouped project events currently listed when `project_mode` is true.
     project_events: RefCell<Vec<ProjectEvent>>,
+    /// All unfiltered grouped project events.
+    all_project_events: RefCell<Vec<ProjectEvent>>,
     project_mode: Cell<bool>,
+    agent_only: Cell<bool>,
     step_diff: Cell<bool>,
     /// Currently selected row index in `list`.
     selected_index: Cell<Option<usize>>,
@@ -206,6 +240,10 @@ pub struct Timeline {
     error: adw::StatusPage,
     preview: sourceview5::View,
     buffer: sourceview5::Buffer,
+    /// 0-based buffer line indices of each `@@` hunk header in the current preview.
+    hunk_lines: RefCell<Vec<i32>>,
+    /// Index into `hunk_lines` of the hunk jumped to last.
+    current_hunk: Cell<Option<usize>>,
     /// The current text of the selected file (`None` while it is read).
     current: RefCell<Option<String>>,
     selected: RefCell<Option<Selected>>,
@@ -230,12 +268,32 @@ impl Timeline {
                 "string",
             ))
             .tooltip_text("File")
-            .css_classes(["flat"])
+            .hexpand(true)
+            .build();
+        dropdown.update_property(&[gtk::accessible::Property::Label("History file")]);
+        let dropdown_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .build();
+        let dropdown_wrap = gtk::Box::builder()
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(10)
+            .margin_end(10)
+            .build();
+        dropdown_wrap.append(&dropdown);
+        dropdown_box.append(&dropdown_wrap);
+        dropdown_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let dropdown_revealer = gtk::Revealer::builder()
+            .child(&dropdown_box)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .reveal_child(true)
             .build();
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
             .css_classes(["navigation-sidebar"])
             .build();
+        list.update_property(&[gtk::accessible::Property::Label("Snapshots")]);
         list.set_placeholder(Some(
             &gtk::Label::builder()
                 .label("No snapshots")
@@ -248,30 +306,115 @@ impl Timeline {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
-        let project_toggle = gtk::ToggleButton::builder()
-            .label("All")
-            .tooltip_text("Show chronological diff history across all project files")
-            .css_classes(["flat"])
-            .build();
+        let scope_group = adw::ToggleGroup::builder().homogeneous(true).build();
+        scope_group.add(
+            adw::Toggle::builder()
+                .name(SCOPE_FILE)
+                .label("This File")
+                .tooltip("Show snapshots for a single file")
+                .build(),
+        );
+        scope_group.add(
+            adw::Toggle::builder()
+                .name(SCOPE_ALL)
+                .label("All Files")
+                .tooltip("Show chronological diff history across all project files")
+                .build(),
+        );
+        scope_group.set_active_name(Some(SCOPE_FILE));
+        scope_group
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label("History scope")]);
         let sidebar_header = adw::HeaderBar::builder()
             .show_end_title_buttons(false)
-            .title_widget(&dropdown)
+            .title_widget(&scope_group)
             .build();
-        sidebar_header.pack_start(&project_toggle);
+        let reason_group = adw::ToggleGroup::builder()
+            .homogeneous(true)
+            .hexpand(true)
+            .build();
+        reason_group.add(
+            adw::Toggle::builder()
+                .name(REASON_ALL)
+                .label("All")
+                .tooltip("Show all snapshots")
+                .build(),
+        );
+        reason_group.add(
+            adw::Toggle::builder()
+                .name(REASON_AGENT)
+                .label("Agent & Reviews")
+                .tooltip("Show only agent turns and review actions")
+                .build(),
+        );
+        reason_group.set_active_name(Some(REASON_ALL));
+        reason_group
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label("Snapshot filter")]);
+        let reason_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .build();
+        let reason_wrap = gtk::Box::builder()
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(10)
+            .margin_end(10)
+            .build();
+        reason_wrap.append(&reason_group);
+        reason_box.append(&reason_wrap);
+        reason_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let sidebar = adw::ToolbarView::new();
         sidebar.add_top_bar(&sidebar_header);
+        sidebar.add_top_bar(&dropdown_revealer);
+        sidebar.add_top_bar(&reason_box);
         sidebar.set_content(Some(&list_scroller));
 
         let title = adw::WindowTitle::new("Local History", "");
-        let step_toggle = gtk::ToggleButton::builder()
-            .label("Step Diff")
-            .tooltip_text("Compare each snapshot against the previous one instead of the current file")
-            .css_classes(["flat"])
+        let diff_group = adw::ToggleGroup::builder().homogeneous(false).build();
+        diff_group.add(
+            adw::Toggle::builder()
+                .name(DIFF_CURRENT)
+                .label("vs Current")
+                .tooltip("Compare each snapshot against the current file")
+                .build(),
+        );
+        diff_group.add(
+            adw::Toggle::builder()
+                .name(DIFF_PREV)
+                .label("vs Previous")
+                .tooltip("Compare each snapshot against the previous snapshot")
+                .build(),
+        );
+        diff_group.set_active_name(Some(DIFF_CURRENT));
+        diff_group
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label("Diff comparison")]);
+        let prev_hunk = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Previous Hunk")
+            .sensitive(false)
+            .valign(gtk::Align::Center)
             .build();
+        prev_hunk.update_property(&[gtk::accessible::Property::Label("Previous Hunk")]);
+        let next_hunk = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text("Next Hunk")
+            .sensitive(false)
+            .valign(gtk::Align::Center)
+            .build();
+        next_hunk.update_property(&[gtk::accessible::Property::Label("Next Hunk")]);
+        let hunk_nav = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked"])
+            .valign(gtk::Align::Center)
+            .build();
+        hunk_nav.append(&prev_hunk);
+        hunk_nav.append(&next_hunk);
         let restore_button = gtk::Button::builder()
             .label("_Restore as Hunks")
             .use_underline(true)
-            .tooltip_text("Apply this snapshot as changes to review")
+            .tooltip_text("Select a snapshot that differs from the current file")
             .css_classes(["suggested-action"])
             .sensitive(false)
             .build();
@@ -279,7 +422,8 @@ impl Timeline {
             .show_start_title_buttons(false)
             .title_widget(&title)
             .build();
-        content_header.pack_start(&step_toggle);
+        content_header.pack_start(&diff_group);
+        content_header.pack_start(&hunk_nav);
         content_header.pack_end(&restore_button);
         let banner = adw::Banner::builder()
             .title("Lemma is not recording local history in this window")
@@ -300,6 +444,9 @@ impl Timeline {
             .bottom_margin(24)
             .css_classes(["lemma-editor", "lemma-history-preview"])
             .build();
+        preview
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label("Snapshot diff preview")]);
         let preview_scroller = gtk::ScrolledWindow::builder()
             .child(&preview)
             .vexpand(true)
@@ -338,8 +485,8 @@ impl Timeline {
         let split = adw::OverlaySplitView::builder()
             .sidebar(&sidebar)
             .content(&content)
-            .min_sidebar_width(230.0)
-            .max_sidebar_width(300.0)
+            .min_sidebar_width(250.0)
+            .max_sidebar_width(320.0)
             .sidebar_width_fraction(0.3)
             .collapsed(false)
             .build();
@@ -354,14 +501,23 @@ impl Timeline {
             dialog,
             files_model,
             files: RefCell::new(Vec::new()),
+            deleted_names: RefCell::new(HashSet::new()),
             dropdown,
-            project_toggle,
-            step_toggle,
+            dropdown_revealer,
+            scope_group,
+            reason_group,
+            diff_group,
+            prev_hunk,
+            next_hunk,
             list,
             entries: RefCell::new(Vec::new()),
-            all_entries: RefCell::new(Vec::new()),
+            all_file_entries: RefCell::new(Vec::new()),
+            current_file_path: RefCell::new(None),
+            all_entries: RefCell::new(Rc::new(Vec::new())),
             project_events: RefCell::new(Vec::new()),
+            all_project_events: RefCell::new(Vec::new()),
             project_mode: Cell::new(false),
+            agent_only: Cell::new(false),
             step_diff: Cell::new(false),
             selected_index: Cell::new(None),
             title,
@@ -373,6 +529,8 @@ impl Timeline {
             error,
             preview,
             buffer,
+            hunk_lines: RefCell::new(Vec::new()),
+            current_hunk: Cell::new(None),
             current: RefCell::new(None),
             selected: RefCell::new(None),
             generation: Cell::new(0),
@@ -422,26 +580,23 @@ impl Timeline {
                 return;
             };
             let shown = shown.string();
-            let exists = timeline
-                .files
-                .borrow()
-                .iter()
-                .find(|f| timeline.display_name(&f.path) == shown.as_str())
-                .is_none_or(|f| f.exists);
+            let is_deleted = timeline.deleted_names.borrow().contains(shown.as_str());
             name.set_label(&shown);
-            deleted.set_visible(!exists);
+            deleted.set_visible(is_deleted);
         });
         self.dropdown.set_factory(Some(&factory));
 
         let weak = Rc::downgrade(self);
-        self.project_toggle.connect_toggled(move |button| {
+        self.scope_group.connect_active_name_notify(move |group| {
             if let Some(timeline) = weak.upgrade()
                 && !timeline.filling.get()
             {
-                let on = button.is_active();
+                let on = group.active_name().as_deref() == Some(SCOPE_ALL);
                 timeline.project_mode.set(on);
+                timeline.dropdown_revealer.set_reveal_child(!on);
                 let files_len = timeline.files.borrow().len();
                 timeline.dropdown.set_sensitive(!on && files_len > 1);
+                timeline.update_restore_button(false, false);
                 let t = timeline.clone();
                 if on {
                     timeline.run(async move { t.load_project().await });
@@ -458,11 +613,39 @@ impl Timeline {
             }
         });
         let weak = Rc::downgrade(self);
-        self.step_toggle.connect_toggled(move |button| {
+        self.reason_group.connect_active_name_notify(move |group| {
             if let Some(timeline) = weak.upgrade()
                 && !timeline.filling.get()
             {
-                timeline.step_diff.set(button.is_active());
+                let agent_only = group.active_name().as_deref() == Some(REASON_AGENT);
+                timeline.agent_only.set(agent_only);
+                if timeline.project_mode.get() {
+                    timeline.populate_project_list();
+                } else {
+                    timeline.populate_file_list();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.prev_hunk.connect_clicked(move |_| {
+            if let Some(timeline) = weak.upgrade() {
+                timeline.jump_hunk(false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.next_hunk.connect_clicked(move |_| {
+            if let Some(timeline) = weak.upgrade() {
+                timeline.jump_hunk(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.diff_group.connect_active_name_notify(move |group| {
+            if let Some(timeline) = weak.upgrade()
+                && !timeline.filling.get()
+            {
+                timeline
+                    .step_diff
+                    .set(group.active_name().as_deref() == Some(DIFF_PREV));
                 if let Some(index) = timeline.selected_index.get() {
                     let t = timeline.clone();
                     if timeline.project_mode.get() {
@@ -521,7 +704,10 @@ impl Timeline {
         });
         let weak = Rc::downgrade(self);
         self.list.connect_row_selected(move |_, row| {
-            if let (Some(timeline), Some(row)) = (weak.upgrade(), row) {
+            let Some(timeline) = weak.upgrade() else {
+                return;
+            };
+            if let Some(row) = row {
                 let index = usize::try_from(row.index()).unwrap_or(usize::MAX);
                 timeline.selected_index.set(Some(index));
                 let t = timeline.clone();
@@ -530,6 +716,14 @@ impl Timeline {
                 } else {
                     timeline.run(async move { t.load_preview(index).await });
                 }
+            } else if !timeline.filling.get() {
+                timeline.generation.set(timeline.generation.get() + 1);
+                timeline.selected_index.set(None);
+                timeline.selected.replace(None);
+                timeline.update_restore_button(false, false);
+                timeline.clear_hunk_nav();
+                timeline.title.set_subtitle("");
+                timeline.stack.set_visible_child_name("pick");
             }
         });
         let weak = Rc::downgrade(self);
@@ -586,6 +780,47 @@ impl Timeline {
         }
     }
 
+    fn clear_hunk_nav(&self) {
+        self.hunk_lines.borrow_mut().clear();
+        self.current_hunk.set(None);
+        self.prev_hunk.set_sensitive(false);
+        self.next_hunk.set_sensitive(false);
+    }
+
+    fn jump_hunk(&self, forward: bool) {
+        let lines = self.hunk_lines.borrow();
+        let n = lines.len();
+        if n == 0 {
+            return;
+        }
+        let next = match self.current_hunk.get() {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.current_hunk.set(Some(next));
+        let line = lines[next];
+        if let Some(mut iter) = self.buffer.iter_at_line(line) {
+            self.buffer.place_cursor(&iter);
+            self.preview.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.15);
+        }
+    }
+
+    fn update_restore_button(&self, enabled: bool, same: bool) {
+        self.restore_button.set_sensitive(enabled);
+        let project = self.project_mode.get();
+        let tooltip = match (enabled, project, same) {
+            (true, true, _) => "Apply this event's snapshots as changes to review",
+            (true, false, _) => "Apply this snapshot as changes to review",
+            (false, true, true) => "This snapshot already matches the current files",
+            (false, false, true) => "This snapshot already matches the current file",
+            (false, true, false) => "Select a snapshot that differs from the current files",
+            (false, false, false) => "Select a snapshot that differs from the current file",
+        };
+        self.restore_button.set_tooltip_text(Some(tooltip));
+    }
+
     // ----- loading -----
 
     /// Lists the files with snapshots and selects `wanted` (else the first).
@@ -595,7 +830,18 @@ impl Timeline {
         };
         let files = history_files(&state, wanted.as_deref()).await;
         self.filling.set(true);
-        let names: Vec<String> = files.iter().map(|f| self.display_name(&f.path)).collect();
+        let mut deleted = HashSet::new();
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let name = self.display_name(&f.path);
+                if !f.exists {
+                    deleted.insert(name.clone());
+                }
+                name
+            })
+            .collect();
+        self.deleted_names.replace(deleted);
         self.files.replace(files.clone());
         let old = self.files_model.n_items();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -619,7 +865,7 @@ impl Timeline {
             }
             None => {
                 self.show_empty(None);
-                self.restore_button.set_sensitive(false);
+                self.update_restore_button(false, false);
             }
         }
     }
@@ -632,29 +878,56 @@ impl Timeline {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.stack.set_visible_child_name("loading");
-        self.restore_button.set_sensitive(false);
+        self.update_restore_button(false, false);
+        self.clear_hunk_nav();
         self.selected.replace(None);
         self.current.replace(None);
+        self.current_file_path.replace(Some(file.path.clone()));
         let entries = history::entries(&state, &file.path).await;
-        let current = current_text(&state, &file).await;
+        let current = current_text(&state, &file.path).await;
         if self.generation.get() != generation {
             return;
         }
-        // Snapshots are named by the hash of their text: the ones equal to the current text are
-        // known without reading them.
-        let now = fnv1a64(&[current.as_bytes()]);
         self.current.replace(Some(current));
+        self.all_file_entries.replace(entries);
+        self.populate_file_list();
+    }
+
+    fn populate_file_list(&self) {
+        let agent_only = self.agent_only.get();
+        let now = self
+            .current
+            .borrow()
+            .as_deref()
+            .map(|c| fnv1a64(&[c.as_bytes()]));
+        let entries: Vec<HistoryEntry> = self
+            .all_file_entries
+            .borrow()
+            .iter()
+            .filter(|e| matches_reason_filter(e.reason, agent_only))
+            .cloned()
+            .collect();
+        self.filling.set(true);
         self.list.remove_all();
+        self.filling.set(false);
         self.entries.replace(entries.clone());
         for entry in &entries {
-            self.list.append(&entry_row(entry, entry.hash == now));
+            self.list.append(&entry_row(entry, now == Some(entry.hash)));
         }
         if entries.is_empty() {
-            self.show_empty(Some(&file.path));
+            let path = self.current_file_path.borrow().clone();
+            if agent_only && !self.all_file_entries.borrow().is_empty() {
+                self.show_filtered_empty();
+            } else {
+                self.show_empty(path.as_deref());
+            }
             return;
         }
         // The newest snapshot that differs from now (the newest is usually the last save).
-        let first = entries.iter().position(|e| e.hash != now).unwrap_or(0);
+        let first = entries
+            .iter()
+            .position(|e| now != Some(e.hash))
+            .unwrap_or(0);
         if let Some(row) = i32::try_from(first)
             .ok()
             .and_then(|i| self.list.row_at_index(i))
@@ -664,7 +937,19 @@ impl Timeline {
         }
     }
 
+    fn show_filtered_empty(&self) {
+        self.clear_hunk_nav();
+        self.update_restore_button(false, false);
+        self.selected.replace(None);
+        self.selected_index.set(None);
+        self.empty
+            .set_description(Some("No agent or review snapshots match this filter."));
+        self.title.set_subtitle("");
+        self.stack.set_visible_child_name("empty");
+    }
+
     fn show_empty(&self, path: Option<&Path>) {
+        self.clear_hunk_nav();
         let description = match path {
             Some(path) => format!(
                 "Lemma keeps a copy of {} each time it is saved and before every agent turn.",
@@ -694,7 +979,8 @@ impl Timeline {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.stack.set_visible_child_name("loading");
-        self.restore_button.set_sensitive(false);
+        self.update_restore_button(false, false);
+        self.clear_hunk_nav();
         self.selected.replace(None);
         self.selected_index.set(None);
         history::flush(&state).await;
@@ -703,15 +989,34 @@ impl Timeline {
             return;
         }
         let events = group_project_events(&all);
-        self.all_entries.replace(all);
+        self.all_entries.replace(Rc::new(all));
+        self.all_project_events.replace(events);
+        self.populate_project_list();
+    }
+
+    fn populate_project_list(&self) {
+        let agent_only = self.agent_only.get();
+        let events: Vec<ProjectEvent> = self
+            .all_project_events
+            .borrow()
+            .iter()
+            .filter(|e| matches_reason_filter(e.reason, agent_only))
+            .cloned()
+            .collect();
+        self.filling.set(true);
         self.list.remove_all();
+        self.filling.set(false);
         self.project_events.replace(events.clone());
         for event in &events {
             self.list.append(&project_event_row(self, event));
         }
         if events.is_empty() {
             self.title.set_title("Project Diff History");
-            self.show_empty(None);
+            if agent_only && !self.all_project_events.borrow().is_empty() {
+                self.show_filtered_empty();
+            } else {
+                self.show_empty(None);
+            }
             return;
         }
         if let Some(row) = self.list.row_at_index(0) {
@@ -730,21 +1035,9 @@ impl Timeline {
         };
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        self.restore_button.set_sensitive(false);
+        self.update_restore_button(false, false);
         self.selected.replace(None);
-        let spinner: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
-        {
-            let (weak, fired) = (Rc::downgrade(self), spinner.clone());
-            let id = glib::timeout_add_local_once(SPINNER_DELAY.with(Cell::get), move || {
-                fired.take();
-                if let Some(timeline) = weak.upgrade()
-                    && timeline.generation.get() == generation
-                {
-                    timeline.stack.set_visible_child_name("loading");
-                }
-            });
-            spinner.set(Some(id));
-        }
+        let spinner = SpinnerGuard::arm(self, generation);
         let step_diff = self.step_diff.get();
         let all = self.all_entries.borrow().clone();
         let mut pairs: Vec<(String, String, String)> = Vec::with_capacity(event.entries.len());
@@ -758,15 +1051,8 @@ impl Timeline {
                     break;
                 }
             };
-            let current = current_text(
-                &state,
-                &HistoryFile {
-                    path: entry.path.clone(),
-                    exists: entry.path.is_file(),
-                },
-            )
-            .await;
-            if current != snapshot {
+            let current = current_text(&state, &entry.path).await;
+            if texts_differ(&current, &snapshot) {
                 any_differs_from_current = true;
             }
             let base = if step_diff {
@@ -785,9 +1071,7 @@ impl Timeline {
                 .await
                 .map_err(|_| "computing the differences failed".to_owned()),
         };
-        if let Some(id) = spinner.take() {
-            id.remove();
-        }
+        drop(spinner);
         if self.generation.get() != generation {
             return;
         }
@@ -800,6 +1084,7 @@ impl Timeline {
         };
         match diff {
             Err(e) => {
+                self.clear_hunk_nav();
                 self.error
                     .set_description(Some(&glib::markup_escape_text(&e)));
                 self.title.set_title(&when);
@@ -809,6 +1094,7 @@ impl Timeline {
             Ok(preview) => {
                 let empty_diff = preview.lines == 0;
                 if empty_diff {
+                    self.clear_hunk_nav();
                     let description = if step_diff {
                         "No text difference from the previous snapshot."
                     } else {
@@ -829,7 +1115,7 @@ impl Timeline {
                     self.stack.set_visible_child_name("preview");
                 }
                 let can_restore = any_differs_from_current;
-                self.restore_button.set_sensitive(can_restore);
+                self.update_restore_button(can_restore, !can_restore);
                 self.selected.replace(Some(Selected {
                     entries: event.entries,
                     same: !can_restore,
@@ -852,31 +1138,15 @@ impl Timeline {
         };
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        self.restore_button.set_sensitive(false);
+        self.update_restore_button(false, false);
         self.selected.replace(None);
-        // A short load keeps the old preview on screen instead of flashing the spinner. Once
-        // the timer has run its id is no source any more, and removing it again would be an
-        // error (glib-rs panics): it takes its id out itself.
-        let spinner: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
-        {
-            let (weak, fired) = (Rc::downgrade(self), spinner.clone());
-            let id = glib::timeout_add_local_once(SPINNER_DELAY.with(Cell::get), move || {
-                fired.take();
-                if let Some(timeline) = weak.upgrade()
-                    && timeline.generation.get() == generation
-                {
-                    timeline.stack.set_visible_child_name("loading");
-                }
-            });
-            spinner.set(Some(id));
-        }
+        let spinner = SpinnerGuard::arm(self, generation);
         let step_diff = self.step_diff.get();
         let prev_entry = if step_diff {
-            self.entries
-                .borrow()
-                .iter()
-                .skip(index + 1)
-                .find(|e| e.hash != entry.hash)
+            let all = self.all_file_entries.borrow();
+            all.iter()
+                .position(|e| e == &entry)
+                .and_then(|pos| all.iter().skip(pos + 1).find(|e| e.hash != entry.hash))
                 .cloned()
         } else {
             None
@@ -884,25 +1154,31 @@ impl Timeline {
         let loaded = history::load(&state, &entry).await;
         let base_text = if step_diff {
             match prev_entry {
-                Some(prev) => history::load(&state, &prev).await.unwrap_or_default(),
-                None => String::new(),
+                Some(prev) => Some(history::load(&state, &prev).await.unwrap_or_default()),
+                None => Some(String::new()),
             }
         } else {
-            current.clone()
+            None
         };
         let rel = self.display_name(&entry.path);
         let diff = match loaded {
-            Ok(snapshot) => {
-                let differs_from_current = compare(&rel, &current, &snapshot).lines > 0;
-                gio::spawn_blocking(move || (compare(&rel, &base_text, &snapshot), differs_from_current))
-                    .await
-                    .map_err(|_| "computing the differences failed".to_owned())
-            }
+            Ok(snapshot) => gio::spawn_blocking(move || match base_text {
+                Some(base) => {
+                    let preview = compare(&rel, &base, &snapshot);
+                    let differs_from_current = texts_differ(&current, &snapshot);
+                    (preview, differs_from_current)
+                }
+                None => {
+                    let preview = compare(&rel, &current, &snapshot);
+                    let differs_from_current = preview.lines > 0;
+                    (preview, differs_from_current)
+                }
+            })
+            .await
+            .map_err(|_| "computing the differences failed".to_owned()),
             Err(e) => Err(e),
         };
-        if let Some(id) = spinner.take() {
-            id.remove();
-        }
+        drop(spinner);
         if self.generation.get() != generation {
             return;
         }
@@ -910,6 +1186,7 @@ impl Timeline {
         let when = time_label(entry.unix);
         match diff {
             Err(e) => {
+                self.clear_hunk_nav();
                 self.error
                     .set_description(Some(&glib::markup_escape_text(&e)));
                 self.title.set_title(&when);
@@ -919,6 +1196,7 @@ impl Timeline {
             Ok((preview, differs_from_current)) => {
                 let same_view = preview.lines == 0;
                 if same_view {
+                    self.clear_hunk_nav();
                     let description = match &preview.line_breaks {
                         // Restoring would make a hunk of every line, each with no visible change.
                         Some((then, now)) => format!(
@@ -946,7 +1224,7 @@ impl Timeline {
                     self.fill_preview(&preview);
                     self.stack.set_visible_child_name("preview");
                 }
-                self.restore_button.set_sensitive(differs_from_current);
+                self.update_restore_button(differs_from_current, !differs_from_current);
                 self.selected.replace(Some(Selected {
                     entries: vec![entry],
                     same: !differs_from_current,
@@ -959,9 +1237,22 @@ impl Timeline {
 
     fn fill_preview(&self, preview: &Preview) {
         let buffer = &self.buffer;
-        buffer.set_text("");
-        let mut end = buffer.end_iter();
-        for (line, kind) in &preview.rows {
+        let capacity: usize = preview.rows.iter().map(|(line, _)| line.len() + 1).sum();
+        let mut text = String::with_capacity(capacity);
+        let mut runs: Vec<(&'static str, i32, i32)> = Vec::new();
+        let mut line_starts: Vec<i32> = Vec::with_capacity(preview.rows.len());
+        let mut hunk_lines: Vec<i32> = Vec::new();
+        let mut offset: i32 = 0;
+        for (idx, (line, kind)) in preview.rows.iter().enumerate() {
+            line_starts.push(offset);
+            if *kind == RowKind::Hunk
+                && let Ok(line_i) = i32::try_from(idx)
+            {
+                hunk_lines.push(line_i);
+            }
+            let len = i32::try_from(line.chars().count() + 1).unwrap_or(0);
+            text.push_str(line);
+            text.push('\n');
             let tag = match kind {
                 RowKind::Added => Some("added"),
                 RowKind::Removed => Some("removed"),
@@ -970,12 +1261,77 @@ impl Timeline {
                 RowKind::Note => Some("note"),
                 RowKind::Context => None,
             };
-            match tag {
-                Some(tag) => buffer.insert_with_tags_by_name(&mut end, line, &[tag]),
-                None => buffer.insert(&mut end, line),
+            let next = offset.saturating_add(len);
+            if let Some(tag) = tag {
+                if let Some(last) = runs.last_mut()
+                    && last.0 == tag
+                    && last.2 == offset
+                {
+                    last.2 = next;
+                } else {
+                    runs.push((tag, offset, next));
+                }
             }
-            buffer.insert(&mut end, "\n");
+            offset = next;
         }
+        buffer.set_text(&text);
+        let table = buffer.tag_table();
+        for (name, start, end) in runs {
+            if let Some(tag) = table.lookup(name) {
+                let a = buffer.iter_at_offset(start);
+                let b = buffer.iter_at_offset(end);
+                buffer.apply_tag(&tag, &a, &b);
+            }
+        }
+        // Intra-line LaTeX/math-token diff highlighting for paired Removed/Added runs.
+        if let (Some(rem_tag), Some(add_tag)) =
+            (table.lookup("removed_word"), table.lookup("added_word"))
+        {
+            let rows = &preview.rows;
+            let mut i = 0;
+            while i < rows.len() {
+                if rows[i].1 != RowKind::Removed {
+                    i += 1;
+                    continue;
+                }
+                let rem_start = i;
+                while i < rows.len() && rows[i].1 == RowKind::Removed {
+                    i += 1;
+                }
+                let rem_end = i;
+                let add_start = i;
+                while i < rows.len() && rows[i].1 == RowKind::Added {
+                    i += 1;
+                }
+                let pairs = (rem_end - rem_start).min(i - add_start);
+                for k in 0..pairs {
+                    let old_line = rows[rem_start + k].0.as_str();
+                    let new_line = rows[add_start + k].0.as_str();
+                    let (old_body, old_prefix_chars) = strip_diff_prefix(old_line);
+                    let (new_body, new_prefix_chars) = strip_diff_prefix(new_line);
+                    let (rem_spans, add_spans) = token_diff_spans(old_body, new_body);
+                    let rem_base = line_starts[rem_start + k] + old_prefix_chars;
+                    for span in rem_spans {
+                        let a =
+                            buffer.iter_at_offset(rem_base + byte_to_chars(old_body, span.start));
+                        let b = buffer.iter_at_offset(rem_base + byte_to_chars(old_body, span.end));
+                        buffer.apply_tag(&rem_tag, &a, &b);
+                    }
+                    let add_base = line_starts[add_start + k] + new_prefix_chars;
+                    for span in add_spans {
+                        let a =
+                            buffer.iter_at_offset(add_base + byte_to_chars(new_body, span.start));
+                        let b = buffer.iter_at_offset(add_base + byte_to_chars(new_body, span.end));
+                        buffer.apply_tag(&add_tag, &a, &b);
+                    }
+                }
+            }
+        }
+        let has_hunks = !hunk_lines.is_empty();
+        self.hunk_lines.replace(hunk_lines);
+        self.current_hunk.set(None);
+        self.prev_hunk.set_sensitive(has_hunks);
+        self.next_hunk.set_sensitive(has_hunks);
         buffer.place_cursor(&buffer.start_iter());
         if let Some(adjustment) = self.preview.vadjustment() {
             adjustment.set_value(0.0);
@@ -1000,9 +1356,21 @@ impl Timeline {
             })
         };
         tag("added").set_paragraph_background_rgba(Some(&palette.added));
+        tag("added_word").set_background_rgba(Some(&palette.added_word));
         tag("removed").set_paragraph_background_rgba(Some(&palette.deleted_bg));
         tag("removed").set_foreground_rgba(Some(&palette.deleted_fg));
-        let fg = self.preview.color();
+        tag("removed_word").set_background_rgba(Some(&removed_word_rgba(palette.dark)));
+        let fg = scheme
+            .as_ref()
+            .and_then(|s| s.style("text"))
+            .filter(|s| s.is_foreground_set())
+            .and_then(|s| s.foreground())
+            .and_then(|v| gtk::gdk::RGBA::parse(&v).ok())
+            .unwrap_or(if palette.dark {
+                gtk::gdk::RGBA::WHITE
+            } else {
+                gtk::gdk::RGBA::BLACK
+            });
         let dim = gtk::gdk::RGBA::new(fg.red(), fg.green(), fg.blue(), 0.55);
         let hunk = tag("hunk");
         hunk.set_foreground_rgba(Some(&dim));
@@ -1072,10 +1440,7 @@ impl Timeline {
             }
         }
         if restored_files == 0 {
-            state.toast(&format!(
-                "All files already match {}",
-                time_label(unix)
-            ));
+            state.toast(&format!("All files already match {}", time_label(unix)));
         } else {
             state.toast(&format!(
                 "Restored {} from {}: review the changes",
@@ -1152,7 +1517,13 @@ impl Timeline {
 
     /// Switches between Project Timeline mode (`true`) and single-file mode (`false`).
     pub fn set_project_mode(&self, on: bool) {
-        self.project_toggle.set_active(on);
+        self.scope_group
+            .set_active_name(Some(if on { SCOPE_ALL } else { SCOPE_FILE }));
+    }
+
+    /// Alias for [`Self::set_project_mode`] (switches between All Files and This File).
+    pub fn set_all_files(&self, on: bool) {
+        self.set_project_mode(on);
     }
 
     /// True when showing step-by-step diffs (vs. previous snapshot) rather than vs. current file.
@@ -1162,7 +1533,8 @@ impl Timeline {
 
     /// Switches between Step Diff (`true`) and vs. Current (`false`).
     pub fn set_step_diff(&self, on: bool) {
-        self.step_toggle.set_active(on);
+        self.diff_group
+            .set_active_name(Some(if on { DIFF_PREV } else { DIFF_CURRENT }));
     }
 
     /// The grouped project events currently listed (in Project Timeline mode).
@@ -1222,6 +1594,215 @@ impl Timeline {
 
 // ----- helpers -----
 
+fn matches_reason_filter(reason: HistoryReason, agent_only: bool) -> bool {
+    !agent_only || !matches!(reason, HistoryReason::Save)
+}
+
+/// Stronger red background for intra-line removed tokens, paired with `Palette::added_word`.
+pub(crate) fn removed_word_rgba(dark: bool) -> gtk::gdk::RGBA {
+    if dark {
+        gtk::gdk::RGBA::new(
+            0xf6 as f32 / 255.0,
+            0x61 as f32 / 255.0,
+            0x51 as f32 / 255.0,
+            0.34,
+        )
+    } else {
+        gtk::gdk::RGBA::new(
+            0xe0 as f32 / 255.0,
+            0x1b as f32 / 255.0,
+            0x24 as f32 / 255.0,
+            0.26,
+        )
+    }
+}
+
+pub(crate) fn strip_diff_prefix(line: &str) -> (&str, i32) {
+    match line.as_bytes().first() {
+        Some(b'+' | b'-' | b' ') => (&line[1..], 1),
+        _ => (line, 0),
+    }
+}
+
+pub(crate) fn byte_to_chars(s: &str, byte: usize) -> i32 {
+    let clamped = byte.min(s.len());
+    i32::try_from(s[..clamped].chars().count()).unwrap_or(0)
+}
+
+/// Tokenizes a LaTeX/math line into byte ranges: `\command` control sequences are atomic,
+/// alphanumeric words/numbers stay grouped, whitespace runs stay grouped, and braces/operators/
+/// subscripts/superscripts (`{`, `}`, `_`, `^`, `$`, `+`, `=`, …) are single tokens.
+fn tokenize_latex_line(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() {
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                } else if let Some(c) = s[i..].chars().next() {
+                    i += c.len_utf8();
+                }
+            }
+            out.push(start..i);
+        } else if b.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push(start..i);
+        } else if let Some(c) = s[i..].chars().next() {
+            if c.is_alphanumeric() {
+                i += c.len_utf8();
+                while let Some(next) = s[i..].chars().next() {
+                    if next.is_alphanumeric() {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                i += c.len_utf8();
+            }
+            out.push(start..i);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Intra-line changed byte ranges for paired `(old, new)` lines, tokenized cleanly on LaTeX
+/// control sequences, math operators, braces, and words. Returns empty vectors when the entire
+/// line was rewritten (>80% of non-blank bytes changed) so whole-line rewrites stay uncluttered.
+pub(crate) fn token_diff_spans(
+    old: &str,
+    new: &str,
+) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    if old == new || old.trim().is_empty() || new.trim().is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let a = tokenize_latex_line(old);
+    let b = tokenize_latex_line(new);
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && old[a[prefix].clone()] == new[b[prefix].clone()] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len() - prefix
+        && suffix < b.len() - prefix
+        && old[a[a.len() - 1 - suffix].clone()] == new[b[b.len() - 1 - suffix].clone()]
+    {
+        suffix += 1;
+    }
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    let mut rem = Vec::new();
+    let mut add = Vec::new();
+    let (m, n) = (a_mid.len(), b_mid.len());
+    if m == 0 || n == 0 || m.saturating_mul(n) > 16_384 {
+        if let (Some(first), Some(last)) = (a_mid.first(), a_mid.last()) {
+            rem.push(first.start..last.end);
+        }
+        if let (Some(first), Some(last)) = (b_mid.first(), b_mid.last()) {
+            add.push(first.start..last.end);
+        }
+    } else {
+        // LCS over middle tokens to highlight only the genuinely changed tokens.
+        let cols = n + 1;
+        let mut dp = vec![0u16; (m + 1) * cols];
+        for i in (0..m).rev() {
+            let ti = &old[a_mid[i].clone()];
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if ti == &new[b_mid[j].clone()] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let push_range = |out: &mut Vec<std::ops::Range<usize>>, r: std::ops::Range<usize>| {
+            if let Some(last) = out.last_mut()
+                && last.end == r.start
+            {
+                last.end = r.end;
+            } else {
+                out.push(r);
+            }
+        };
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old[a_mid[i].clone()] == new[b_mid[j].clone()] {
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                push_range(&mut rem, a_mid[i].clone());
+                i += 1;
+            } else {
+                push_range(&mut add, b_mid[j].clone());
+                j += 1;
+            }
+        }
+        while i < m {
+            push_range(&mut rem, a_mid[i].clone());
+            i += 1;
+        }
+        while j < n {
+            push_range(&mut add, b_mid[j].clone());
+            j += 1;
+        }
+    }
+    let non_blank = |s: &str| s.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let changed_non_blank = |s: &str, spans: &[std::ops::Range<usize>]| -> usize {
+        spans.iter().map(|r| non_blank(&s[r.clone()])).sum()
+    };
+    let old_nb = non_blank(old);
+    let new_nb = non_blank(new);
+    if (old_nb > 0 && changed_non_blank(old, &rem) * 5 > old_nb * 4)
+        && (new_nb > 0 && changed_non_blank(new, &add) * 5 > new_nb * 4)
+    {
+        return (Vec::new(), Vec::new());
+    }
+    (rem, add)
+}
+
+/// Cancels a delayed loading spinner when dropped (or already fired).
+///
+/// A short load keeps the old preview on screen instead of flashing the spinner. Once the timer
+/// has run its id is no source any more, and removing it again would panic: the callback takes
+/// its id out itself.
+struct SpinnerGuard(Rc<Cell<Option<glib::SourceId>>>);
+
+impl SpinnerGuard {
+    fn arm(timeline: &Rc<Timeline>, generation: u64) -> Self {
+        let slot: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
+        let (weak, fired) = (Rc::downgrade(timeline), slot.clone());
+        let id = glib::timeout_add_local_once(SPINNER_DELAY.with(Cell::get), move || {
+            fired.take();
+            if let Some(timeline) = weak.upgrade()
+                && timeline.generation.get() == generation
+            {
+                timeline.stack.set_visible_child_name("loading");
+            }
+        });
+        slot.set(Some(id));
+        Self(slot)
+    }
+}
+
+impl Drop for SpinnerGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            id.remove();
+        }
+    }
+}
+
 /// One index line, as far as the timeline reads it.
 #[derive(Deserialize)]
 struct IndexLine {
@@ -1278,13 +1859,13 @@ async fn history_files(state: &Rc<WindowState>, wanted: Option<&Path>) -> Vec<Hi
     .unwrap_or_default()
 }
 
-/// The text a snapshot of `file` is compared with: the document's (unsaved changes included),
+/// The text a snapshot of `path` is compared with: the document's (unsaved changes included),
 /// else the file's, else nothing (deleted).
-async fn current_text(state: &Rc<WindowState>, file: &HistoryFile) -> String {
-    if let Some(doc) = state.workspace.get(&file.path) {
+async fn current_text(state: &Rc<WindowState>, path: &Path) -> String {
+    if let Some(doc) = state.workspace.get(path) {
         return doc.text();
     }
-    let path = file.path.clone();
+    let path = path.to_path_buf();
     gio::spawn_blocking(move || {
         std::fs::read(&path)
             .ok()
@@ -1348,14 +1929,44 @@ struct Preview {
     line_breaks: Option<(&'static str, &'static str)>,
 }
 
+/// Bytes of `s` with `\r\n` and `\r` normalized to `\n`, without allocating.
+fn normalized_bytes(s: &str) -> impl Iterator<Item = u8> + '_ {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let &b = bytes.get(i)?;
+        if b == b'\r' {
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            Some(b'\n')
+        } else {
+            i += 1;
+            Some(b)
+        }
+    })
+}
+
+/// Fast O(N) check whether `a` and `b` differ in anything other than line endings.
+fn texts_differ(a: &str, b: &str) -> bool {
+    if a == b {
+        return false;
+    }
+    if !a.contains('\r') && !b.contains('\r') {
+        return true;
+    }
+    !normalized_bytes(a).eq(normalized_bytes(b))
+}
+
 /// The preview of `snapshot` against `current` (of the file `rel`). Texts that differ only in
 /// their line breaks have no diff to show (each line would be a change with no visible
 /// difference): they count as equal, and the preview says how their line breaks differ.
 fn compare(rel: &str, current: &str, snapshot: &str) -> Preview {
-    let unified = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
     let breaks_only = current != snapshot
         && (current.contains('\r') || snapshot.contains('\r'))
-        && unified(current) == unified(snapshot);
+        && normalized_bytes(current).eq(normalized_bytes(snapshot));
     if breaks_only {
         return Preview {
             rows: Vec::new(),
@@ -1434,8 +2045,10 @@ fn group_project_events(all: &[HistoryEntry]) -> Vec<ProjectEvent> {
             if let (Some(a), Some(b)) = (prev.entries.first().and_then(|e| e.group), entry.group) {
                 return a == b && prev.reason == entry.reason;
             }
-            matches!(entry.reason, HistoryReason::Turn(_) | HistoryReason::TurnAfter(_))
-                && prev.reason == entry.reason
+            matches!(
+                entry.reason,
+                HistoryReason::Turn(_) | HistoryReason::TurnAfter(_)
+            ) && prev.reason == entry.reason
                 && prev.unix.abs_diff(entry.unix) <= 2
         });
         if same_event {
@@ -1464,9 +2077,7 @@ fn previous_distinct_entry<'a>(
     all: &'a [HistoryEntry],
     entry: &HistoryEntry,
 ) -> Option<&'a HistoryEntry> {
-    let pos = all
-        .iter()
-        .position(|e| e == entry)?;
+    let pos = all.iter().position(|e| e == entry)?;
     all.iter()
         .skip(pos + 1)
         .find(|e| e.path == entry.path && e.hash != entry.hash)
@@ -1525,90 +2136,62 @@ fn reason_icon(reason: HistoryReason) -> &'static str {
     }
 }
 
-/// One row of the Project Timeline list.
-fn project_event_row(timeline: &Timeline, event: &ProjectEvent) -> gtk::ListBoxRow {
-    let icon = reason_icon(event.reason);
+/// Shared row assembly for single-file snapshots and project-wide timeline events.
+fn timeline_row(unix: u64, reason: HistoryReason, caption: &str) -> gtk::ListBoxRow {
+    let icon = reason_icon(reason);
     let time = gtk::Label::builder()
-        .label(clock_label(event.unix))
+        .label(clock_label(unix))
         .xalign(0.0)
         .css_classes(["numeric"])
         .build();
+    let reason_label = gtk::Label::builder()
+        .label(caption)
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.append(&time);
+    text.append(&reason_label);
+    let row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+    row_box.append(
+        &gtk::Image::builder()
+            .icon_name(icon)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    row_box.append(&text);
+    let row = gtk::ListBoxRow::builder().child(&row_box).build();
+    row.update_property(&[gtk::accessible::Property::Label(&format!(
+        "{}, {caption}",
+        time_label(unix)
+    ))]);
+    row
+}
+
+/// One row of the Project Timeline list.
+fn project_event_row(timeline: &Timeline, event: &ProjectEvent) -> gtk::ListBoxRow {
     let files_summary = match event.entries.as_slice() {
         [only] => timeline.display_name(&only.path),
         many => format!("{} files", many.len()),
     };
     let caption = format!("{} · {files_summary}", event.reason.label());
-    let reason = gtk::Label::builder()
-        .label(&caption)
-        .xalign(0.0)
-        .ellipsize(pango::EllipsizeMode::End)
-        .css_classes(["caption", "dim-label"])
-        .build();
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.append(&time);
-    text.append(&reason);
-    let row_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .margin_top(4)
-        .margin_bottom(4)
-        .build();
-    row_box.append(
-        &gtk::Image::builder()
-            .icon_name(icon)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    row_box.append(&text);
-    let row = gtk::ListBoxRow::builder().child(&row_box).build();
-    row.update_property(&[gtk::accessible::Property::Label(&format!(
-        "{}, {caption}",
-        time_label(event.unix)
-    ))]);
-    row
+    timeline_row(event.unix, event.reason, &caption)
 }
 
 /// A snapshot's row; `same` when it holds the current text.
 fn entry_row(entry: &HistoryEntry, same: bool) -> gtk::ListBoxRow {
-    let icon = reason_icon(entry.reason);
-    let time = gtk::Label::builder()
-        .label(clock_label(entry.unix))
-        .xalign(0.0)
-        .css_classes(["numeric"])
-        .build();
     let caption = if same {
         format!("{} · same as now", entry.reason.label())
     } else {
         entry.reason.label()
     };
-    let reason = gtk::Label::builder()
-        .label(&caption)
-        .xalign(0.0)
-        .ellipsize(pango::EllipsizeMode::End)
-        .css_classes(["caption", "dim-label"])
-        .build();
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.append(&time);
-    text.append(&reason);
-    let row_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .margin_top(4)
-        .margin_bottom(4)
-        .build();
-    row_box.append(
-        &gtk::Image::builder()
-            .icon_name(icon)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    row_box.append(&text);
-    let row = gtk::ListBoxRow::builder().child(&row_box).build();
-    row.update_property(&[gtk::accessible::Property::Label(&format!(
-        "{}, {caption}",
-        time_label(entry.unix)
-    ))]);
-    row
+    timeline_row(entry.unix, entry.reason, &caption)
 }
 
 fn local(unix: u64) -> Option<glib::DateTime> {
@@ -1773,9 +2356,17 @@ mod tests {
 
         // Multi-file diff combines headers and counts.
         let multi = compare_multi(&[
-            ("a.tex".to_owned(), "old a\n".to_owned(), "new a\n".to_owned()),
+            (
+                "a.tex".to_owned(),
+                "old a\n".to_owned(),
+                "new a\n".to_owned(),
+            ),
             ("b.tex".to_owned(), "same\n".to_owned(), "same\n".to_owned()),
-            ("c.tex".to_owned(), "old c\n".to_owned(), "new c\nline2\n".to_owned()),
+            (
+                "c.tex".to_owned(),
+                "old c\n".to_owned(),
+                "new c\nline2\n".to_owned(),
+            ),
         ]);
         assert_eq!((multi.added, multi.removed), (3, 2));
         let headers: Vec<&str> = multi
@@ -1786,5 +2377,19 @@ mod tests {
         assert_eq!(headers.len(), 2);
         assert!(headers[0].contains("a.tex"), "{headers:?}");
         assert!(headers[1].contains("c.tex"), "{headers:?}");
+    }
+
+    #[test]
+    fn token_diff_highlights_math_commands_and_subscripts() {
+        let old = r"Let $\alpha_1 + \beta = \gamma$ be exact.";
+        let new = r"Let $\alpha_2 + \delta = \gamma$ be exact.";
+        let (rem, add) = token_diff_spans(old, new);
+        let rem_strs: Vec<&str> = rem.iter().map(|r| &old[r.clone()]).collect();
+        let add_strs: Vec<&str> = add.iter().map(|r| &new[r.clone()]).collect();
+        assert_eq!(rem_strs, vec!["1", r"\beta"]);
+        assert_eq!(add_strs, vec!["2", r"\delta"]);
+        // Completely rewritten line returns no intra-line highlight spans.
+        let (r2, a2) = token_diff_spans("Completely old sentence here.", "Totally unrelated text.");
+        assert!(r2.is_empty() && a2.is_empty());
     }
 }

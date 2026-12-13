@@ -6,8 +6,9 @@
 //! [`ProjectIndex::files`] wins.
 
 use crate::{AuxInfo, BibEntry, FileIndex, Include, IncludeKind, Label};
+use lemma_core::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Include chains deeper than this are not followed (a guard against pathological projects).
@@ -98,9 +99,9 @@ impl ProjectIndex {
     /// root's directory, or for a file reached through `\subfile` or `\import` (and the files it
     /// includes in turn) that file's import directory.
     pub fn project_files_with_dirs(&self, root: &Path) -> Vec<(PathBuf, PathBuf)> {
-        let root_dir = root.parent().map(normalize).unwrap_or_default();
+        let root_dir = root.parent().map(normalize_lexical).unwrap_or_default();
         let mut out = vec![(root.to_path_buf(), root_dir.clone())];
-        let mut seen = HashSet::from([root.to_path_buf(), normalize(root)]);
+        let mut seen = HashSet::from([root.to_path_buf(), normalize_lexical(root)]);
         self.visit(root, &root_dir, &root_dir, &mut seen, &mut out, 0);
         out
     }
@@ -142,7 +143,7 @@ impl ProjectIndex {
         let mut first = None;
         for dir in dirs {
             for name in names {
-                let path = normalize(&dir.join(name));
+                let path = normalize_lexical(&dir.join(name));
                 if self.files.contains_key(&path) {
                     return path;
                 }
@@ -158,17 +159,17 @@ impl ProjectIndex {
     /// includes `x.sty`). Since the root is unknown here, a target is tried relative to the
     /// includer's directory and a few of its ancestors.
     pub fn includers_of(&self, file: &Path) -> Vec<PathBuf> {
-        let file = normalize(file);
+        let file = normalize_lexical(file);
         self.files
             .iter()
-            .filter(|(path, _)| normalize(path) != file)
+            .filter(|(path, _)| normalize_lexical(path) != file)
             .filter(|(path, idx)| {
                 let dir = path.parent().unwrap_or(Path::new(""));
                 idx.includes.iter().any(|inc| {
                     candidate_names(inc).iter().any(|name| {
                         dir.ancestors()
                             .take(INCLUDER_ANCESTORS)
-                            .any(|d| normalize(&d.join(name)) == file)
+                            .any(|d| normalize_lexical(&d.join(name)) == file)
                     })
                 })
             })
@@ -208,35 +209,25 @@ fn candidate_names(inc: &Include) -> Vec<String> {
     }
 }
 
-/// Folds `.` and `..` components without touching the file system.
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(".."),
-            },
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn normalize_folds_dots() {
-        assert_eq!(normalize(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
-        assert_eq!(normalize(Path::new("../../a/..")), PathBuf::from("../.."));
-        assert_eq!(normalize(Path::new("a/b/../../..")), PathBuf::from(".."));
+        assert_eq!(
+            normalize_lexical(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(normalize_lexical(Path::new("/../a")), PathBuf::from("/a"));
+        assert_eq!(
+            normalize_lexical(Path::new("../../a/..")),
+            PathBuf::from("../..")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/b/../../..")),
+            PathBuf::from("..")
+        );
     }
 
     #[test]

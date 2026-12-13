@@ -530,7 +530,127 @@ impl Hasher for FxHasher {
 pub(crate) type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// Deeper nesting is not tracked; it keeps states small on pathological input.
-const MAX_FRAMES: usize = 16;
+pub(crate) const MAX_FRAMES: usize = 16;
+
+/// Stack-allocated frame stack (at most [`MAX_FRAMES`] deep; [`Frame`] is `Copy`).
+#[derive(Clone, Copy)]
+pub(crate) struct SmallStack {
+    buf: [Frame; MAX_FRAMES],
+    len: u8,
+}
+
+impl SmallStack {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [Frame::Dollar; MAX_FRAMES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(frames: &[Frame]) -> Self {
+        let mut s = Self::new();
+        s.reset(frames);
+        s
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self, frames: &[Frame]) {
+        let n = frames.len().min(MAX_FRAMES);
+        self.buf[..n].copy_from_slice(&frames[..n]);
+        self.len = n as u8;
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Frame] {
+        &self.buf[..self.len()]
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Frame] {
+        let len = self.len();
+        &mut self.buf[..len]
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Frame) {
+        debug_assert!(self.len() < MAX_FRAMES);
+        if self.len() < MAX_FRAMES {
+            self.buf[self.len()] = frame;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Frame> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.buf[usize::from(self.len)])
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.len() {
+            self.len = len as u8;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last(&self) -> Option<&Frame> {
+        self.as_slice().last()
+    }
+
+    #[inline]
+    pub(crate) fn last_mut(&mut self) -> Option<&mut Frame> {
+        self.as_mut_slice().last_mut()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<&Frame> {
+        self.as_slice().get(i)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, Frame> {
+        self.as_slice().iter()
+    }
+}
+
+impl std::ops::Deref for SmallStack {
+    type Target = [Frame];
+
+    #[inline]
+    fn deref(&self) -> &[Frame] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SmallStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallStack {}
+
+impl std::fmt::Debug for SmallStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
 
 /// Bytes that end a run of ordinary content.
 static SPECIAL: [bool; 256] = {
@@ -553,7 +673,7 @@ fn is_blank(b: u8) -> bool {
 }
 
 /// Length of the UTF-8 sequence that starts with `lead`.
-fn utf8_len(lead: u8) -> usize {
+pub(crate) fn utf8_len(lead: u8) -> usize {
     match lead {
         0xc0..=0xdf => 2,
         0xe0..=0xef => 3,
@@ -568,7 +688,7 @@ fn utf8_len(lead: u8) -> usize {
 /// line is blank is decided on the whole line.
 pub(crate) fn scan<S: Sink>(
     t: &Tables,
-    frames: &mut Vec<Frame>,
+    frames: &mut SmallStack,
     line: &[u8],
     end: usize,
     sink: S,
@@ -594,7 +714,7 @@ pub(crate) fn scan<S: Sink>(
 
 struct Lexer<'a, S> {
     t: &'a Tables,
-    frames: &'a mut Vec<Frame>,
+    frames: &'a mut SmallStack,
     line: &'a [u8],
     end: usize,
     pos: usize,
@@ -1253,9 +1373,9 @@ mod tests {
     use super::*;
     use crate::tokens::{Collect, Discard};
 
-    fn state_after(lines: &[&str]) -> Vec<Frame> {
+    fn state_after(lines: &[&str]) -> SmallStack {
         let t = Tables::new(&ScanConfig::default());
-        let mut frames = Vec::new();
+        let mut frames = SmallStack::new();
         for line in lines {
             scan(&t, &mut frames, line.as_bytes(), line.len(), Discard);
         }
@@ -1264,16 +1384,16 @@ mod tests {
 
     #[test]
     fn frames_follow_math_and_arguments() {
-        assert_eq!(state_after(&["a $x"]), [Frame::Dollar]);
-        assert_eq!(state_after(&["a $x$ b"]), []);
+        assert_eq!(state_after(&["a $x"]).as_slice(), [Frame::Dollar]);
+        assert_eq!(state_after(&["a $x$ b"]).as_slice(), []);
         assert_eq!(state_after(&["\\[ \\text{if $x"]).len(), 3);
-        assert_eq!(state_after(&["\\[ x", ""]), []);
+        assert_eq!(state_after(&["\\[ x", ""]).as_slice(), []);
         assert!(matches!(
-            state_after(&["\\begin{align*}"])[..],
+            state_after(&["\\begin{align*}"]).as_slice(),
             [Frame::MathEnv { star: true, .. }]
         ));
         assert!(matches!(
-            state_after(&["\\cite{a,"])[..],
+            state_after(&["\\cite{a,"]).as_slice(),
             [Frame::Arg {
                 delim: Delim::Brace,
                 ..
@@ -1296,7 +1416,7 @@ mod tests {
             "\\begin{verbatim} $ ",
             "\\end{verbatim} \\(a\\) \\verb|$|",
         ];
-        let (mut quick, mut full) = (Vec::new(), Vec::new());
+        let (mut quick, mut full) = (SmallStack::new(), SmallStack::new());
         for line in lines {
             let mut out = Vec::new();
             scan(&t, &mut quick, line.as_bytes(), line.len(), Discard);
@@ -1372,7 +1492,7 @@ mod tests {
             )
         ) {
             let t = Tables::new(&ScanConfig::default());
-            let (mut quick, mut full) = (Vec::new(), Vec::new());
+            let (mut quick, mut full) = (SmallStack::new(), SmallStack::new());
             for pieces in &lines {
                 let line = pieces.concat();
                 let mut out = Vec::new();

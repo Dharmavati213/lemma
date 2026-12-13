@@ -51,6 +51,7 @@ const CLICK_SLOP: f64 = 4.0;
 const CSS: &str = "
 popover.lemma-pdf-link-preview > contents { padding: 6px; }
 popover.lemma-pdf-link-preview pagepicture { border-radius: 4px; }
+popover.lemma-pdf-link-preview pagepicture.dark-pages { box-shadow: 0 0 0 1px alpha(white, 0.12); }
 popover.lemma-pdf-link-preview .lemma-pdf-link-caption { margin-top: 4px; }
 ";
 
@@ -98,6 +99,8 @@ struct Preview {
     want: Cell<Option<ThumbReq>>,
     /// The view's scroll position when it was shown (scrolling hides it).
     scroll: Cell<(f64, f64)>,
+    /// The view's zoom when it was shown (zooming hides it).
+    zoom: Cell<f64>,
 }
 
 impl Links {
@@ -143,13 +146,15 @@ impl Links {
         if self.view.page_count() == 0 || self.generation.get() == 0 {
             return;
         }
-        let pages: Vec<u32> = {
+        let mut pages: Vec<u32> = Vec::new();
+        {
             let mut requested = self.requested.borrow_mut();
-            self.view
-                .visible_pages()
-                .filter(|p| requested.insert(*p))
-                .collect()
-        };
+            for page in self.view.visible_pages() {
+                if requested.insert(page) {
+                    pages.push(page);
+                }
+            }
+        }
         for page in pages {
             self.send(PdfCmd::Links { page });
         }
@@ -288,6 +293,7 @@ impl Links {
             .css_classes(["caption", "dim-label", "lemma-pdf-link-caption"])
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_cursor_from_name(Some("pointer"));
         content.append(&picture);
         content.append(&caption);
         let popover = gtk::Popover::builder()
@@ -340,6 +346,7 @@ impl Links {
             shown: RefCell::new(None),
             want: Cell::new(None),
             scroll: Cell::new((0.0, 0.0)),
+            zoom: Cell::new(1.0),
         }));
     }
 
@@ -387,11 +394,7 @@ impl Links {
             }
             None => {
                 picture.set_texture(None);
-                let scale = self
-                    .view
-                    .native()
-                    .and_then(|n| n.surface())
-                    .map_or(1.0, |s| s.scale());
+                let scale = super::surface_scale(&self.view);
                 let page_px = (pw * width / region.2 * scale).ceil().clamp(1.0, 4096.0) as u16;
                 let req = ThumbReq {
                     generation: self.generation.get(),
@@ -405,6 +408,7 @@ impl Links {
         }
         preview.shown.replace(Some(hit.clone()));
         preview.scroll.set(self.view.scroll_position());
+        preview.zoom.set(self.view.zoom());
         preview.popover.set_pointing_to(Some(&rect));
         preview.popover.popup();
     }
@@ -768,7 +772,9 @@ pub fn install(state: &Rc<WindowState>) {
             links.request_visible();
             // Scrolling or zooming moves the link away from the preview.
             let moved = links.preview.borrow().as_ref().is_some_and(|p| {
-                p.popover.is_visible() && p.scroll.get() != view.scroll_position()
+                p.popover.is_visible()
+                    && (p.scroll.get() != view.scroll_position()
+                        || (p.zoom.get() - view.zoom()).abs() > 1e-9)
             });
             if moved {
                 links.hide_preview();

@@ -224,14 +224,11 @@ pub fn dump_preamble(req: &BuildRequest) -> io::Result<bool> {
     // file it read that was saved meanwhile may be in it as it was before: its stamp would
     // still make the format current. Either way the next build dumps it again. (Not a file of
     // the output directory, where the dump writes its own files: reading one fails the dump.)
-    let saved_meanwhile = saved_between(
-        inputs
-            .iter()
-            .filter(|(_, path)| !path.starts_with(&plan.out_dir))
-            .map(|(stamp, _)| *stamp),
-        started,
-        SystemTime::now(),
-    );
+    let now = SystemTime::now();
+    let saved_meanwhile = inputs
+        .iter()
+        .filter(|(_, path)| !path.starts_with(&plan.out_dir))
+        .any(|(stamp, _)| stamp.is_some_and(|(_, mtime)| saved_between(mtime, started, now)));
     if saved_meanwhile || Plan::of(req).is_none_or(|now| now.hash != plan.hash) {
         let _ = fs::remove_file(&dumped);
         return Ok(false);
@@ -255,29 +252,20 @@ pub fn dump_preamble(req: &BuildRequest) -> io::Result<bool> {
     Ok(ok)
 }
 
-/// Whether one of the `stamps` is a modification from `from` until `to`. A whole second may be
-/// one up to two seconds later (FAT and HFS+ keep no fractions). A save in the first
-/// milliseconds may have a time just before `from` (the kernel's clock for file times is coarse)
-/// but TeX, which takes longer to start, read it. A time after `to` is a clock that differs,
-/// not a save.
-fn saved_between(
-    mut stamps: impl Iterator<Item = Option<(u64, u128)>>,
-    from: SystemTime,
-    to: SystemTime,
-) -> bool {
+/// Whether a modification time (in nanoseconds since [`UNIX_EPOCH`]) is a save from `from` until
+/// `to`. A whole second may be one up to two seconds later (FAT and HFS+ keep no fractions). A
+/// save in the first milliseconds may have a time just before `from` (the kernel's clock for file
+/// times is coarse) but TeX, which takes longer to start, read it. A time after `to` is a clock
+/// that differs, not a save.
+pub fn saved_between(mtime: u128, from: SystemTime, to: SystemTime) -> bool {
     const SECOND: u128 = Duration::from_secs(1).as_nanos();
     let nanos = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let (from, to) = (nanos(from), nanos(to));
-    stamps.any(|stamp| {
-        stamp.is_some_and(|(_, modified)| {
-            let coarse = if modified.is_multiple_of(SECOND) {
-                2 * SECOND
-            } else {
-                0
-            };
-            (from.saturating_sub(coarse)..=to).contains(&modified)
-        })
-    })
+    let coarse = if mtime.is_multiple_of(SECOND) {
+        2 * SECOND
+    } else {
+        0
+    };
+    (nanos(from).saturating_sub(coarse)..=nanos(to)).contains(&mtime)
 }
 
 /// Removes from `formats` (an output directory's `.lemma-preamble`) every format directory whose
@@ -411,7 +399,7 @@ fn preamble(text: &str) -> Option<&str> {
     let mut class = false;
     for line in text.split_inclusive('\n') {
         end += line.len();
-        let code = without_comment(line);
+        let code = crate::chktex::comment_start(line).map_or(line, |at| &line[..at]);
         if UNDUMPABLE.iter().any(|c| code.contains(c)) {
             return None;
         }
@@ -421,20 +409,6 @@ fn preamble(text: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// `line` up to its first `%` that is not escaped (`\%`; `\\%` is a comment again).
-fn without_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'%' => return &line[..i],
-            _ => i += 1,
-        }
-    }
-    line
 }
 
 /// Whether latexmk reads a latexmkrc for a root in `dir` (besides the system's).
@@ -910,19 +884,17 @@ mod tests {
 
     #[test]
     fn saves_count_from_the_start_of_the_dump_to_its_end() {
-        let stamp = |ms: u64| Some((1, Duration::from_millis(ms).as_nanos()));
+        let ns = |ms: u64| Duration::from_millis(ms).as_nanos();
         let (from, to) = (
             UNIX_EPOCH + Duration::from_millis(100_250),
             UNIX_EPOCH + Duration::from_secs(102),
         );
-        assert!(saved_between([stamp(101_500)].into_iter(), from, to));
+        assert!(saved_between(ns(101_500), from, to));
         // A whole second may be a save up to two seconds later.
-        assert!(saved_between([stamp(99_000)].into_iter(), from, to));
-        assert!(!saved_between(
-            [stamp(100_249), stamp(98_000), None, stamp(102_001)].into_iter(),
-            from,
-            to
-        ));
+        assert!(saved_between(ns(99_000), from, to));
+        for mtime in [ns(100_249), ns(98_000), ns(102_001)] {
+            assert!(!saved_between(mtime, from, to), "{mtime}");
+        }
     }
 
     /// pdflatex's own messages about the format say it did not load; the document's text in the

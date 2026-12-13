@@ -112,13 +112,25 @@ pub fn first_argument_item(point: &TextPoint) -> Option<TextPoint> {
     if bytes.get(i) == Some(&b'*') {
         i += 1;
     }
-    // Optional arguments (`\cite[p.~3]{…}`, `\includegraphics[width=…]{…}`).
+    // Optional arguments (`\cite[p.~3]{…}`, `\includegraphics[width=…]{…}`, and
+    // `\hyperref[sec:a]{text}` whose `[…]` itself holds a `TokenKind::RefArg`).
     loop {
         while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         match bytes.get(i) {
             Some(b'[') => {
+                let mut inner = i + 1;
+                while bytes.get(inner).is_some_and(u8::is_ascii_whitespace) {
+                    inner += 1;
+                }
+                if inner < bytes.len()
+                    && bytes[inner] != b']'
+                    && let Some(opt) = TextPoint::new(&point.document, point.line_start() + inner)
+                    && opt.token_kind() == Some(TokenKind::RefArg)
+                {
+                    return Some(opt);
+                }
                 let close = line[i..].find(']')?;
                 i += close + 1;
             }

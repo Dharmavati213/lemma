@@ -109,11 +109,13 @@ pub enum Reloaded {
 /// frame). Returns the settings, with defaults for missing or broken files, and a message per
 /// broken file.
 pub fn load(files: Option<&SettingsFiles>) -> (Settings, Vec<String>) {
-    let mut settings = Settings::default();
     let mut errors = Vec::new();
     let Some(files) = files else {
-        return (settings, errors);
+        return (Settings::default(), errors);
     };
+    let mut config = None;
+    let mut snippets = None;
+    let mut prompts = None;
     for file in ConfigFile::ALL {
         let path = files.path(file);
         let text = match std::fs::read_to_string(path) {
@@ -125,21 +127,18 @@ pub fn load(files: Option<&SettingsFiles>) -> (Settings, Vec<String>) {
             }
         };
         match parse(file, &text) {
-            Ok(value) => settings.apply(value),
+            Ok(Reloaded::Config(c)) => config = Some(c),
+            Ok(Reloaded::Snippets(s)) => snippets = Some(s),
+            Ok(Reloaded::Prompts(p)) => prompts = Some(p),
             Err(e) => errors.push(error_message(path, &e)),
         }
     }
+    let settings = Settings {
+        config: config.unwrap_or_else(|| Rc::new(Config::default())),
+        snippets: snippets.unwrap_or_else(|| Rc::new(SnippetSet::defaults())),
+        prompts: prompts.unwrap_or_else(|| Rc::new(lemma_config::default_prompts())),
+    };
     (settings, errors)
-}
-
-impl Settings {
-    fn apply(&mut self, value: Reloaded) {
-        match value {
-            Reloaded::Config(c) => self.config = c,
-            Reloaded::Snippets(s) => self.snippets = s,
-            Reloaded::Prompts(p) => self.prompts = p,
-        }
-    }
 }
 
 /// Parses the text of `file` (merging snippets and prompts over their defaults).

@@ -53,7 +53,7 @@ pub(super) struct Cluster {
 impl FileReview {
     /// Keeps every hunk of `turn` alone ([`hunks_of_turn`](Self::hunks_of_turn)) that is exactly
     /// that turn's change, as one decision: the baseline takes their text, `current` does not
-    /// change, and one [`undo_review_action`](Self::undo_review_action) reverts them all.
+    /// change, and one [`undo_last_review_action`](Self::undo_last_review_action) reverts them all.
     ///
     /// Returns how many of the turn's hunks were left alone, e.g. for a toast: the mixed ones
     /// ([`mixed_hunks_of_turn`](Self::mixed_hunks_of_turn)), and those that also hold another

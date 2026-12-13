@@ -56,6 +56,16 @@ pub const STYLE: FindingStyle = FindingStyle {
     color: (0.21, 0.52, 0.89, 0.85),
 };
 
+/// Brighter Adwaita blue for lint underlines on dark editors.
+const DARK_COLOR: (f32, f32, f32, f32) = (0.38, 0.63, 0.92, 0.92);
+
+fn style_for_dark(dark: bool) -> FindingStyle {
+    FindingStyle {
+        tag: STYLE.tag,
+        color: if dark { DARK_COLOR } else { STYLE.color },
+    }
+}
+
 /// One window's linter.
 struct Lint {
     state: Weak<WindowState>,
@@ -70,6 +80,7 @@ struct Lint {
     /// The `[lint]` settings the findings were made with.
     config: RefCell<LintCfg>,
     saved_hook: Cell<Option<crate::hooks::HookId>>,
+    dark_handler: Cell<Option<(adw::StyleManager, glib::SignalHandlerId)>>,
     /// Runs finished since the window opened (tests wait for them).
     runs: Cell<u64>,
     /// Files whose tab closed while their lint ran: its result is dropped.
@@ -105,6 +116,7 @@ pub fn install(state: &Rc<WindowState>) {
         running: Cell::new(false),
         config: RefCell::new(state.config.lint.clone()),
         saved_hook: Cell::new(None),
+        dark_handler: Cell::new(None),
         runs: Cell::new(0),
         closed: RefCell::new(Vec::new()),
     });
@@ -112,11 +124,32 @@ pub fn install(state: &Rc<WindowState>) {
         lints.retain(|l| l.state.strong_count() > 0);
         lints.push(lint.clone());
     });
+    let style_mgr = adw::StyleManager::default();
     if let Some(build) = state.build.get() {
         let panel = build.diagnostics();
-        panel.set_finding_style(DiagSource::Lint, STYLE);
+        panel.set_finding_style(DiagSource::Lint, style_for_dark(style_mgr.is_dark()));
         panel.set_finding_actions(DiagSource::Lint, actions);
     }
+    let weak = Rc::downgrade(state);
+    let dark_id = style_mgr.connect_dark_notify(move |mgr| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let style = style_for_dark(mgr.is_dark());
+        if let Some(build) = state.build.get() {
+            build
+                .diagnostics()
+                .set_finding_style(DiagSource::Lint, style);
+        }
+        let (r, g, b, a) = style.color;
+        let rgba = gtk::gdk::RGBA::new(r, g, b, a);
+        for editor in state.editors() {
+            if let Some(tag) = editor.buffer().tag_table().lookup(STYLE.tag) {
+                tag.set_underline_rgba(Some(&rgba));
+            }
+        }
+    });
+    lint.dark_handler.set(Some((style_mgr, dark_id)));
     let weak = Rc::downgrade(&lint);
     lint.saved_hook
         .set(Some(crate::saver::connect_saved(move |path, _| {
@@ -495,6 +528,9 @@ impl Lint {
     fn close(&self) {
         if let Some(hook) = self.saved_hook.take() {
             crate::saver::disconnect_saved(hook);
+        }
+        if let Some((mgr, id)) = self.dark_handler.take() {
+            mgr.disconnect(id);
         }
         for (_, timer) in self.timers.borrow_mut().drain() {
             timer.remove();

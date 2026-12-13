@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 
+# malloc_trim / malloc_zone_pressure_relief (heap.rs)
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 # job objects and console-less child processes (process.rs)
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

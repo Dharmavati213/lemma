@@ -61,7 +61,7 @@ use super::bridge;
 use crate::document::{DocRef, Document};
 use crate::editor::completion;
 use crate::review_ui;
-use crate::saver::{self, DiskState};
+use crate::saver::{self, DiskState, encoded_hash};
 use crate::window::WindowState;
 use crate::workspace::{self, normalize};
 use adw::prelude::*;
@@ -87,7 +87,7 @@ pub const MAX_OUTSIDE_DIRS: usize = 32;
 const RATE_LIMIT_MS: i32 = 100;
 
 const CSS: &str = "
-.lemma-disk-conflict { padding: 6px 12px; background-color: @warning_bg_color; color: @warning_fg_color; }
+.lemma-disk-conflict { padding: 6px 12px; background-color: var(--warning-bg-color); color: var(--warning-fg-color); }
 .lemma-disk-conflict label { font-weight: bold; }
 ";
 
@@ -209,7 +209,7 @@ pub fn install(state: &Rc<WindowState>) {
         bar: ConflictBar::new(state),
         saved_hook: Cell::new(None),
     });
-    watcher.connect_bar(state);
+    watcher.connect_bar();
     WATCHERS.with(|w| {
         let mut watchers = w.borrow_mut();
         watchers.retain(|w| w.strong_count() > 0);
@@ -402,7 +402,7 @@ impl Watcher {
         self.update_bar();
     }
 
-    fn connect_bar(self: &Rc<Self>, _state: &Rc<WindowState>) {
+    fn connect_bar(self: &Rc<Self>) {
         let buttons = [
             (self.bar.reload.clone(), Resolution::Reload),
             (self.bar.keep.clone(), Resolution::KeepMine),
@@ -1282,16 +1282,6 @@ async fn read_disk(path: &Path) -> Option<Disk> {
             tracing::debug!("cannot read {}: {e}", path.display());
             None
         }
-    }
-}
-
-/// `fnv1a64` of `text` encoded in `charset` (`None`: UTF-8), as the saver would write it.
-fn encoded_hash(text: &str, charset: Option<&str>) -> Option<u64> {
-    match charset {
-        None => Some(fnv1a64(&[text.as_bytes()])),
-        Some(charset) => glib::convert(text.as_bytes(), charset, "UTF-8")
-            .ok()
-            .map(|(bytes, _)| fnv1a64(&[&bytes[..]])),
     }
 }
 

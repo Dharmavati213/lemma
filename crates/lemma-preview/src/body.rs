@@ -54,7 +54,7 @@ pub fn split_preamble(text: &str) -> Option<(&str, &str)> {
     const BEGIN: &str = "\\begin{document}";
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let code = &line[..comment_start(line)];
+        let code = lemma_build::chktex::comment_start(line).map_or(line, |at| &line[..at]);
         if let Some(k) = code.find(BEGIN) {
             let at = offset + k;
             return Some((&text[..at], &text[at + BEGIN.len()..]));
@@ -62,20 +62,6 @@ pub fn split_preamble(text: &str) -> Option<(&str, &str)> {
         offset += line.len();
     }
     None
-}
-
-/// The byte where `line`'s comment starts (an unescaped `%`), or its length.
-fn comment_start(line: &str) -> usize {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 2,
-            b'%' => return i,
-            _ => i += 1,
-        }
-    }
-    line.len()
 }
 
 /// The file mylatexformat builds the format from: the preamble and an empty document.

@@ -73,7 +73,11 @@ const CSS: &str = "
 .lemma-pdf-thumbs > row:selected { background: none; }
 .lemma-pdf-thumbs > row:hover { background-color: alpha(currentColor, 0.05); }
 .lemma-pdf-thumbs pagepicture { box-shadow: 0 1px 3px alpha(black, 0.28); }
-.lemma-pdf-thumbs > row:selected pagepicture {
+.lemma-pdf-thumbs pagepicture.dark-pages {
+  box-shadow: 0 0 0 1px alpha(white, 0.12), 0 1px 3px alpha(black, 0.28);
+}
+.lemma-pdf-thumbs > row:selected pagepicture,
+.lemma-pdf-thumbs > row:selected pagepicture.dark-pages {
   box-shadow: 0 0 0 2px var(--accent-color), 0 1px 3px alpha(black, 0.28);
 }
 .lemma-pdf-thumbs .lemma-thumb-label { margin-top: 5px; padding: 0 7px; border-radius: 4px; }
@@ -118,6 +122,7 @@ type Shown = (u64, u16, bool);
 /// A bound thumbnail row.
 struct Row {
     picture: PagePicture,
+    label: gtk::Label,
     /// The thumbnail the picture shows.
     shows: Option<Shown>,
 }
@@ -184,6 +189,10 @@ pub struct Strip {
     /// selected until the view scrolls (the page the toolbar reports can be the next one when
     /// the view is near the end).
     chosen: Cell<Option<Chosen>>,
+    /// Guard against jumping twice when single-clicking an unselected row fires both
+    /// `selected-notify` and `activate` in the same event.
+    just_selected_thumb: Cell<Option<u32>>,
+    just_selected_bookmark: Cell<Option<u32>>,
     // bookmarks
     bookmarks: gtk::ListView,
     bookmarks_stack: gtk::Stack,
@@ -242,6 +251,19 @@ impl Strip {
             .get(page as usize)
             .cloned()
             .unwrap_or_else(|| (page + 1).to_string())
+    }
+
+    /// Finds the 0-based page whose logical page label matches `query` case-insensitively.
+    pub(super) fn find_page_label(&self, query: &str) -> Option<u32> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        self.labels
+            .borrow()
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(query))
+            .and_then(|i| u32::try_from(i).ok())
     }
 
     // ----- showing and hiding -----
@@ -352,17 +374,30 @@ impl Strip {
         n
     }
 
-    /// Replaces the page labels shown (and the thumbnail rows, when the count changed).
+    /// Replaces the page labels shown (updating bound rows in place when the page count is
+    /// unchanged, instead of splicing all N rows).
     fn set_labels(&self, labels: Vec<String>) {
         if *self.labels.borrow() == labels && self.thumbs_model.n_items() as usize == labels.len() {
             return;
         }
+        let same_count = self.thumbs_model.n_items() as usize == labels.len();
+        self.labels.replace(labels);
+        if same_count {
+            for (&page, row) in self.bound.borrow().iter() {
+                let text = self.page_label(page);
+                row.label.set_text(&text);
+                row.picture
+                    .update_property(&[gtk::accessible::Property::Label(&format!("Page {text}"))]);
+            }
+            return;
+        }
+        let labels = self.labels.borrow();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.labels.replace(labels.clone());
         self.syncing.set(true);
         self.thumbs_model
             .splice(0, self.thumbs_model.n_items(), &refs);
         self.syncing.set(false);
+        drop(labels);
         self.follow_view();
     }
 
@@ -383,16 +418,15 @@ impl Strip {
             picture.set_page_size(*size);
         }
         picture.set_dark(self.dark.get());
-        label.set_text(&self.page_label(page));
+        let text = self.page_label(page);
+        label.set_text(&text);
         let mut row = Row {
             picture: picture.clone(),
+            label: label.clone(),
             shows: None,
         };
         row.show(self.cache.borrow_mut().get(&page));
-        picture.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Page {}",
-            self.page_label(page)
-        ))]);
+        picture.update_property(&[gtk::accessible::Property::Label(&format!("Page {text}"))]);
         self.bound.borrow_mut().insert(page, row);
         self.schedule_wants();
     }
@@ -417,6 +451,14 @@ impl Strip {
                 row.show(Some(t));
             }
         }
+    }
+
+    /// Drops cached thumbnails that are not bound to a visible row.
+    pub(super) fn trim_cache(&self) {
+        let bound = self.bound.borrow();
+        self.cache
+            .borrow_mut()
+            .retain(|page| bound.contains_key(page));
     }
 
     /// Recomputes the thumbnail requests at the next idle.
@@ -446,11 +488,7 @@ impl Strip {
         }
         let generation = self.generation.get();
         let dark = self.dark.get();
-        let scale = self
-            .thumbs
-            .native()
-            .and_then(|n| n.surface())
-            .map_or(1.0, |s| s.scale());
+        let scale = super::surface_scale(&self.thumbs);
         let current = self.view.current_page();
         let mut wants: Vec<ThumbReq> = self
             .bound
@@ -501,11 +539,7 @@ impl Strip {
         else {
             return;
         };
-        let scale = self
-            .thumbs
-            .native()
-            .and_then(|n| n.surface())
-            .map_or(1.0, |s| s.scale());
+        let scale = super::surface_scale(&self.thumbs);
         if render_width(picture.width(), scale) != Some(req.width) {
             return;
         }
@@ -520,7 +554,6 @@ impl Strip {
             row.show(Some(&thumb));
         }
         self.cache_thumbnail(req.page, thumb);
-        self.schedule_wants();
     }
 
     /// Caches `thumb`, the thumbnail of the bound row of `page`. The other bound rows'
@@ -688,20 +721,19 @@ impl Strip {
                     .scroll_to(page, gtk::ListScrollFlags::NONE, None);
             }
         }
-        // Above the first entry (the title page), nothing is selected.
-        let row = self
-            .current_bookmark()
-            .unwrap_or(gtk::INVALID_LIST_POSITION);
-        if self.bookmarks_selection.selected() != row {
-            self.syncing.set(true);
-            self.bookmarks_selection.set_selected(row);
-            self.syncing.set(false);
-            if row != gtk::INVALID_LIST_POSITION
-                && self.page() == Page::Bookmarks
-                && self.bookmarks.is_mapped()
-            {
-                self.bookmarks
-                    .scroll_to(row, gtk::ListScrollFlags::NONE, None);
+        if self.page() == Page::Bookmarks {
+            // Above the first entry (the title page), nothing is selected.
+            let row = self
+                .current_bookmark()
+                .unwrap_or(gtk::INVALID_LIST_POSITION);
+            if self.bookmarks_selection.selected() != row {
+                self.syncing.set(true);
+                self.bookmarks_selection.set_selected(row);
+                self.syncing.set(false);
+                if row != gtk::INVALID_LIST_POSITION && self.bookmarks.is_mapped() {
+                    self.bookmarks
+                        .scroll_to(row, gtk::ListScrollFlags::NONE, None);
+                }
             }
         }
     }
@@ -732,13 +764,13 @@ impl Strip {
         u32::try_from(best).ok()
     }
 
-    /// The user selected thumbnail `page`.
-    fn thumbnail_selected(&self, page: u32) {
+    /// The user selected or activated thumbnail `page`.
+    fn thumbnail_selected(&self, page: u32, force_scroll: bool) {
         if self.syncing.get() || page >= self.view.page_count() {
             return;
         }
         self.chosen.set(Some((page, None)));
-        if self.view.anchor().is_none_or(|a| a.page != page) {
+        if force_scroll || self.view.anchor().is_none_or(|a| a.page != page) {
             self.view.goto_page(page);
         }
         self.chosen
@@ -824,11 +856,11 @@ fn strip_of(state: &WindowState) -> Option<Rc<Strip>> {
     state.pdf.get()?.strip().cloned()
 }
 
-/// A small icon and caption (a status page is too big for the strip).
-fn placeholder(icon: &str, text: &str) -> gtk::Box {
+/// A small icon, title and caption (a status page is too big for the strip).
+fn placeholder(icon: &str, title: &str, subtitle: &str) -> gtk::Box {
     let empty = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
+        .spacing(6)
         .valign(gtk::Align::Center)
         .margin_start(12)
         .margin_end(12)
@@ -837,7 +869,15 @@ fn placeholder(icon: &str, text: &str) -> gtk::Box {
     empty.append(&gtk::Image::builder().icon_name(icon).pixel_size(32).build());
     empty.append(
         &gtk::Label::builder()
-            .label(text)
+            .label(title)
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .css_classes(["caption-heading"])
+            .build(),
+    );
+    empty.append(
+        &gtk::Label::builder()
+            .label(subtitle)
             .wrap(true)
             .justify(gtk::Justification::Center)
             .css_classes(["caption"])
@@ -854,12 +894,19 @@ fn thumbnails_list(strip: &Weak<Strip>) -> (gtk::ListView, gtk::StringList, gtk:
         .can_unselect(true)
         .build();
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    let weak = strip.clone();
+    factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
         let picture = PagePicture::new();
         picture.set_halign(gtk::Align::Fill);
+        let weak = weak.clone();
+        picture.connect_resized(move |_| {
+            if let Some(strip) = weak.upgrade() {
+                strip.schedule_wants();
+            }
+        });
         let label = gtk::Label::builder()
             .halign(gtk::Align::Center)
             .css_classes(["caption", "numeric", "lemma-thumb-label"])
@@ -877,12 +924,6 @@ fn thumbnails_list(strip: &Weak<Strip>) -> (gtk::ListView, gtk::StringList, gtk:
         let (Some(strip), Some((picture, label))) = (weak.upgrade(), row_widgets(item)) else {
             return;
         };
-        let weak = Rc::downgrade(&strip);
-        picture.connect_resized(move |_| {
-            if let Some(strip) = weak.upgrade() {
-                strip.schedule_wants();
-            }
-        });
         strip.bind_thumbnail(item.position(), &picture, &label);
     });
     let weak = strip.clone();
@@ -898,6 +939,7 @@ fn thumbnails_list(strip: &Weak<Strip>) -> (gtk::ListView, gtk::StringList, gtk:
     let list = gtk::ListView::builder()
         .model(&selection)
         .factory(&factory)
+        .single_click_activate(true)
         .css_classes(["lemma-pdf-thumbs"])
         .build();
     list.update_property(&[gtk::accessible::Property::Label("Page Thumbnails")]);
@@ -1027,17 +1069,47 @@ fn bookmarks_list(
     let list = gtk::ListView::builder()
         .model(&selection)
         .factory(&factory)
+        .single_click_activate(true)
         .css_classes(["navigation-sidebar", "lemma-pdf-bookmarks"])
         .build();
     list.update_property(&[gtk::accessible::Property::Label("Bookmarks")]);
     (list, root, tree, selection)
 }
 
-/// Called once per window after the M2 install hooks: fills `state.pdf_sidebar.slot`.
+/// Called once per window after the M2 install hooks: hooks the split view so the strip
+/// widgets are built lazily on first show (or immediately if `[pdf] thumbnails = true`).
 pub fn install(state: &Rc<WindowState>) {
-    let Some(pdf) = state.pdf.get() else {
+    if state.pdf.get().is_none() {
         return;
-    };
+    }
+    let weak = Rc::downgrade(state);
+    state
+        .pdf_sidebar
+        .split
+        .connect_show_sidebar_notify(move |split| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            if split.shows_sidebar() {
+                if let Some(strip) = ensure(&state) {
+                    strip.shown_changed();
+                }
+            } else if let Some(strip) = strip_of(&state) {
+                strip.shown_changed();
+            }
+        });
+    if state.pdf_sidebar.split.shows_sidebar() {
+        ensure(state);
+    }
+}
+
+/// Builds the strip on first show, fills `state.pdf_sidebar.slot`, and seeds it from any
+/// already-loaded PDF.
+fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
+    let pdf = state.pdf.get()?;
+    if let Some(existing) = pdf.strip() {
+        return Some(existing.clone());
+    }
     install_css_once("pdf-strip", CSS);
     let view = pdf.view().clone();
     let total = (state.config.pdf.cache_mib as usize).max(1) << 20;
@@ -1054,7 +1126,11 @@ pub fn install(state: &Rc<WindowState>) {
             Some("list"),
         );
         bookmarks_stack.add_named(
-            &placeholder("view-list-bullet-symbolic", "No Bookmarks"),
+            &placeholder(
+                "view-list-bullet-symbolic",
+                "No Bookmarks",
+                "Load hyperref to include PDF bookmarks",
+            ),
             Some("empty"),
         );
         bookmarks_stack.add_named(
@@ -1106,6 +1182,8 @@ pub fn install(state: &Rc<WindowState>) {
             syncing: Cell::new(false),
             active: Cell::new(false),
             chosen: Cell::new(None),
+            just_selected_thumb: Cell::new(None),
+            just_selected_bookmark: Cell::new(None),
             bookmarks,
             bookmarks_stack,
             outline_root,
@@ -1146,25 +1224,58 @@ pub fn install(state: &Rc<WindowState>) {
     strip
         .thumbs_selection
         .connect_selected_notify(move |selection| {
-            if let Some(strip) = weak.upgrade() {
-                strip.thumbnail_selected(selection.selected());
+            if let Some(strip) = weak.upgrade()
+                && !strip.syncing.get()
+            {
+                let pos = selection.selected();
+                strip.just_selected_thumb.set(Some(pos));
+                let weak_clear = Rc::downgrade(&strip);
+                glib::idle_add_local_once(move || {
+                    if let Some(strip) = weak_clear.upgrade() {
+                        strip.just_selected_thumb.set(None);
+                    }
+                });
+                strip.thumbnail_selected(pos, false);
             }
         });
     let weak = Rc::downgrade(&strip);
     strip
         .bookmarks_selection
         .connect_selected_notify(move |selection| {
-            if let Some(strip) = weak.upgrade() {
-                strip.bookmark_selected(selection.selected());
+            if let Some(strip) = weak.upgrade()
+                && !strip.syncing.get()
+            {
+                let pos = selection.selected();
+                strip.just_selected_bookmark.set(Some(pos));
+                let weak_clear = Rc::downgrade(&strip);
+                glib::idle_add_local_once(move || {
+                    if let Some(strip) = weak_clear.upgrade() {
+                        strip.just_selected_bookmark.set(None);
+                    }
+                });
+                strip.bookmark_selected(pos);
             }
         });
-    // Enter (or a double click) on a row also gives the focus to the view.
-    for list in [&strip.thumbs, &strip.bookmarks] {
-        let view = view.clone();
-        list.connect_activate(move |_, _| {
-            view.grab_focus();
-        });
-    }
+    // Clicking (including an already-selected row) or pressing Enter jumps to the row and returns
+    // keyboard focus to the view.
+    let weak = Rc::downgrade(&strip);
+    strip.thumbs.connect_activate(move |_, pos| {
+        if let Some(strip) = weak.upgrade() {
+            if strip.just_selected_thumb.take() != Some(pos) {
+                strip.thumbnail_selected(pos, true);
+            }
+            strip.view.grab_focus();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip.bookmarks.connect_activate(move |_, pos| {
+        if let Some(strip) = weak.upgrade() {
+            if strip.just_selected_bookmark.take() != Some(pos) {
+                strip.bookmark_selected(pos);
+            }
+            strip.view.grab_focus();
+        }
+    });
     let weak = Rc::downgrade(&strip);
     strip.stack.connect_visible_child_name_notify(move |_| {
         if let Some(strip) = weak.upgrade() {
@@ -1173,15 +1284,6 @@ pub fn install(state: &Rc<WindowState>) {
         }
     });
     strip.fit_width();
-    let weak = Rc::downgrade(&strip);
-    state
-        .pdf_sidebar
-        .split
-        .connect_show_sidebar_notify(move |_| {
-            if let Some(strip) = weak.upgrade() {
-                strip.shown_changed();
-            }
-        });
     let weak = Rc::downgrade(&strip);
     view.connect_changed(move |view| {
         if let Some(strip) = weak.upgrade() {
@@ -1196,6 +1298,14 @@ pub fn install(state: &Rc<WindowState>) {
             strip.schedule_wants();
         }
     });
+    // Seed from any PDF already opened before the strip was first shown.
+    if let Some(generation) = view.generation()
+        && view.page_count() > 0
+    {
+        strip.document_changed(generation, false);
+    }
+    strip.shown_changed();
+    Some(strip)
 }
 
 // ----- for tests and the demo -----
@@ -1215,9 +1325,14 @@ pub fn visible_page(state: &WindowState) -> Option<Page> {
 /// Bytes of the cached thumbnails, and their budget (more are cached only while the bound rows
 /// need more).
 pub fn thumbnail_bytes(state: &WindowState) -> Option<(usize, usize)> {
-    let strip = strip_of(state)?;
-    let used = strip.cache.borrow().used();
-    Some((used, thumbnail_budget(strip.total)))
+    match strip_of(state) {
+        Some(strip) => Some((strip.cache.borrow().used(), thumbnail_budget(strip.total))),
+        None => {
+            state.pdf.get()?;
+            let total = (state.config.pdf.cache_mib as usize).max(1) << 20;
+            Some((0, thumbnail_budget(total)))
+        }
+    }
 }
 
 /// The thumbnails that have arrived from the PDF thread since the window opened.
@@ -1233,11 +1348,7 @@ pub fn thumbnail_rows(state: &WindowState) -> Vec<(u32, bool)> {
     };
     let generation = strip.generation.get();
     let dark = strip.dark.get();
-    let scale = strip
-        .thumbs
-        .native()
-        .and_then(|n| n.surface())
-        .map_or(1.0, |s| s.scale());
+    let scale = super::surface_scale(&strip.thumbs);
     let mut cache = strip.cache.borrow_mut();
     let mut rows: Vec<(u32, bool)> = strip
         .bound

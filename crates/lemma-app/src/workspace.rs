@@ -16,10 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The project's source files at the start of an agent turn (ARCHITECTURE §4.2 item 1), taken
-/// by [`Workspace::turn_snapshot`]: the baselines of files that a program other than our tools
+/// by [`Workspace::turn_snapshot_with`]: the baselines of files that a program other than our tools
 /// (a `sed -i`, a subagent) changes during the turn.
 #[derive(Clone, Debug, Default)]
 pub struct TurnSnapshot {
@@ -34,7 +34,7 @@ pub struct TurnSnapshot {
     pub complete: bool,
 }
 
-/// The snapshot cap of [`Workspace::turn_snapshot`] (`agent.snapshot_cap_mib`'s default).
+/// The default turn snapshot cap (`agent.snapshot_cap_mib`'s default).
 pub const DEFAULT_SNAPSHOT_CAP: usize = 4 << 20;
 
 /// File extensions of the project's sources: the files a turn snapshot keeps and the file
@@ -232,6 +232,9 @@ impl Workspace {
 
     /// The document for `path`, if the workspace has it.
     pub fn get(&self, path: &Path) -> Option<DocRef> {
+        if let Some(doc) = self.docs.borrow().get(path) {
+            return Some(doc.clone());
+        }
         self.docs.borrow().get(&normalize(path)).cloned()
     }
 
@@ -317,7 +320,7 @@ impl Workspace {
                     .filter(|c| !c.eq_ignore_ascii_case("UTF-8")),
                 _ => None,
             };
-            let doc = Document::new_open_with_scan(path.clone(), buffer, file, this.scan_config());
+            let doc = Document::new_open_with_scan(path.clone(), buffer, this.scan_config());
             doc.saver.set_loaded(charset, disk);
             this.docs.borrow_mut().insert(path, doc.clone());
             Ok(doc)
@@ -452,12 +455,6 @@ impl Workspace {
                 Err(failures)
             }
         }
-    }
-
-    /// Snapshots the project's source files for an agent turn (ARCHITECTURE §4.2 item 1), with
-    /// the default cap ([`DEFAULT_SNAPSHOT_CAP`]); see [`Workspace::turn_snapshot_with`].
-    pub fn turn_snapshot(&self) -> impl Future<Output = TurnSnapshot> + use<> {
-        self.turn_snapshot_with(DEFAULT_SNAPSHOT_CAP, Vec::new())
     }
 
     /// Snapshots, on the jobs thread, the text of every project source file that is not in the
@@ -597,29 +594,56 @@ pub fn normalizations() -> u64 {
 /// `latexmkrc`.
 const MAX_ROOT_DEPTH: usize = 6;
 /// Bytes read from the start of a file to check for `% !TEX root`.
-const MAGIC_PREFIX_BYTES: usize = 4096;
+const MAGIC_PREFIX_BYTES: u64 = 4096;
+
+/// Asynchronous counterpart of [`detect_project_root`], running the filesystem walk on GIO's
+/// blocking thread pool.
+pub async fn detect_project_root_async(path: PathBuf) -> Option<PathBuf> {
+    gio::spawn_blocking(move || detect_project_root(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Cached normalized `(HOME, temp_dir)` boundaries for [`detect_project_root`].
+fn root_boundaries() -> &'static (Option<PathBuf>, PathBuf) {
+    static BOUNDARIES: OnceLock<(Option<PathBuf>, PathBuf)> = OnceLock::new();
+    BOUNDARIES.get_or_init(|| {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|p| normalize(&p));
+        let tmp = normalize(&std::env::temp_dir());
+        (home, tmp)
+    })
+}
 
 /// Finds the project root for `file` (a normalized absolute file path):
 ///
 /// 1. If `file` has a `% !TEX root = ...` magic comment pointing to an existing file, that root
 ///    file's directory;
-/// 2. Otherwise, the nearest ancestor directory (up to [`MAX_ROOT_DEPTH`] levels above `file`,
-///    never `/` or the user's home directory or the system temp directory) containing `.git`,
-///    `latexmkrc` or `.latexmkrc`;
-/// 3. Otherwise, if `file`'s own folder has no `\documentclass` root file, a parent folder (1–2
-///    levels up) that contains a `.tex` file with `\documentclass` referencing `file`'s folder or
-///    name (e.g. `thesis/main.tex` including `chapters/intro.tex`);
-/// 4. Otherwise, `file`'s own parent directory (unless that is `/`).
+/// 2. The nearest `latexmkrc` or `.latexmkrc` in `file`'s own folder or an ancestor directory (up
+///    to [`MAX_ROOT_DEPTH`] levels above `file`, never `/`, the user's home directory, or the
+///    system temp directory);
+/// 3. Unless `file`'s own folder has `.git`, a parent folder (1–2 levels up, stopping at the same
+///    boundaries) containing a `.tex` file with `\documentclass` that includes `file` (e.g.
+///    `thesis/main.tex` including `chapters/intro.tex` wins over an unrelated outer `.git` repo);
+/// 4. If `file`'s own folder has `.git` or a `.tex` file with `\documentclass`, that folder;
+/// 5. Otherwise, the nearest ancestor directory (up to [`MAX_ROOT_DEPTH`] levels above `file`)
+///    containing `.git`;
+/// 6. Otherwise, `file`'s own parent directory (unless that is `/`).
 ///
 /// Keeping one consistent project root whether you open `main.tex` or `chapters/intro.tex`
-/// ensures diff history, pending reviews, sessions and the agent all share the same project.
+/// ensures diff history, pending reviews, sessions and the agent all share the same project,
+/// while a standalone LaTeX project nested inside an unrelated git repository stays rooted at its
+/// own folder.
 pub fn detect_project_root(file: &Path) -> Option<PathBuf> {
     let dir = file.parent()?;
     // `/` is never a project root.
     dir.parent()?;
 
     // 1. `% !TEX root` magic comment.
-    if let Some(prefix) = read_prefix(file, MAGIC_PREFIX_BYTES)
+    if let Some(prefix) = crate::fsutil::read_regular_prefix(file, MAGIC_PREFIX_BYTES)
         && let Some(magic_root) = lemma_syntax::parse_magic(&prefix).root
     {
         let target = normalize(&dir.join(magic_root));
@@ -631,36 +655,33 @@ pub fn detect_project_root(file: &Path) -> Option<PathBuf> {
         }
     }
 
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map(|p| normalize(&p));
-    let tmp = normalize(&std::env::temp_dir());
+    let (home, tmp) = root_boundaries();
     let stop_at = |candidate: &Path| -> bool {
         candidate.parent().is_none()
             || home.as_deref() == Some(candidate)
-            || candidate == tmp
+            || candidate == tmp.as_path()
             || candidate
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case("tmp") || n.eq_ignore_ascii_case("temp"))
     };
 
-    // 2. `.git`, `latexmkrc`, or `.latexmkrc` in `dir` or an ancestor.
-    for (depth, ancestor) in dir.ancestors().enumerate() {
-        if depth > MAX_ROOT_DEPTH {
+    // 2. Nearest `latexmkrc` / `.latexmkrc` in `dir` or an ancestor.
+    if has_latexmkrc(dir) {
+        return Some(dir.to_path_buf());
+    }
+    for (depth, ancestor) in dir.ancestors().enumerate().skip(1) {
+        if depth > MAX_ROOT_DEPTH || stop_at(ancestor) {
             break;
         }
-        if depth > 0 && stop_at(ancestor) {
-            break;
-        }
-        if has_project_marker(ancestor) {
+        if has_latexmkrc(ancestor) {
             return Some(ancestor.to_path_buf());
         }
     }
 
-    // 3. Parent directory with a root `.tex` file that includes this file's folder/stem.
-    let dir_has_root = dir_has_documentclass(dir);
-    if !dir_has_root {
+    // 3. Parent directory (1–2 levels up) with a `\documentclass` root `.tex` file that includes
+    // `file` (wins over an unrelated outer `.git` repository).
+    let dir_has_git = dir.join(".git").exists();
+    if !dir_has_git {
         let mut cur = dir;
         for _ in 0..2 {
             let Some(parent) = cur.parent() else {
@@ -676,22 +697,27 @@ pub fn detect_project_root(file: &Path) -> Option<PathBuf> {
         }
     }
 
+    // 4. `dir` itself when it is a git repo or a self-contained LaTeX project (`\documentclass`).
+    if dir_has_git || dir_has_documentclass(dir) {
+        return Some(dir.to_path_buf());
+    }
+
+    // 5. Ancestor `.git` directory.
+    for (depth, ancestor) in dir.ancestors().enumerate().skip(1) {
+        if depth > MAX_ROOT_DEPTH || stop_at(ancestor) {
+            break;
+        }
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+
+    // 6. Fallback: `file`'s own folder.
     Some(dir.to_path_buf())
 }
 
-fn read_prefix(path: &Path, max_bytes: usize) -> Option<String> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn has_project_marker(dir: &Path) -> bool {
-    dir.join(".git").exists()
-        || dir.join("latexmkrc").is_file()
-        || dir.join(".latexmkrc").is_file()
+fn has_latexmkrc(dir: &Path) -> bool {
+    dir.join("latexmkrc").is_file() || dir.join(".latexmkrc").is_file()
 }
 
 fn dir_has_documentclass(dir: &Path) -> bool {
@@ -702,7 +728,8 @@ fn dir_has_documentclass(dir: &Path) -> bool {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "tex")
             && path.is_file()
-            && read_prefix(&path, 8192).is_some_and(|t| t.contains("\\documentclass"))
+            && crate::fsutil::read_regular_prefix(&path, 8192)
+                .is_some_and(|t| t.contains("\\documentclass"))
         {
             return true;
         }
@@ -724,7 +751,7 @@ fn parent_includes_file(parent: &Path, file: &Path) -> bool {
         if !path.extension().is_some_and(|e| e == "tex") || !path.is_file() {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = crate::fsutil::read_regular_prefix(&path, 128 * 1024) else {
             continue;
         };
         if !text.contains("\\documentclass") {
@@ -883,7 +910,10 @@ mod tests {
         let tex_root = tree(
             "root-magic",
             &[
-                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\end{document}\n"),
+                (
+                    "main.tex",
+                    "\\documentclass{article}\n\\begin{document}\n\\end{document}\n",
+                ),
                 (
                     "sections/ch1.tex",
                     "% !TEX root = ../main.tex\n\\section{One}\n",
@@ -920,5 +950,59 @@ mod tests {
             Some(solo.as_path())
         );
         std::fs::remove_dir_all(&solo).unwrap();
+
+        // 5. A paper with `\documentclass` nested inside an outer `.git` repo stays at its own
+        // folder rather than walking up to the unrelated outer repo.
+        let nested = tree(
+            "root-nested-paper",
+            &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                (
+                    "papers/a/main.tex",
+                    "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
+            Some(nested.join("papers/a").as_path())
+        );
+        // If the outer repo has a `latexmkrc`, it is explicitly a LaTeX project root.
+        std::fs::write(nested.join("latexmkrc"), "$pdf_mode = 1;\n").unwrap();
+        assert_eq!(
+            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
+            Some(nested.as_path())
+        );
+        // Or if the outer `.git` repo has a `\documentclass` root that includes the nested file.
+        std::fs::remove_file(nested.join("latexmkrc")).unwrap();
+        std::fs::write(
+            nested.join("main.tex"),
+            "\\documentclass{book}\n\\subfile{papers/a/main}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
+            Some(nested.as_path())
+        );
+        std::fs::remove_dir_all(&nested).unwrap();
+
+        // 6. A multi-file LaTeX project nested inside an unrelated outer `.git` repository
+        // stays rooted at the project folder containing `main.tex`, not the outer `.git` repo.
+        let nested_chapter = tree(
+            "root-nested-chapter",
+            &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                (
+                    "chapter/main.tex",
+                    "\\documentclass{book}\n\\begin{document}\n\\input{chapters/yoneda}\n\\end{document}\n",
+                ),
+                ("chapter/chapters/yoneda.tex", "\\chapter{Yoneda}\n"),
+            ],
+        );
+        assert_eq!(
+            detect_project_root(&nested_chapter.join("chapter/chapters/yoneda.tex")).as_deref(),
+            Some(nested_chapter.join("chapter").as_path())
+        );
+        std::fs::remove_dir_all(&nested_chapter).unwrap();
     }
 }

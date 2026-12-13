@@ -12,11 +12,12 @@
 pub(crate) mod args;
 mod commands;
 
+use crate::lex::utf8_len;
 use crate::{Magic, parse_magic};
 use args::{
     LineCounter, arg_count, at, brace, bracket, clean, control_sequence, defined_name, group,
     line_end, raw_group, skip_blanks, skip_optionals, skip_space, split_list, star,
-    strip_outer_braces, utf8_len, with_text_index,
+    strip_outer_braces, with_text_index,
 };
 use commands::{
     CiteForm, Cmd, RefForm, is_default_theorem, is_primitive_conditional, is_verbatim_env,
@@ -422,7 +423,7 @@ impl<'a> Indexer<'a> {
     }
 
     fn label(&mut self, start: usize, after: usize) -> usize {
-        let j = skip_space(self.b, after);
+        let j = skip_space(self.b, skip_optionals(self.b, after, 1));
         let Some((content, end)) = brace(self.b, j) else {
             return after;
         };
@@ -466,7 +467,7 @@ impl<'a> Indexer<'a> {
                 }
             }
             RefForm::Range => {
-                let mut j = j;
+                let mut j = skip_optionals(b, j, 1);
                 for _ in 0..2 {
                     let Some((content, e)) = brace(b, skip_space(b, j)) else {
                         break;
@@ -1432,5 +1433,27 @@ mod tests {
         assert_eq!(skip_delimited(b"|a%b| x", 0), Some(5));
         assert_eq!(skip_delimited(b"|ab\nx|", 0), Some(3));
         assert_eq!(skip_delimited(b"a|", 0), None);
+    }
+
+    #[test]
+    fn cleveref_optional_label_and_range_refs() {
+        let idx = index_file(
+            "\\begin{theorem}[Main]\n\\label[lemma]{lem:main}\n\\end{theorem}\n\
+             \\namecrefs{lem:main,lem:other} \\Vrefrange{a}{b} \\vpagerefrange[same]{c}{d}\n\
+             \\Vpagerefrange{e}{f}\n",
+        );
+        assert_eq!(idx.labels.len(), 1);
+        assert_eq!(idx.labels[0].name, "lem:main");
+        assert_eq!(idx.labels[0].env.as_deref(), Some("theorem"));
+        assert_eq!(idx.labels[0].title.as_deref(), Some("Main"));
+        assert_eq!(idx.refs.len(), 4);
+        assert_eq!(idx.refs[0].cmd, "namecrefs");
+        assert_eq!(idx.refs[0].names, ["lem:main", "lem:other"]);
+        assert_eq!(idx.refs[1].cmd, "Vrefrange");
+        assert_eq!(idx.refs[1].names, ["a", "b"]);
+        assert_eq!(idx.refs[2].cmd, "vpagerefrange");
+        assert_eq!(idx.refs[2].names, ["c", "d"]);
+        assert_eq!(idx.refs[3].cmd, "Vpagerefrange");
+        assert_eq!(idx.refs[3].names, ["e", "f"]);
     }
 }

@@ -9,6 +9,8 @@
 //! frame, which made scrolling miss frames.) The PDF view builds the same transform as a colour
 //! matrix from these constants for the brief moments it shows a page of the other mode.
 
+use std::sync::OnceLock;
+
 /// Lightness of white paper in dark mode.
 pub const PAPER: f32 = 0.16;
 /// Lightness of black ink in dark mode.
@@ -33,37 +35,65 @@ pub fn darken_rgb(rgb: [f32; 3]) -> [f32; 3] {
     })
 }
 
+/// Precomputed integer lookup tables for opaque pixels in [`darken_bgra`].
+struct Tables {
+    /// `lut[c][j][v]`: the share of input channel `j` at level `v` in output channel `c` (R, G, B),
+    /// in 1/256 of a level.
+    lut: [[[i32; 256]; 3]; 3],
+    /// `greys[v]`: the opaque grey pixel of level `v`, coloured (BGRA).
+    greys: [[u8; 4]; 256],
+    base: i32,
+}
+
+impl Tables {
+    fn get() -> &'static Self {
+        static TABLES: OnceLock<Tables> = OnceLock::new();
+        TABLES.get_or_init(Self::build)
+    }
+
+    fn build() -> Self {
+        let contrast = INK - PAPER;
+        let mut lut = [[[0i32; 256]; 3]; 3];
+        for (c, row) in HUE_180.iter().enumerate() {
+            for (j, h) in row.iter().enumerate() {
+                for (v, entry) in lut[c][j].iter_mut().enumerate() {
+                    *entry = (contrast * h * v as f32 * 256.0).round() as i32;
+                }
+            }
+        }
+        let base = (INK * 255.0 * 256.0).round() as i32;
+        let level = |c: usize, r: u8, g: u8, b: u8| -> u8 {
+            let sum =
+                lut[c][0][usize::from(r)] + lut[c][1][usize::from(g)] + lut[c][2][usize::from(b)];
+            ((base - sum + 128) >> 8).clamp(0, 255) as u8
+        };
+        let greys: [[u8; 4]; 256] = std::array::from_fn(|v| {
+            let v = v as u8;
+            [level(2, v, v, v), level(1, v, v, v), level(0, v, v, v), 255]
+        });
+        Self { lut, greys, base }
+    }
+
+    #[inline]
+    fn level(&self, c: usize, r: u8, g: u8, b: u8) -> u8 {
+        let sum = self.lut[c][0][usize::from(r)]
+            + self.lut[c][1][usize::from(g)]
+            + self.lut[c][2][usize::from(b)];
+        ((self.base - sum + 128) >> 8).clamp(0, 255) as u8
+    }
+}
+
 /// Colours a bitmap of BGRA premultiplied pixels (cairo's ARGB32 on little-endian, as rendered)
 /// in dark mode, in place; alpha is unchanged. A trailing partial pixel is left alone.
 ///
-/// Opaque pixels (every pixel of a rendered page) go through integer lookup tables; the others are
-/// unpremultiplied, transformed and premultiplied again. Most of a page is white paper and the rest
-/// mostly grey ink (r = g = b), whose pixels are looked up whole in tables made with the same
-/// arithmetic, so the result is the same to the bit: a 1563 × 2210 page (fit width on a HiDPI
-/// screen) takes about 2.5 ms instead of 12 ms with three table lookups per channel.
+/// Opaque pixels (every pixel of a rendered page) go through cached integer lookup tables; the
+/// others are unpremultiplied, transformed and premultiplied again. Most of a page is white paper
+/// and the rest mostly grey ink (r = g = b), whose pixels are looked up whole in tables made with
+/// the same arithmetic, so the result is the same to the bit: a 1563 × 2210 page (fit width on a
+/// HiDPI screen) takes about 2.5 ms instead of 12 ms with three table lookups per channel.
 pub fn darken_bgra(data: &mut [u8]) {
-    let contrast = INK - PAPER;
-    // lut[c][j][v]: the share of input channel j at level v in output channel c (R, G, B), in
-    // 1/256 of a level.
-    let mut lut = [[[0i32; 256]; 3]; 3];
-    for (c, row) in HUE_180.iter().enumerate() {
-        for (j, h) in row.iter().enumerate() {
-            for (v, entry) in lut[c][j].iter_mut().enumerate() {
-                *entry = (contrast * h * v as f32 * 256.0).round() as i32;
-            }
-        }
-    }
-    let base = (INK * 255.0 * 256.0).round() as i32;
-    let level = |c: usize, r: u8, g: u8, b: u8| -> u8 {
-        let sum = lut[c][0][usize::from(r)] + lut[c][1][usize::from(g)] + lut[c][2][usize::from(b)];
-        ((base - sum + 128) >> 8).clamp(0, 255) as u8
-    };
-    // greys[v]: the opaque grey pixel of level v, coloured (BGRA, as below).
-    let greys: [[u8; 4]; 256] = std::array::from_fn(|v| {
-        let v = v as u8;
-        [level(2, v, v, v), level(1, v, v, v), level(0, v, v, v), 255]
-    });
-    let paper = greys[255];
+    let tables = Tables::get();
+    let paper = tables.greys[255];
     for pixel in data.as_chunks_mut::<4>().0 {
         if *pixel == [255; 4] {
             *pixel = paper;
@@ -71,11 +101,11 @@ pub fn darken_bgra(data: &mut [u8]) {
         }
         let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
         match a {
-            255 if b == g && g == r => *pixel = greys[usize::from(b)],
+            255 if b == g && g == r => *pixel = tables.greys[usize::from(b)],
             255 => {
-                pixel[2] = level(0, r, g, b);
-                pixel[1] = level(1, r, g, b);
-                pixel[0] = level(2, r, g, b);
+                pixel[2] = tables.level(0, r, g, b);
+                pixel[1] = tables.level(1, r, g, b);
+                pixel[0] = tables.level(2, r, g, b);
             }
             // Fully transparent stays transparent (premultiplied colour must be 0).
             0 => pixel[..3].fill(0),

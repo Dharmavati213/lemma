@@ -18,7 +18,7 @@
 //! | File not found | the closest existing file of the same kind in that directory |
 //! | Missing `\begin{document}` | `\begin{document}` before the line where text started, when the file has none |
 //!
-//! Hooks: [`install`] once per window (nothing to set up: everything is computed on demand).
+//! Everything is computed on demand from the current document text.
 
 use crate::diagnostics_panel::Problem;
 use crate::document::DocRef;
@@ -30,9 +30,6 @@ use lemma_core::{DiagSource, Origin, TextEdit};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-/// Called once per window after the M2 install hooks. Nothing to set up.
-pub fn install(_state: &Rc<WindowState>) {}
 
 /// The explanation of a build problem, when the table knows its error (TeX's errors and the
 /// common warnings; not biber's or BibTeX's messages).

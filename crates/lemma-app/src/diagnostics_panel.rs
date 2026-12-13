@@ -35,7 +35,7 @@
 mod rows;
 
 use crate::document::{DocRef, Document, ObserverId};
-use crate::editor::{Editor, remove_tag_everywhere};
+use crate::editor::{Editor, hover, remove_tag_everywhere};
 use crate::window::{PAGE_PROBLEMS, WindowState};
 use crate::workspace::normalize;
 use adw::prelude::*;
@@ -45,8 +45,14 @@ use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+
+/// Hover priority of build diagnostics (above references/citations at 200 and math preview at 100;
+/// only answers when the hovered line actually has a build problem).
+const HOVER_PRIORITY: i32 = 350;
+/// Maximum bytes read from a `.log` or `.blg` file in the Build Log dialog.
+const MAX_LOG_BYTES: u64 = 4 << 20;
 
 /// Mark category of error lines.
 pub const ERROR_CATEGORY: &str = "lemma-error";
@@ -64,7 +70,7 @@ const WARNING_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="
 
 /// Styles of the Problems page.
 pub(crate) const CSS: &str = "
-.lemma-problems-summary { margin: 6px 12px 0 12px; }
+.lemma-problems-toolbar { margin: 6px 8px 2px 12px; }
 .lemma-problems > header { padding: 0; font-weight: normal; }
 .lemma-problems-heading { margin: 20px 12px 6px 12px; }
 .lemma-problems-heading.first { margin-top: 10px; }
@@ -73,7 +79,7 @@ pub(crate) const CSS: &str = "
 .lemma-problems-filter { margin: 8px 10px 2px 10px; }
 .lemma-problems-section { margin: 16px 12px 0 12px; }
 .lemma-problem-details { margin: 4px 0 2px 24px; }
-.lemma-problem-details button { padding: 2px 10px; min-height: 24px; }
+.lemma-problem-details button { padding: 3px 10px; min-height: 26px; }
 .lemma-problem-toggle { min-width: 22px; min-height: 22px; padding: 0; margin: -2px 0; }
 .lemma-problems-more { margin: 4px 2px; }
 ";
@@ -112,7 +118,7 @@ pub struct Problem {
 pub fn problems_from(diagnostics: &[Diagnostic], root: &Path, outdir: &str) -> Vec<Problem> {
     let root = normalize(root);
     let root_dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
-    let out_dir = lexical_normalize(&root_dir.join(outdir));
+    let out_dir = crate::fsutil::clean_path(&root_dir.join(outdir));
     let separate_out_dir = !root_dir.starts_with(&out_dir);
     // The files the problems are in (`targets`), and where each diagnostic's file goes: its
     // target, and its name when it is moved to the root.
@@ -185,25 +191,6 @@ pub fn problems_from(diagnostics: &[Diagnostic], root: &Path, outdir: &str) -> V
     let mut problems: Vec<Problem> = problems.into_iter().map(|(_, p)| p).collect();
     problems.dedup();
     problems
-}
-
-/// `path` with `.` components dropped and each `..` folded into the component before it.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// A line change `(first, removed, added)`: lines `[first, first + removed)` of the old text
@@ -310,12 +297,16 @@ pub fn display_message(message: &str) -> &str {
 
 /// Numbers of errors, warnings and bad boxes in `problems`.
 pub fn counts(problems: &[Problem]) -> (usize, usize, usize) {
-    let count = |s| problems.iter().filter(|p| p.severity == s).count();
-    (
-        count(Severity::Error),
-        count(Severity::Warning),
-        count(Severity::BadBox),
-    )
+    let (mut errors, mut warnings, mut bad_boxes) = (0, 0, 0);
+    for problem in problems {
+        match problem.severity {
+            Severity::Error => errors += 1,
+            Severity::Warning => warnings += 1,
+            Severity::BadBox => bad_boxes += 1,
+            Severity::Info => {}
+        }
+    }
+    (errors, warnings, bad_boxes)
 }
 
 /// "2 errors · 1 warning · 3 bad boxes"; empty when there is nothing.
@@ -344,10 +335,20 @@ struct Inner {
     state: Weak<WindowState>,
     /// "none" (never built), "clean" or "list".
     stack: gtk::Stack,
+    /// The "list" page container (holds context menu popovers).
+    page: gtk::Box,
+    /// The scroller holding `view` (hidden when `filtered_empty` is shown).
+    scroller: gtk::ScrolledWindow,
+    /// Shown when `errors_only` hides every problem.
+    filtered_empty: adw::StatusPage,
     /// The page's rows: the build's problems, then the sections of findings ([`rows`]).
     view: gtk::ListView,
     model: RowsModel,
     summary: gtk::Label,
+    errors_toggle: gtk::ToggleButton,
+    errors_only: Cell<bool>,
+    prev_button: gtk::Button,
+    next_button: gtk::Button,
     problems: Rc<RefCell<Vec<Problem>>>,
     /// Number of problems per file, for the group headers.
     file_counts: RefCell<HashMap<PathBuf, usize>>,
@@ -363,6 +364,9 @@ struct Inner {
     root: Rc<RefCell<PathBuf>>,
     /// Tooltip of every gutter mark, by mark name.
     tooltips: Rc<RefCell<HashMap<String, String>>>,
+    /// Shared gutter mark attributes (allocated once per panel, reused across editor tabs).
+    error_mark_attrs: sourceview5::MarkAttributes,
+    warning_mark_attrs: sourceview5::MarkAttributes,
     next_mark: Cell<u64>,
     // ----- M3 (WP3.7): findings, the filter and explanations -----
     /// The filter bar (shown while a section has findings) and its toggles.
@@ -375,7 +379,7 @@ struct Inner {
     /// A build finished (the page is past "none").
     built: Cell<bool>,
     /// The build's rows, by file ([`Inner::build_groups`]); `None` until the page lists them.
-    build_groups: RefCell<Option<Vec<Group>>>,
+    build_groups: RefCell<Option<Vec<Rc<Group>>>>,
     /// What the build's rows with an explanation remember while their widgets come and go, by
     /// problem index (made when the page lists the rows).
     row_states: RefCell<HashMap<usize, RowState>>,
@@ -416,23 +420,78 @@ struct RowState {
 impl DiagnosticsPanel {
     /// The panel of `state`'s window; [`install`] puts its widget into the sidebar.
     pub fn new(state: &Rc<WindowState>) -> Self {
+        let build_button = gtk::Button::builder()
+            .label("Build Document")
+            .action_name("win.build")
+            .css_classes(["pill"])
+            .halign(gtk::Align::Center)
+            .build();
         let none = adw::StatusPage::builder()
             .icon_name("dialog-warning-symbolic")
             .title("No Problems")
             .description("Errors and warnings of the last build appear here.")
-            .css_classes(["compact", "dim-label"])
+            .child(&build_button)
+            .css_classes(["compact"])
             .build();
         let clean = adw::StatusPage::builder()
             .icon_name("object-select-symbolic")
             .title("No Problems")
-            .description("The last build finished without errors or warnings.")
-            .css_classes(["compact", "dim-label"])
+            .description("The last build succeeded cleanly.")
+            .css_classes(["compact"])
             .build();
         let summary = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
             .wrap(true)
-            .css_classes(["caption", "dim-label", "lemma-problems-summary"])
+            .css_classes(["caption", "dim-label"])
             .build();
+        let errors_toggle = gtk::ToggleButton::builder()
+            .icon_name("dialog-error-symbolic")
+            .tooltip_text("Show Errors Only")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        errors_toggle.update_property(&[gtk::accessible::Property::Label("Show Errors Only")]);
+        let prev_button = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .action_name("win.problem-prev")
+            .tooltip_text("Previous Problem (Shift+F4)")
+            .sensitive(false)
+            .valign(gtk::Align::Center)
+            .build();
+        prev_button.update_property(&[gtk::accessible::Property::Label("Previous Problem")]);
+        let next_button = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .action_name("win.problem-next")
+            .tooltip_text("Next Problem (F4)")
+            .sensitive(false)
+            .valign(gtk::Align::Center)
+            .build();
+        next_button.update_property(&[gtk::accessible::Property::Label("Next Problem")]);
+        let nav = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked"])
+            .valign(gtk::Align::Center)
+            .build();
+        nav.append(&prev_button);
+        nav.append(&next_button);
+        let log_button = gtk::Button::builder()
+            .icon_name("utilities-terminal-symbolic")
+            .action_name("win.show-build-log")
+            .tooltip_text("View Build Log")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        log_button.update_property(&[gtk::accessible::Property::Label("View Build Log")]);
+        let toolbar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .css_classes(["lemma-problems-toolbar"])
+            .build();
+        toolbar.append(&summary);
+        toolbar.append(&log_button);
+        toolbar.append(&errors_toggle);
+        toolbar.append(&nav);
         let model = RowsModel::default();
         let view = gtk::ListView::builder()
             .model(&gtk::NoSelection::new(Some(model.clone())))
@@ -469,6 +528,11 @@ impl DiagnosticsPanel {
                 .build(),
         );
         filter.set_active_name(Some(FILTER_ALL));
+        filter
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label(
+                "Filter problems by source",
+            )]);
         let filter_bar = gtk::Box::builder()
             .css_classes(["lemma-problems-filter"])
             .visible(false)
@@ -480,9 +544,32 @@ impl DiagnosticsPanel {
             .visible(false)
             .css_classes(["dim-label", "lemma-problems-section"])
             .build();
+        let show_all_button = gtk::Button::builder()
+            .label("Show All")
+            .css_classes(["pill"])
+            .halign(gtk::Align::Center)
+            .build();
+        {
+            let toggle = errors_toggle.downgrade();
+            show_all_button.connect_clicked(move |_| {
+                if let Some(toggle) = toggle.upgrade() {
+                    toggle.set_active(false);
+                }
+            });
+        }
+        let filtered_empty = adw::StatusPage::builder()
+            .icon_name("object-select-symbolic")
+            .title("No Errors")
+            .description("All current problems are warnings or notes.")
+            .child(&show_all_button)
+            .css_classes(["compact"])
+            .vexpand(true)
+            .visible(false)
+            .build();
         page.append(&filter_bar);
-        page.append(&summary);
+        page.append(&toolbar);
         page.append(&build_empty);
+        page.append(&filtered_empty);
         page.append(&scroller);
         let stack = gtk::Stack::new();
         stack.add_named(&none, Some("none"));
@@ -490,19 +577,43 @@ impl DiagnosticsPanel {
         stack.add_named(&page, Some("list"));
         stack.set_visible_child_name("none");
 
+        let tooltips = Rc::new(RefCell::new(HashMap::new()));
+        let make_mark_attrs = |icon: &'static [u8]| {
+            let attributes = sourceview5::MarkAttributes::new();
+            attributes.set_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(icon)));
+            let tooltips = tooltips.clone();
+            attributes.connect_query_tooltip_text(move |_, mark| {
+                mark.name()
+                    .and_then(|name| tooltips.borrow().get(name.as_str()).cloned())
+                    .unwrap_or_default()
+            });
+            attributes
+        };
+        let error_mark_attrs = make_mark_attrs(ERROR_ICON);
+        let warning_mark_attrs = make_mark_attrs(WARNING_ICON);
+
         let inner = Rc::new(Inner {
             state: Rc::downgrade(state),
             stack,
+            page,
+            scroller,
+            filtered_empty,
             view,
             model,
             summary,
+            errors_toggle,
+            errors_only: Cell::new(false),
+            prev_button,
+            next_button,
             problems: Rc::new(RefCell::new(Vec::new())),
             file_counts: RefCell::new(HashMap::new()),
             lines: Rc::new(RefCell::new(Vec::new())),
             trackers: RefCell::new(HashMap::new()),
             mark_names: RefCell::new(HashMap::new()),
             root: Rc::new(RefCell::new(PathBuf::new())),
-            tooltips: Rc::new(RefCell::new(HashMap::new())),
+            tooltips,
+            error_mark_attrs,
+            warning_mark_attrs,
             next_mark: Cell::new(0),
             filter_bar,
             filter,
@@ -524,6 +635,18 @@ impl DiagnosticsPanel {
         inner.connect_list();
         inner.connect_context_menu();
         inner.connect_findings();
+        let weak = Rc::downgrade(&inner);
+        let style = adw::StyleManager::default().connect_dark_notify(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.restyle_tags();
+            }
+        });
+        let style = RefCell::new(Some(style));
+        state.window.connect_destroy(move |_| {
+            if let Some(id) = style.take() {
+                adw::StyleManager::default().disconnect(id);
+            }
+        });
         Self { inner }
     }
 
@@ -570,7 +693,7 @@ impl DiagnosticsPanel {
         inner.problems.replace(problems);
         inner.follow_edits(&journal);
         drop(journal);
-        inner.fill_list();
+        inner.refresh_page();
         if let Some(state) = inner.state.upgrade() {
             for editor in state.editors() {
                 inner.apply(&editor);
@@ -635,23 +758,60 @@ impl DiagnosticsPanel {
         Some(menu)
     }
 
+    /// Build problems currently mapped to 1-based `line` in `editor`, in severity/list order.
+    pub fn problems_on_line(&self, editor: &Editor, line: u32) -> Vec<(usize, Problem)> {
+        let path = editor.document().path();
+        let problems = self.inner.problems.borrow();
+        problems
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.path == path)
+            .filter_map(|(i, p)| {
+                let mapped = self.inner.current_line(i, p, editor)?;
+                if mapped == line {
+                    let mut current = p.clone();
+                    current.line = Some(mapped);
+                    Some((i, current))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Applies the quick fix for the first fixable build problem on the active editor's cursor
+    /// line (`win.quick-fix`, `Ctrl+.`).
+    pub fn quick_fix_at_cursor(&self, state: &Rc<WindowState>) {
+        let Some(editor) = state.active_editor() else {
+            state.toast("No active document");
+            return;
+        };
+        let line = editor.cursor_position().0;
+        let on_line = self.problems_on_line(&editor, line);
+        if on_line.is_empty() {
+            state.toast("No quick fix available on this line");
+            return;
+        }
+        let fixable = on_line
+            .into_iter()
+            .find(|(_, p)| crate::quickfix::explanation(p).is_some_and(|e| e.fix.is_some()));
+        let Some((_, problem)) = fixable else {
+            state.toast("No automatic quick fix for this problem");
+            return;
+        };
+        let state = state.clone();
+        glib::spawn_future_local(async move {
+            if let Err(e) = crate::quickfix::apply(&state, &problem).await {
+                state.toast(&e);
+            }
+        });
+    }
+
     /// Prepares a new editor: gutter mark icons and tooltips, then this file's problems.
     pub fn attach_editor(&self, editor: &Editor) {
         let view = editor.view();
-        for (category, icon, priority) in [
-            (ERROR_CATEGORY, ERROR_ICON, 20),
-            (WARNING_CATEGORY, WARNING_ICON, 10),
-        ] {
-            let attributes = sourceview5::MarkAttributes::new();
-            attributes.set_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(icon)));
-            let tooltips = self.inner.tooltips.clone();
-            attributes.connect_query_tooltip_text(move |_, mark| {
-                mark.name()
-                    .and_then(|name| tooltips.borrow().get(name.as_str()).cloned())
-                    .unwrap_or_default()
-            });
-            view.set_mark_attributes(category, &attributes, priority);
-        }
+        view.set_mark_attributes(ERROR_CATEGORY, &self.inner.error_mark_attrs, 20);
+        view.set_mark_attributes(WARNING_CATEGORY, &self.inner.warning_mark_attrs, 10);
         self.inner.follow(editor.document());
         self.inner.follow_findings(editor.document());
         self.inner.apply(editor);
@@ -910,15 +1070,20 @@ impl Inner {
     /// Shows the headings of every bound header again: a section's count changes with any of
     /// its files, whose rows (and header) stay.
     fn refresh_headers(&self) {
-        let headers: Vec<gtk::ListHeader> = self
+        let headers: Vec<(gtk::ListHeader, Rc<HeaderWidgets>)> = self
             .header_widgets
             .borrow()
             .iter()
-            .filter_map(|(h, _)| h.upgrade())
-            .filter(|h| h.item().is_some())
+            .filter_map(|(h, w)| {
+                h.upgrade()
+                    .filter(|h| h.item().is_some())
+                    .map(|h| (h, w.clone()))
+            })
             .collect();
-        for header in headers {
-            self.refresh_header(&header);
+        for (header, widgets) in headers {
+            if let Some(heading) = self.model.heading(header.start()) {
+                widgets.show(&heading, header.start() == 0);
+            }
         }
     }
 
@@ -1015,7 +1180,7 @@ impl Inner {
             let text = gtk::Label::builder()
                 .label(&label)
                 .ellipsize(pango::EllipsizeMode::End)
-                .max_width_chars(30)
+                .max_width_chars(22)
                 .build();
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             content.append(&gtk::Image::from_icon_name("error-correct-symbolic"));
@@ -1187,7 +1352,7 @@ impl Inner {
             let editor = state.active_editor();
             let cursor = editor
                 .as_ref()
-                .map(|e| (normalize(e.document().path()), e.cursor_position().0));
+                .map(|e| (e.document().path(), e.cursor_position().0));
             // Lines past the end are the last line, where `goto_line` put the cursor (a bad box
             // has no mark to keep it in the text).
             let line = |i: usize| match &editor {
@@ -1207,7 +1372,6 @@ impl Inner {
                             && line(i) == Some(*cursor_line)
                     })
             });
-            let cursor = cursor.as_ref().map(|(path, line)| (path.as_path(), *line));
             step_target(&problems, from, cursor, line, forward)
         };
         match target {
@@ -1238,7 +1402,7 @@ impl Inner {
         if let Some(state) = self.state.upgrade() {
             for editor in state.editors() {
                 editors
-                    .entry(normalize(editor.document().path()))
+                    .entry(editor.document().path().to_path_buf())
                     .or_insert(editor);
             }
         }
@@ -1399,9 +1563,7 @@ impl Inner {
         };
         // Parented to the page's box, which treats any child alike (the list view or its rows
         // would complain about a foreign child when they are refilled or go).
-        if let Some(host) = self.summary.parent() {
-            popup_menu(&menu, &host, widgets.root.upcast_ref(), at);
-        }
+        popup_menu(&menu, self.page.upcast_ref(), widgets.root.upcast_ref(), at);
     }
 
     /// The source of the section whose filter toggle is named `name`.
@@ -1413,28 +1575,26 @@ impl Inner {
             .map(|s| s.source)
     }
 
-    /// Lists the build's new problems and updates the summary. The rows are widgets (several
-    /// per problem): they are listed when the page shows them, so the problems of a build nobody
-    /// looks at in the list cost no widgets.
-    fn fill_list(self: &Rc<Self>) {
-        let (errors, _, _) = counts(&self.problems.borrow());
-        self.refresh_page();
-        if let Some(state) = self.state.upgrade() {
-            let page = state.sidebar.stack.page(&state.sidebar.problems);
-            page.set_needs_attention(errors > 0);
-        }
-    }
-
     /// The build's rows: at most [`MAX_SECTION_ROWS`] problems, the most severe ones
     /// ([`listed_problems`]), by file, then a line counting the others. Made once per build,
     /// with the state of the rows that have an explanation: the first error of each kind shows
     /// it, repeats and warnings start collapsed (and look for their fix when first opened).
-    fn build_groups(&self) -> Vec<Group> {
+    fn build_groups(&self) -> Vec<Rc<Group>> {
         if let Some(groups) = self.build_groups.borrow().as_ref() {
             return groups.clone();
         }
         let problems = self.problems.borrow();
-        let listed = listed_problems(&problems, MAX_SECTION_ROWS);
+        let errors_only = self.errors_only.get();
+        let (listed, total_matching): (Vec<usize>, usize) = if errors_only {
+            let mut matching: Vec<usize> = (0..problems.len())
+                .filter(|&i| problems[i].severity == Severity::Error)
+                .collect();
+            let total = matching.len();
+            matching.truncate(MAX_SECTION_ROWS);
+            (matching, total)
+        } else {
+            (listed_problems(&problems, MAX_SECTION_ROWS), problems.len())
+        };
         let mut kinds = HashSet::new();
         let mut states = HashMap::new();
         for &index in &listed {
@@ -1453,7 +1613,14 @@ impl Inner {
             }
         }
         let root = self.root.borrow();
-        let counts = self.file_counts.borrow();
+        let file_counts = self.file_counts.borrow();
+        let error_counts: Option<HashMap<&Path, usize>> = errors_only.then(|| {
+            let mut map = HashMap::new();
+            for p in problems.iter().filter(|p| p.severity == Severity::Error) {
+                *map.entry(p.path.as_path()).or_insert(0) += 1;
+            }
+            map
+        });
         let version = self.build_version.get();
         let mut groups: Vec<Group> = Vec::new();
         let mut last: Option<&Path> = None;
@@ -1461,25 +1628,32 @@ impl Inner {
             let path = problems[index].path.as_path();
             match groups.last_mut() {
                 Some(group) if last == Some(path) => group.rows.push(Row::Problem(index)),
-                _ => groups.push(Group {
-                    key: GroupKey::Build(groups.len()),
-                    version,
-                    heading: Heading {
-                        name: file_name(path, &root),
-                        count: counts.get(path).copied().unwrap_or(0),
-                        section: None,
-                    },
-                    rows: vec![Row::Problem(index)],
-                }),
+                _ => {
+                    let count = match &error_counts {
+                        Some(map) => map.get(path).copied().unwrap_or(0),
+                        None => file_counts.get(path).copied().unwrap_or(0),
+                    };
+                    groups.push(Group {
+                        key: GroupKey::Build(groups.len()),
+                        version,
+                        heading: Heading {
+                            name: file_name(path, &root),
+                            count,
+                            section: None,
+                        },
+                        rows: vec![Row::Problem(index)],
+                    });
+                }
             }
             last = Some(path);
         }
-        if problems.len() > listed.len()
+        if total_matching > listed.len()
             && let Some(group) = groups.last_mut()
         {
-            group.rows.push(Row::More(problems.len() - listed.len()));
+            group.rows.push(Row::More(total_matching - listed.len()));
         }
-        drop((root, counts, problems));
+        drop((root, file_counts, problems));
+        let groups: Vec<Rc<Group>> = groups.into_iter().map(Rc::new).collect();
         self.row_states.replace(states);
         self.build_groups.replace(Some(groups.clone()));
         groups
@@ -1497,13 +1671,48 @@ impl Inner {
         }
         self.stale.set(false);
         let filter = self.current_filter();
-        let mut groups = Vec::new();
+        let errors_only = self.errors_only.get();
+        let mut groups: Vec<Rc<Group>> = Vec::new();
         if matches!(filter, ProblemFilter::All | ProblemFilter::Build) {
             groups.extend(self.build_groups());
         }
         for section in self.sections.borrow().iter() {
             if filter == ProblemFilter::All || filter == ProblemFilter::Source(section.source) {
-                groups.extend(section.groups.borrow().iter().cloned());
+                if !errors_only {
+                    groups.extend(section.groups.borrow().iter().cloned());
+                } else {
+                    let files = section.files.borrow();
+                    let mut section_groups: Vec<Group> = Vec::new();
+                    let mut section_total = 0usize;
+                    for group in section.groups.borrow().iter() {
+                        let filtered_rows: Vec<Row> = group
+                            .rows
+                            .iter()
+                            .filter(|row| match row {
+                                Row::Finding(_, path, i) => files
+                                    .get(path.as_ref())
+                                    .and_then(|f| f.findings.get(*i))
+                                    .is_some_and(|f| f.problem.severity == Severity::Error),
+                                _ => false,
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered_rows.is_empty() {
+                            let count = filtered_rows.len();
+                            section_total += count;
+                            let mut g = (**group).clone();
+                            g.heading.count = count;
+                            g.heading.section = None;
+                            g.rows = filtered_rows;
+                            section_groups.push(g);
+                        }
+                    }
+                    if let Some(first) = section_groups.first_mut() {
+                        let (_, heading, _, _) = section_names(section.source);
+                        first.heading.section = Some((heading, section_total));
+                    }
+                    groups.extend(section_groups.into_iter().map(Rc::new));
+                }
             }
         }
         let at_top = self
@@ -1538,6 +1747,25 @@ impl Inner {
         });
     }
 
+    /// Updates the error/warning underline tag colours across all open editors when the theme
+    /// changes between light and dark mode.
+    fn restyle_tags(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let (error_rgba, warning_rgba) =
+            diagnostic_tag_colors(adw::StyleManager::default().is_dark());
+        for editor in state.editors() {
+            let table = editor.buffer().tag_table();
+            if let Some(tag) = table.lookup(ERROR_TAG) {
+                tag.set_underline_rgba(Some(&error_rgba));
+            }
+            if let Some(tag) = table.lookup(WARNING_TAG) {
+                tag.set_underline_rgba(Some(&warning_rgba));
+            }
+        }
+    }
+
     /// Replaces the marks and underlines in `editor`'s buffer with its file's problems. Like
     /// Vim's `signcolumn=auto`, the gutter's marks column only takes space while there are
     /// marks.
@@ -1547,21 +1775,15 @@ impl Inner {
         for category in [ERROR_CATEGORY, WARNING_CATEGORY] {
             buffer.remove_source_marks(&start, &end, Some(category));
         }
-        let error_tag = ensure_tag(
-            buffer,
-            ERROR_TAG,
-            gtk::gdk::RGBA::new(0.88, 0.11, 0.14, 1.0),
-        );
-        let warning_tag = ensure_tag(
-            buffer,
-            WARNING_TAG,
-            gtk::gdk::RGBA::new(0.90, 0.65, 0.04, 1.0),
-        );
+        let (error_rgba, warning_rgba) =
+            diagnostic_tag_colors(adw::StyleManager::default().is_dark());
+        let error_tag = ensure_tag(buffer, ERROR_TAG, error_rgba);
+        let warning_tag = ensure_tag(buffer, WARNING_TAG, warning_rgba);
         // Where they are: an underline changes the text's size, and GTK lays out again all the
         // text a removal spans.
         remove_tag_everywhere(buffer, &error_tag);
         remove_tag_everywhere(buffer, &warning_tag);
-        let path = normalize(editor.document().path());
+        let path = editor.document().path();
         let problems = self.problems.borrow();
         let lines = self.lines.borrow();
         let mut tooltips = self.tooltips.borrow_mut();
@@ -1690,17 +1912,42 @@ fn context_menu(index: u32) -> gio::Menu {
     menu
 }
 
+fn diagnostic_tag_colors(dark: bool) -> (gtk::gdk::RGBA, gtk::gdk::RGBA) {
+    if dark {
+        (
+            gtk::gdk::RGBA::new(
+                0xf6 as f32 / 255.0,
+                0x61 as f32 / 255.0,
+                0x51 as f32 / 255.0,
+                1.0,
+            ),
+            gtk::gdk::RGBA::new(
+                0xf8 as f32 / 255.0,
+                0xc8 as f32 / 255.0,
+                0x3c as f32 / 255.0,
+                1.0,
+            ),
+        )
+    } else {
+        (
+            gtk::gdk::RGBA::new(0.88, 0.11, 0.14, 1.0),
+            gtk::gdk::RGBA::new(0.90, 0.65, 0.04, 1.0),
+        )
+    }
+}
+
 fn ensure_tag(buffer: &sourceview5::Buffer, name: &str, color: gtk::gdk::RGBA) -> gtk::TextTag {
     let table = buffer.tag_table();
-    table.lookup(name).unwrap_or_else(|| {
+    let tag = table.lookup(name).unwrap_or_else(|| {
         let tag = gtk::TextTag::builder()
             .name(name)
             .underline(pango::Underline::Error)
-            .underline_rgba(&color)
             .build();
         table.add(&tag);
         tag
-    })
+    });
+    tag.set_underline_rgba(Some(&color));
+    tag
 }
 
 /// The name of a group's file in its header: its path relative to the directory of `root`.
@@ -1761,15 +2008,16 @@ pub fn reveal(state: &WindowState) {
     state.sidebar.show_page(PAGE_PROBLEMS);
 }
 
-/// The default keys of next and previous problem (`[keys]` overrides them). F8, the usual key
-/// for this, shows the PDF.
+/// The default keys of next and previous problem and quick fix (`[keys]` overrides them).
+/// F8, the usual key for next problem, shows the PDF.
 const ACCELS: &[(&str, &[&str])] = &[
     ("win.problem-next", &["F4"]),
     ("win.problem-prev", &["<Shift>F4"]),
+    ("win.quick-fix", &["<Control>period"]),
 ];
 
 /// Called once per window; fills `state.sidebar.problems` with the build controller's panel and
-/// adds `win.problem-next` / `win.problem-prev` ([`DiagnosticsPanel::goto_problem`]).
+/// adds `win.problem-next`, `win.problem-prev`, `win.quick-fix`, and `win.show-build-log`.
 pub fn install(state: &Rc<WindowState>) {
     if let Some(build) = state.build.get() {
         state
@@ -1789,16 +2037,490 @@ pub fn install(state: &Rc<WindowState>) {
         });
         state.window.add_action(&action);
     }
+    {
+        let action = gio::SimpleAction::new("quick-fix", None);
+        let weak = Rc::downgrade(state);
+        action.connect_activate(move |_, _| {
+            if let Some(state) = weak.upgrade()
+                && let Some(build) = state.build.get()
+            {
+                build.diagnostics().quick_fix_at_cursor(&state);
+            }
+        });
+        state.window.add_action(&action);
+        crate::app::describe_action(
+            "win.quick-fix",
+            "Quick Fix",
+            crate::app::ShortcutGroup::BuildPdf,
+            None,
+        );
+    }
+    {
+        let action = gio::SimpleAction::new("show-build-log", None);
+        let weak = Rc::downgrade(state);
+        action.connect_activate(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                show_build_log(&state);
+            }
+        });
+        state.window.add_action(&action);
+        crate::app::describe_action(
+            "win.show-build-log",
+            "View Build Log",
+            crate::app::ShortcutGroup::BuildPdf,
+            None,
+        );
+    }
     crate::app::set_default_accels(state, ACCELS);
 }
 
-/// Called after an editor tab is created: applies the current diagnostics to its buffer, and
-/// lints its file (M3, WP3.7: [`crate::lint::attach_editor`]).
+/// Called after an editor tab is created: applies the current diagnostics to its buffer,
+/// registers the in-editor build diagnostic hover provider, and lints its file.
 pub fn attach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     if let Some(build) = state.build.get() {
         build.diagnostics().attach_editor(editor);
     }
+    // The hover registry is attached right after this hook (same pattern as `lint::attach_editor`).
+    let (weak_state, weak_editor) = (Rc::downgrade(state), Rc::downgrade(editor));
+    glib::idle_add_local_once(move || {
+        let (Some(state), Some(editor)) = (weak_state.upgrade(), weak_editor.upgrade()) else {
+            return;
+        };
+        let (weak_state, weak_editor) = (Rc::downgrade(&state), Rc::downgrade(&editor));
+        hover::register(editor.view(), HOVER_PRIORITY, move |ctx| {
+            let (state, editor) = (weak_state.upgrade()?, weak_editor.upgrade()?);
+            let panel = state.build.get()?.diagnostics();
+            let on_line = panel.problems_on_line(&editor, ctx.at.line + 1);
+            let (index, problem) = on_line.first()?.clone();
+            let extra = on_line.len().saturating_sub(1);
+            // Anchor the hover to the line's text (including `ctx.offset`).
+            let line_start = ctx.at.line_start();
+            let trimmed_start =
+                line_start + (ctx.at.line_text.len() - ctx.at.line_text.trim_start().len());
+            let line_end = line_start + ctx.at.line_text.len();
+            let start = trimmed_start.min(ctx.at.offset);
+            let end = line_end.max(ctx.at.offset);
+            ctx.set_range(start..end);
+
+            let explanation = crate::quickfix::explanation(&problem);
+            let exp_text = explanation.as_ref().map(|e| e.text.clone());
+            let has_fix = explanation.as_ref().is_some_and(|e| e.fix.is_some());
+            if has_fix {
+                if let Some(label) = panel.fix_label(index) {
+                    return Some(hover::HoverContent::Widget(build_diagnostic_hover_widget(
+                        &state,
+                        editor.view(),
+                        index,
+                        &problem,
+                        exp_text.as_deref(),
+                        Some((label, String::new())),
+                        extra,
+                    )));
+                }
+                let state = state.clone();
+                let view = editor.view().clone();
+                return Some(hover::HoverContent::pending(async move {
+                    let proposal = crate::quickfix::proposal(&state, &problem)
+                        .await
+                        .map(|p| (p.label, p.description));
+                    Some(hover::HoverContent::Widget(build_diagnostic_hover_widget(
+                        &state,
+                        &view,
+                        index,
+                        &problem,
+                        exp_text.as_deref(),
+                        proposal,
+                        extra,
+                    )))
+                }));
+            }
+            Some(hover::HoverContent::Widget(build_diagnostic_hover_widget(
+                &state,
+                editor.view(),
+                index,
+                &problem,
+                exp_text.as_deref(),
+                None,
+                extra,
+            )))
+        });
+    });
     crate::lint::attach_editor(state, editor);
+}
+
+/// Builds a non-focusable hover card for a build diagnostic on the hovered line.
+fn build_diagnostic_hover_widget(
+    state: &Rc<WindowState>,
+    view: &crate::editor::TexView,
+    index: usize,
+    problem: &Problem,
+    explanation: Option<&str>,
+    fix: Option<(String, String)>,
+    extra: usize,
+) -> gtk::Widget {
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .can_focus(false)
+        .build();
+    let (icon_name, icon_class) = match problem.severity {
+        Severity::Error => ("dialog-error-symbolic", "error"),
+        Severity::Warning => ("dialog-warning-symbolic", "warning"),
+        Severity::BadBox => ("format-justify-fill-symbolic", "dim-label"),
+        Severity::Info => ("dialog-information-symbolic", "dim-label"),
+    };
+    let head = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .can_focus(false)
+        .build();
+    head.append(
+        &gtk::Image::builder()
+            .icon_name(icon_name)
+            .css_classes([icon_class])
+            .valign(gtk::Align::Start)
+            .can_focus(false)
+            .build(),
+    );
+    let title = gtk::Label::builder()
+        .label(display_message(&problem.message))
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .max_width_chars(56)
+        .css_classes(["heading"])
+        .can_focus(false)
+        .build();
+    head.append(&title);
+    root.append(&head);
+    if let Some(text) = explanation {
+        root.append(
+            &gtk::Label::builder()
+                .label(text)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
+                .max_width_chars(56)
+                .css_classes(["dim-label", "lemma-hover-text"])
+                .can_focus(false)
+                .build(),
+        );
+    }
+    let actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .can_focus(false)
+        .build();
+    if let Some((label, description)) = fix {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .can_focus(false)
+            .build();
+        content.append(
+            &gtk::Image::builder()
+                .icon_name("error-correct-symbolic")
+                .can_focus(false)
+                .build(),
+        );
+        content.append(
+            &gtk::Label::builder()
+                .label(&label)
+                .ellipsize(pango::EllipsizeMode::End)
+                .max_width_chars(28)
+                .can_focus(false)
+                .build(),
+        );
+        let button = gtk::Button::builder()
+            .child(&content)
+            .css_classes(["suggested-action"])
+            .can_focus(false)
+            .focus_on_click(false)
+            .build();
+        if !description.is_empty() {
+            button.set_tooltip_text(Some(&description));
+        }
+        let (weak_state, weak_view, prob) =
+            (Rc::downgrade(state), view.downgrade(), problem.clone());
+        button.connect_clicked(move |_| {
+            if let Some(view) = weak_view.upgrade() {
+                hover::hide(&view);
+            }
+            if let Some(state) = weak_state.upgrade() {
+                let prob = prob.clone();
+                glib::spawn_future_local(async move {
+                    if let Err(e) = crate::quickfix::apply(&state, &prob).await {
+                        state.toast(&e);
+                    }
+                });
+            }
+        });
+        actions.append(&button);
+    }
+    let ask = gtk::Button::builder()
+        .label("Ask Agent")
+        .tooltip_text("Ask the agent to fix this")
+        .can_focus(false)
+        .focus_on_click(false)
+        .build();
+    let (weak_state, weak_view) = (Rc::downgrade(state), view.downgrade());
+    ask.connect_clicked(move |_| {
+        if let Some(view) = weak_view.upgrade() {
+            hover::hide(&view);
+        }
+        if let Some(state) = weak_state.upgrade()
+            && let Some(build) = state.build.get()
+        {
+            build.diagnostics().ask_agent(index);
+        }
+    });
+    actions.append(&ask);
+    if extra > 0 {
+        actions.append(
+            &gtk::Label::builder()
+                .label(format!("+{extra} more"))
+                .css_classes(["caption", "dim-label"])
+                .valign(gtk::Align::Center)
+                .margin_start(4)
+                .can_focus(false)
+                .build(),
+        );
+    }
+    root.append(&actions);
+    root.upcast()
+}
+
+/// Locates the last build's `.log` (or `.latexmk.log`) and `.blg` files for `root`.
+pub(crate) fn find_build_log_paths(
+    root: &Path,
+    outdir: &str,
+    pdf_hint: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dir = root.parent().unwrap_or(Path::new("/"));
+    let stem = root
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let out =
+        (!outdir.trim().is_empty()).then(|| crate::fsutil::clean_path(&dir.join(outdir.trim())));
+    let mut log_candidates = Vec::new();
+    if let Some(pdf) = pdf_hint {
+        log_candidates.push(pdf.with_extension("log"));
+    }
+    if !stem.is_empty() {
+        if let Some(out) = &out {
+            log_candidates.push(out.join(format!("{stem}.log")));
+        }
+        log_candidates.push(dir.join(format!("{stem}.log")));
+        if let Some(out) = &out {
+            log_candidates.push(out.join(format!("{stem}.latexmk.log")));
+        }
+        log_candidates.push(dir.join(format!("{stem}.latexmk.log")));
+    }
+    let log = log_candidates.into_iter().find(|p| p.is_file());
+    let mut blg_candidates = Vec::new();
+    if let Some(log_path) = &log
+        && !stem.is_empty()
+        && let Some(parent) = log_path.parent()
+    {
+        blg_candidates.push(parent.join(format!("{stem}.blg")));
+    }
+    if !stem.is_empty() {
+        if let Some(out) = &out {
+            blg_candidates.push(out.join(format!("{stem}.blg")));
+        }
+        blg_candidates.push(dir.join(format!("{stem}.blg")));
+    }
+    let blg = blg_candidates.into_iter().find(|p| p.is_file());
+    (log, blg)
+}
+
+/// 0-based line index of the first `!` TeX error line (or fallback `file:line:` error line).
+fn first_log_error_line(text: &str) -> Option<usize> {
+    let mut file_line_fallback = None;
+    for (i, line) in text.lines().enumerate() {
+        if line == "!" || line.starts_with("! ") {
+            return Some(i);
+        }
+        if file_line_fallback.is_none() && is_file_line_error(line) {
+            file_line_fallback = Some(i);
+        }
+    }
+    file_line_fallback
+}
+
+fn is_file_line_error(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' && i > 0 {
+            let rest = &line[i + 1..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && rest.as_bytes().get(digits..digits + 2) == Some(b": ") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `win.show-build-log`: opens a dialog showing the last build's `.log` (and `.blg` if present),
+/// scrolled to the first `!` error line, with a "Copy Log" button.
+pub fn show_build_log(state: &Rc<WindowState>) {
+    let root = state
+        .build
+        .get()
+        .and_then(|b| b.last_root().or_else(|| b.root()))
+        .or_else(|| {
+            state
+                .active_editor()
+                .map(|e| e.document().path().to_path_buf())
+        });
+    let Some(root) = root else {
+        state.toast("No build log available yet");
+        return;
+    };
+    let outdir = state.config.build.outdir.clone();
+    let pdf_hint = state
+        .build
+        .get()
+        .and_then(|b| b.last_outcome())
+        .and_then(|o| o.pdf);
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        let root_clone = root.clone();
+        let loaded = gio::spawn_blocking(move || {
+            let (log_path, blg_path) =
+                find_build_log_paths(&root_clone, &outdir, pdf_hint.as_deref());
+            let log = log_path
+                .as_ref()
+                .and_then(|p| crate::fsutil::read_regular_bounded(p, MAX_LOG_BYTES));
+            let blg = blg_path
+                .as_ref()
+                .and_then(|p| crate::fsutil::read_regular_bounded(p, MAX_LOG_BYTES));
+            (log_path, log, blg_path, blg)
+        })
+        .await;
+        let Ok((log_path, log_text, blg_path, blg_text)) = loaded else {
+            state.toast("Could not read build log");
+            return;
+        };
+        let mut combined = String::new();
+        let mut subtitle_parts = Vec::new();
+        if let (Some(path), Some(text)) = (&log_path, &log_text) {
+            subtitle_parts.push(crate::review_ui::relative_name(&state, path));
+            combined.push_str(text);
+        }
+        if let (Some(path), Some(text)) = (&blg_path, &blg_text) {
+            let rel = crate::review_ui::relative_name(&state, path);
+            subtitle_parts.push(rel.clone());
+            if !combined.is_empty() {
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&format!("\n── {rel} ──\n"));
+            }
+            combined.push_str(text);
+        }
+        if combined.is_empty() {
+            state.toast("No build log found yet — build the document first");
+            return;
+        }
+        let subtitle = subtitle_parts.join(" · ");
+        let title = adw::WindowTitle::new("Build Log", &subtitle);
+        let copy_button = gtk::Button::builder()
+            .label("Copy Log")
+            .tooltip_text("Copy the build log to the clipboard")
+            .build();
+        let header = adw::HeaderBar::builder().title_widget(&title).build();
+        header.pack_end(&copy_button);
+
+        let buffer = gtk::TextBuffer::new(None);
+        buffer.set_text(&combined);
+        let dark = adw::StyleManager::default().is_dark();
+        let err_bg = if dark {
+            gtk::gdk::RGBA::new(
+                0xf6 as f32 / 255.0,
+                0x61 as f32 / 255.0,
+                0x51 as f32 / 255.0,
+                0.20,
+            )
+        } else {
+            gtk::gdk::RGBA::new(
+                0xe0 as f32 / 255.0,
+                0x1b as f32 / 255.0,
+                0x24 as f32 / 255.0,
+                0.12,
+            )
+        };
+        let err_tag = gtk::TextTag::builder()
+            .name("log-error")
+            .paragraph_background_rgba(&err_bg)
+            .build();
+        buffer.tag_table().add(&err_tag);
+        for (idx, line) in combined.lines().enumerate() {
+            if (line == "!" || line.starts_with("! ") || is_file_line_error(line))
+                && let (Ok(line_i), Ok(next_i)) = (i32::try_from(idx), i32::try_from(idx + 1))
+                && let Some(start) = buffer.iter_at_line(line_i)
+            {
+                let end = buffer
+                    .iter_at_line(next_i)
+                    .unwrap_or_else(|| buffer.end_iter());
+                buffer.apply_tag(&err_tag, &start, &end);
+            }
+        }
+        let view = gtk::TextView::builder()
+            .buffer(&buffer)
+            .editable(false)
+            .cursor_visible(false)
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(12)
+            .right_margin(12)
+            .top_margin(8)
+            .bottom_margin(24)
+            .build();
+        view.update_property(&[gtk::accessible::Property::Label("Build log output")]);
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&view)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        let content = adw::ToolbarView::new();
+        content.add_top_bar(&header);
+        content.set_content(Some(&scroller));
+        let dialog = adw::Dialog::builder()
+            .title("Build Log")
+            .content_width(820)
+            .content_height(560)
+            .child(&content)
+            .build();
+        {
+            let weak_state = Rc::downgrade(&state);
+            let text_to_copy = combined.clone();
+            copy_button.connect_clicked(move |_| {
+                if let Some(state) = weak_state.upgrade() {
+                    state.window.clipboard().set_text(&text_to_copy);
+                    state.toast("Build log copied");
+                }
+            });
+        }
+        let first_err = first_log_error_line(&combined);
+        dialog.present(Some(&state.window));
+        if let Some(line_idx) = first_err
+            && let Ok(line_i) = i32::try_from(line_idx)
+        {
+            let weak_view = view.downgrade();
+            let weak_buf = buffer.downgrade();
+            glib::idle_add_local_once(move || {
+                if let (Some(view), Some(buf)) = (weak_view.upgrade(), weak_buf.upgrade())
+                    && let Some(mut iter) = buf.iter_at_line(line_i)
+                {
+                    buf.place_cursor(&iter);
+                    view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.25);
+                }
+            });
+        }
+    });
 }
 
 /// Called after an editor tab is closed. Marks and tags live in the buffer, which goes with it.
@@ -1888,7 +2610,7 @@ struct Section {
     /// The row order: (file, index of the finding in that file).
     rows: RefCell<Vec<(PathBuf, usize)>>,
     /// The rows by file, for the list ([`Inner::fill_section`]).
-    groups: RefCell<Vec<Group>>,
+    groups: RefCell<Vec<Rc<Group>>>,
     style: Cell<Option<FindingStyle>>,
     actions: RefCell<Option<Rc<FindingActionsFn>>>,
     next_mark: Cell<u64>,
@@ -2170,11 +2892,26 @@ impl Inner {
         }
     }
 
-    /// The filter bar follows its toggles.
+    /// The filter bar and severity toggle follow their controls.
     fn connect_findings(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         self.filter.connect_active_name_notify(move |_| {
             if let Some(inner) = weak.upgrade() {
+                inner.refresh_page();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.errors_toggle.connect_toggled(move |button| {
+            if let Some(inner) = weak.upgrade() {
+                let active = button.is_active();
+                if active {
+                    button.add_css_class("error");
+                } else {
+                    button.remove_css_class("error");
+                }
+                inner.errors_only.set(active);
+                inner.build_groups.replace(None);
+                inner.build_version.set(inner.next_version());
                 inner.refresh_page();
             }
         });
@@ -2276,10 +3013,10 @@ impl Inner {
     /// Follows the line changes of `doc` (a document an editor now shows) for the findings in
     /// its file, unless that already happens.
     fn follow_findings(&self, doc: &DocRef) {
-        let path = normalize(doc.path());
+        let path = doc.path();
         for section in self.sections.borrow().iter() {
             let mut files = section.files.borrow_mut();
-            let Some(file) = files.get_mut(&path) else {
+            let Some(file) = files.get_mut(path) else {
                 continue;
             };
             let followed = file
@@ -2352,7 +3089,9 @@ impl Inner {
             first.heading.section = Some((heading, section.total()));
         }
         section.rows.replace(rows);
-        section.groups.replace(groups);
+        section
+            .groups
+            .replace(groups.into_iter().map(Rc::new).collect());
     }
 
     /// Shows finding `i` of `path` in `source`'s section: [`RowWidgets::show_problem`] with its
@@ -2429,10 +3168,7 @@ impl Inner {
         let path: Rc<Path> = Rc::from(path);
         if let Some(offered) = offered {
             for (k, action) in offered(&finding).into_iter().enumerate() {
-                let button = gtk::Button::builder()
-                    .label(&action.label)
-                    .css_classes(["flat"])
-                    .build();
+                let button = gtk::Button::builder().label(&action.label).build();
                 button.set_tooltip_text(action.tooltip.as_deref());
                 let (weak, path) = (Rc::downgrade(self), path.clone());
                 button.connect_clicked(move |_| {
@@ -2469,14 +3205,12 @@ impl Inner {
             let editor = state
                 .editors()
                 .into_iter()
-                .find(|e| normalize(e.document().path()) == path)?;
+                .find(|e| e.document().path() == path)?;
             let buffer = editor.buffer();
             let mark = buffer.mark(&name).filter(|m| !m.is_deleted())?;
             let iter = buffer.iter_at_mark(&mark);
             let doc = editor.document();
-            let lines_match =
-                u32::try_from(buffer.line_count()).ok() == Some(doc.line_index().line_count());
-            if lines_match {
+            if doc.gtk_lines_match() {
                 let line = u32::try_from(iter.line()).ok()?;
                 let column = u32::try_from(iter.line_index()).ok()?;
                 return Some((line + 1, column));
@@ -2596,7 +3330,7 @@ impl Inner {
     /// Underlines the findings of `editor`'s file (sections with a style) and puts a mark at
     /// the start of each, so that they follow edits.
     fn apply_findings(&self, editor: &Editor) {
-        let path = normalize(editor.document().path());
+        let path = editor.document().path();
         let buffer = editor.buffer();
         let doc = editor.document();
         for section in self.sections.borrow().iter() {
@@ -2605,7 +3339,7 @@ impl Inner {
             };
             let table = buffer.tag_table();
             let mut files = section.files.borrow_mut();
-            let file = files.get_mut(&path);
+            let file = files.get_mut(path);
             let tag = match table.lookup(style.tag) {
                 Some(tag) => tag,
                 None if file.is_none() => continue,
@@ -2676,7 +3410,7 @@ impl Inner {
     }
 
     fn finding_at(&self, editor: &Editor, offset: usize) -> Option<(Finding, Range<usize>)> {
-        let path = normalize(editor.document().path());
+        let path = editor.document().path();
         let buffer = editor.buffer();
         let doc = editor.document();
         let mut at: Option<gtk::TextIter> = None;
@@ -2703,7 +3437,7 @@ impl Inner {
             end.forward_to_tag_toggle(Some(&tag));
             let index = {
                 let files = section.files.borrow();
-                let file = files.get(&path)?;
+                let file = files.get(path)?;
                 // The finding whose mark starts this underline (adjacent findings can share
                 // one tag run: the last mark at or before the offset).
                 file.marks
@@ -2721,7 +3455,7 @@ impl Inner {
             let Some(i) = index else {
                 continue;
             };
-            let finding = self.current_finding(section, &path, i)?;
+            let finding = self.current_finding(section, path, i)?;
             let range = doc.byte_offset(&start)..doc.byte_offset(&end);
             return Some((finding, range));
         }
@@ -2795,34 +3529,78 @@ impl Inner {
         let any_findings = sections.iter().any(|s| s.total() > 0);
         self.filter_bar.set_visible(any_findings);
         let filter = self.current_filter();
+        let errors_only = self.errors_only.get();
         let shows_build = matches!(filter, ProblemFilter::All | ProblemFilter::Build);
-        self.build_empty
-            .set_visible(any_findings && problems.is_empty() && filter == ProblemFilter::Build);
-        self.build_empty.set_text(if self.built.get() {
-            "The last build finished without errors or warnings."
+        let (build_errors, build_warnings, build_bad_boxes) = counts(&problems);
+        let has_build_problems = !problems.is_empty();
+        let can_nav = if errors_only {
+            build_errors > 0
         } else {
-            "Not built yet."
-        });
+            has_build_problems
+        };
+        self.prev_button.set_sensitive(can_nav);
+        self.next_button.set_sensitive(can_nav);
+        let section_error_count = |s: &Section| -> usize {
+            s.files
+                .borrow()
+                .values()
+                .flat_map(|f| f.findings.iter())
+                .filter(|f| f.problem.severity == Severity::Error)
+                .count()
+        };
         let mut parts = Vec::new();
         if shows_build {
-            let (errors, warnings, bad_boxes) = counts(&problems);
-            let build = summary(errors, warnings, bad_boxes);
+            let build = if errors_only {
+                summary(build_errors, 0, 0)
+            } else {
+                summary(build_errors, build_warnings, build_bad_boxes)
+            };
             if !build.is_empty() {
                 parts.push(build);
             }
         }
+        let mut findings_total = 0usize;
+        let mut finding_errors = 0usize;
+        let mut shown_finding_errors = 0usize;
         for section in sections.iter() {
             let total = section.total();
-            let shown = total > 0
-                && (filter == ProblemFilter::All
-                    || filter == ProblemFilter::Source(section.source));
-            if shown {
-                let (_, _, one, many) = section_names(section.source);
-                parts.push(format!("{total} {}", if total == 1 { one } else { many }));
+            let errs = section_error_count(section);
+            findings_total += total;
+            finding_errors += errs;
+            let in_filter =
+                filter == ProblemFilter::All || filter == ProblemFilter::Source(section.source);
+            if in_filter {
+                shown_finding_errors += errs;
+                let displayed = if errors_only { errs } else { total };
+                if displayed > 0 {
+                    let (_, _, one, many) = section_names(section.source);
+                    parts.push(format!(
+                        "{displayed} {}",
+                        if displayed == 1 { one } else { many }
+                    ));
+                }
             }
+        }
+        let has_matching_errors = (shows_build && build_errors > 0) || shown_finding_errors > 0;
+        let filtered_all =
+            errors_only && !has_matching_errors && (has_build_problems || any_findings);
+        self.filtered_empty.set_visible(filtered_all);
+        self.scroller.set_visible(!filtered_all);
+        if filtered_all {
+            self.build_empty.set_visible(false);
+        } else {
+            self.build_empty
+                .set_visible(any_findings && problems.is_empty() && filter == ProblemFilter::Build);
+            self.build_empty.set_text(if self.built.get() {
+                "The last build finished without errors or warnings."
+            } else {
+                "Not built yet."
+            });
         }
         self.summary.set_text(&parts.join(" · "));
         self.summary.set_visible(!parts.is_empty());
+        let total_count = u32::try_from(problems.len() + findings_total).unwrap_or(u32::MAX);
+        let error_count = build_errors + finding_errors;
         let page = if !problems.is_empty() || any_findings {
             "list"
         } else if self.built.get() {
@@ -2831,6 +3609,9 @@ impl Inner {
             "none"
         };
         drop((problems, sections));
+        if let Some(state) = self.state.upgrade() {
+            state.set_sidebar_badge(PAGE_PROBLEMS, total_count, error_count > 0);
+        }
         // Before the page shows (which lists the rows of a hidden page, see `connect_list`).
         self.show_rows();
         self.stack.set_visible_child_name(page);
@@ -2846,9 +3627,7 @@ fn iters_at_bytes(
     buffer: &sourceview5::Buffer,
     offsets: &[usize],
 ) -> HashMap<usize, gtk::TextIter> {
-    let lines_match =
-        u32::try_from(buffer.line_count()).ok() == Some(doc.line_index().line_count());
-    if lines_match {
+    if doc.gtk_lines_match() {
         return offsets
             .iter()
             .filter_map(|&o| doc.iter_at_byte(o).map(|it| (o, it)))
@@ -2902,7 +3681,6 @@ fn ask_agent_button() -> gtk::Button {
     gtk::Button::builder()
         .label("Ask Agent")
         .tooltip_text("Ask the agent to fix this")
-        .css_classes(["flat"])
         .build()
 }
 
@@ -3177,17 +3955,12 @@ mod tests {
 
     #[test]
     fn lexical_normalization() {
-        assert_eq!(
-            lexical_normalize(Path::new("/p/./.build")),
-            Path::new("/p/.build")
-        );
-        assert_eq!(
-            lexical_normalize(Path::new("/p/a/../out")),
-            Path::new("/p/out")
-        );
-        assert_eq!(lexical_normalize(Path::new("/p/..")), Path::new("/"));
-        assert_eq!(lexical_normalize(Path::new("/..")), Path::new("/"));
-        assert_eq!(lexical_normalize(Path::new("a/../../b")), Path::new("../b"));
+        use crate::fsutil::clean_path;
+        assert_eq!(clean_path(Path::new("/p/./.build")), Path::new("/p/.build"));
+        assert_eq!(clean_path(Path::new("/p/a/../out")), Path::new("/p/out"));
+        assert_eq!(clean_path(Path::new("/p/..")), Path::new("/"));
+        assert_eq!(clean_path(Path::new("/..")), Path::new("/"));
+        assert_eq!(clean_path(Path::new("a/../../b")), Path::new("../b"));
     }
 
     #[test]
@@ -3216,5 +3989,17 @@ mod tests {
         assert_eq!(summary(1, 0, 0), "1 error");
         assert_eq!(summary(2, 1, 3), "2 errors · 1 warning · 3 bad boxes");
         assert_eq!(summary(0, 2, 1), "2 warnings · 1 bad box");
+    }
+
+    #[test]
+    fn build_log_error_line_detection() {
+        let log = "This is pdfTeX\n(./main.tex\n! Undefined control sequence.\nl.4 \\foo\n";
+        assert_eq!(first_log_error_line(log), Some(2));
+        let file_line = "This is pdfTeX\n./main.tex:12: Missing $ inserted.\n";
+        assert_eq!(first_log_error_line(file_line), Some(1));
+        assert_eq!(
+            first_log_error_line("Output written on main.pdf (1 page).\n"),
+            None
+        );
     }
 }

@@ -36,6 +36,14 @@ impl TextureCache {
         self.insert_keeping(key, texture, bytes, |_| false);
     }
 
+    /// True when inserting `key` of `bytes` fits within the configured cap without evicting
+    /// anything (and the LRU cap is not currently raised above the configured cap).
+    pub fn fits_without_eviction(&self, key: &PageKey, bytes: usize) -> bool {
+        let old = self.sizes.get(key).copied().unwrap_or(0);
+        self.lru.cap() == self.cap
+            && self.lru.used().saturating_sub(old).saturating_add(bytes) <= self.cap
+    }
+
     /// Adds `texture` (whose bitmap takes `bytes`) as the most recently used entry, unless `keep`
     /// does not hold for `key` and it does not fit beside the entries for which `keep` holds; then
     /// the texture is dropped and false returned.
@@ -51,6 +59,22 @@ impl TextureCache {
         bytes: usize,
         keep: impl Fn(&PageKey) -> bool,
     ) -> bool {
+        if self.fits_without_eviction(&key, bytes) {
+            let evicted = self.lru.insert(key, texture, bytes);
+            let keys = self.by_page.entry(key.page).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+            self.sizes.insert(key, bytes);
+            for gone in evicted {
+                self.forget(&gone);
+            }
+            debug_assert!(
+                self.lru.used() <= self.lru.cap(),
+                "the texture cache exceeds its cap"
+            );
+            return true;
+        }
         let kept: Vec<PageKey> = self
             .sizes
             .keys()
@@ -88,9 +112,7 @@ impl TextureCache {
 
     /// True when `key` is cached (does not count as a use).
     pub fn contains(&self, key: &PageKey) -> bool {
-        self.by_page
-            .get(&key.page)
-            .is_some_and(|keys| keys.contains(key))
+        self.sizes.contains_key(key)
     }
 
     /// The texture for `key`, marked as most recently used.

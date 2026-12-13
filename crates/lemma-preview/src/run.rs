@@ -8,8 +8,12 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
 
 /// Why a run did not finish.
 #[derive(Debug)]
@@ -25,14 +29,25 @@ pub(crate) enum RunError {
 /// Set by [`stop_all`]: no TeX runs any more.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// The process groups of the runs going on (their leaders' pids), for [`stop_all`]. A run takes
-/// its own out under the lock as it reaps its process, so a group is never signalled after its
-/// pid could be another process's.
-#[cfg(unix)]
-static RUNNING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Active child runs, registered once at spawn and removed once before reaping so [`stop_all`]
+/// and the timeout watchdog can never signal a recycled PID.
+struct ActiveRuns {
+    stopped: bool,
+    #[cfg(unix)]
+    pgids: Vec<u32>,
+    #[cfg(windows)]
+    jobs: Vec<Arc<lemma_core::process::Job>>,
+}
 
-#[cfg(unix)]
-fn running() -> std::sync::MutexGuard<'static, Vec<u32>> {
+static RUNNING: Mutex<ActiveRuns> = Mutex::new(ActiveRuns {
+    stopped: false,
+    #[cfg(unix)]
+    pgids: Vec::new(),
+    #[cfg(windows)]
+    jobs: Vec::new(),
+});
+
+fn running() -> std::sync::MutexGuard<'static, ActiveRuns> {
     RUNNING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -42,9 +57,15 @@ fn running() -> std::sync::MutexGuard<'static, Vec<u32>> {
 /// (see the crate's `stop_all`).
 pub(crate) fn stop_all() {
     STOPPED.store(true, Ordering::SeqCst);
+    let mut state = running();
+    state.stopped = true;
     #[cfg(unix)]
-    for &pid in running().iter() {
+    for &pid in &state.pgids {
         kill_group(pid);
+    }
+    #[cfg(windows)]
+    for job in &state.jobs {
+        job.terminate(1);
     }
 }
 
@@ -77,81 +98,166 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    // Register once under the lock so `stop_all` either refuses the run or kills it.
     #[cfg(unix)]
-    let mut child = {
-        // Under the lock, so that `stop_all` either refuses the run or kills it.
-        let mut running = running();
-        if stopped() {
+    let (mut child, pid) = {
+        let mut state = running();
+        if state.stopped {
             return Err(RunError::Stopped);
         }
         let child = command.process_group(0).spawn().map_err(RunError::Spawn)?;
-        running.push(child.id());
-        child
+        let pid = child.id();
+        state.pgids.push(pid);
+        (child, pid)
     };
     #[cfg(windows)]
     let (mut child, job) = {
-        if stopped() {
+        let mut state = running();
+        if state.stopped {
             return Err(RunError::Stopped);
         }
-        lemma_core::process::Job::spawn(&mut command).map_err(RunError::Spawn)?
+        let (child, job) =
+            lemma_core::process::Job::spawn(&mut command).map_err(RunError::Spawn)?;
+        let job = Arc::new(job);
+        state.jobs.push(Arc::clone(&job));
+        (child, job)
     };
-    // Kills the group and reaps the process (out of `RUNNING` first: it is not reaped yet, so
-    // `stop_all` cannot meet its pid reused meanwhile).
-    let end = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        {
-            kill_group(child.id());
-            running().retain(|&pid| pid != child.id());
-        }
-        #[cfg(windows)]
-        job.terminate(1);
-        let _ = child.wait();
-    };
-    let deadline = Instant::now() + timeout;
-    // TeX runs take tens of milliseconds: poll finely at first, then less often.
-    let mut nap = Duration::from_micros(500);
-    loop {
-        #[cfg(unix)]
-        let polled = {
-            let mut running = running();
-            let polled = child.try_wait();
-            if !matches!(polled, Ok(None)) {
-                running.retain(|&pid| pid != child.id());
-            }
-            polled
-        };
-        #[cfg(windows)]
-        let polled = child.try_wait();
-        match polled {
-            Ok(Some(_)) if stopped() => return Err(RunError::Stopped),
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(e) => {
-                end(&mut child);
-                return Err(RunError::Spawn(e));
-            }
-        }
-        if stopped() {
-            end(&mut child);
-            return Err(RunError::Stopped);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            end(&mut child);
-            return Err(RunError::Timeout);
-        }
-        std::thread::sleep(nap.min(deadline - now));
-        nap = (nap * 2).min(Duration::from_millis(4));
+
+    struct WatchState {
+        exited: bool,
+        timed_out: bool,
     }
+    let watch = (
+        Mutex::new(WatchState {
+            exited: false,
+            timed_out: false,
+        }),
+        Condvar::new(),
+    );
+
+    let (wait_res, timed_out) = thread::scope(|scope| {
+        let watch_ref = &watch;
+        #[cfg(windows)]
+        let job_ref = &job;
+        let watchdog = thread::Builder::new()
+            .name("lemma-preview-timeout".into())
+            .spawn_scoped(scope, move || {
+                let (lock, cvar) = watch_ref;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (mut st, _) = cvar
+                    .wait_timeout_while(guard, timeout, |s| !s.exited)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !st.exited {
+                    st.timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        let state = running();
+                        if state.pgids.contains(&pid) {
+                            kill_group(pid);
+                        }
+                    }
+                    #[cfg(windows)]
+                    job_ref.terminate(1);
+                }
+            });
+        if let Err(e) = watchdog {
+            #[cfg(unix)]
+            {
+                let mut state = running();
+                if state.pgids.contains(&pid) {
+                    kill_group(pid);
+                }
+                state.pgids.retain(|&p| p != pid);
+            }
+            #[cfg(windows)]
+            {
+                job.terminate(1);
+                running().jobs.retain(|j| !Arc::ptr_eq(j, &job));
+            }
+            let _ = child.wait();
+            return (Err(e), false);
+        }
+
+        #[cfg(unix)]
+        let wait_res = {
+            // Block until the child exits without reaping, so `pid` cannot be reused while it is
+            // still registered in `RUNNING`.
+            wait_pid_no_reap(pid);
+            running().pgids.retain(|&p| p != pid);
+            let (lock, cvar) = &watch;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.exited = true;
+            cvar.notify_all();
+            drop(st);
+            child.wait()
+        };
+
+        #[cfg(windows)]
+        let wait_res = {
+            let wait_res = child.wait();
+            running().jobs.retain(|j| !Arc::ptr_eq(j, &job));
+            let (lock, cvar) = &watch;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.exited = true;
+            cvar.notify_all();
+            wait_res
+        };
+
+        let timed_out = watch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timed_out;
+        (wait_res, timed_out)
+    });
+
+    if stopped() {
+        return Err(RunError::Stopped);
+    }
+    if timed_out {
+        return Err(RunError::Timeout);
+    }
+    wait_res.map_err(RunError::Spawn)
 }
 
 /// SIGKILL to the process group `pid` leads (TeX starts no children here, but a package may).
 #[cfg(unix)]
 fn kill_group(pid: u32) {
-    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
         // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Blocks until `pid` exits without reaping it, leaving the zombie to reserve its PID/PGID until
+/// it is unregistered from [`RUNNING`].
+#[cfg(unix)]
+fn wait_pid_no_reap(pid: u32) {
+    let id = pid as libc::id_t;
+    // SAFETY: zeroed siginfo_t is valid for waitid to fill in; WNOWAIT leaves the child unreaped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        while libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        ) == -1
+        {
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
         }
     }
 }
@@ -183,6 +289,7 @@ pub(crate) fn texinputs(project_dir: Option<&Path>, inherited: Option<&OsStr>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[cfg(windows)]
     #[test]

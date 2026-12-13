@@ -97,17 +97,14 @@
 use crate::mcp::LineRead;
 use crate::{
     AcpFlavor, AgentCmd, AgentConfig, AgentEvent, AgentHandle, ConfigOpt, EditorRequest,
-    PermOption, PromptBlock, StopReason, ToolCall, ToolReply, ToolStatus, mcp,
+    PermOption, PromptBlock, RawLog, StopReason, ToolCall, ToolReply, ToolStatus, lock, mcp,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1 as s;
 use agent_client_protocol::{Agent, Client, ConnectionTo, Lines, Responder};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
 use std::future::{Future, poll_fn};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::panic::AssertUnwindSafe;
@@ -121,11 +118,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Size of the stderr ring buffer.
-pub const STDERR_RING_BYTES: usize = 64 * 1024;
+pub(crate) const STDERR_RING_BYTES: usize = 64 * 1024;
 /// After stdin is closed at `Shutdown`, how long the agent may take to exit by itself.
-pub const EXIT_GRACE: Duration = Duration::from_millis(300);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_millis(300);
 /// After SIGTERM, how long the process group may take to exit before SIGKILL.
-pub const TERM_GRACE: Duration = Duration::from_millis(300);
+pub(crate) const TERM_GRACE: Duration = Duration::from_millis(300);
 /// The modes Lemma offers with Claude Code (§10.4).
 pub const OFFERED_MODES: &[&str] = &["default", "plan"];
 /// How the block of Lemma's instructions starts in the first prompt of an agent other than
@@ -135,7 +132,7 @@ pub const INSTRUCTIONS_TAG: &str = "<lemma_instructions>";
 /// run commands without asking, or leave its sandbox (Codex's `agent-full-access`, Gemini CLI's
 /// `yolo`), plus the modes of Claude Code's that Lemma does not offer, should another agent
 /// use those names. (Edits never need the agent's own approval: the user reviews them in Lemma.)
-pub const ELEVATED_MODES: &[&str] = &[
+pub(crate) const ELEVATED_MODES: &[&str] = &[
     "acceptEdits",
     "auto",
     "bypassPermissions",
@@ -152,6 +149,15 @@ const ELEVATING_OPTIONS: &[&str] = &[
     "exit-plan-clear-bypass",
     "exit-plan-clear-accept-edits",
 ];
+
+/// True when a permission option `id` would switch the session to a mode Lemma does not offer
+/// (leaving plan mode for an elevated mode, or any `"bypass"` option).
+pub fn is_elevating_option(id: &str) -> bool {
+    ELEVATING_OPTIONS.contains(&id) || id.contains("bypass")
+}
+
+/// Most `fs/*` requests in flight at once; further ones are refused without spawning a thread.
+const MAX_FS_IN_FLIGHT: usize = 32;
 /// After the agent exited, how long its last output may take to arrive (stdout EOF) before the
 /// session is ended anyway (a stray process may still hold the pipe).
 const DRAIN_WAIT: Duration = Duration::from_millis(300);
@@ -276,8 +282,9 @@ pub(crate) fn spawn(cfg: AgentConfig) -> io::Result<AgentHandle> {
     // The connection's sink holds the only strong reference, so that closing it closes stdin.
     let line_tx = Arc::new(line_tx);
     let (incoming_tx, incoming_rx) = async_channel::unbounded::<io::Result<String>>();
+    let io_remaining: Arc<(Mutex<usize>, Condvar)> = Arc::default();
     let io_threads = vec![
-        named("lemma-agent-out", {
+        named_tracked("lemma-agent-out", &io_remaining, {
             let log = raw_log.clone();
             let to_agent = Arc::downgrade(&line_tx);
             move || {
@@ -290,11 +297,11 @@ pub(crate) fn spawn(cfg: AgentConfig) -> io::Result<AgentHandle> {
                 )
             }
         })?,
-        named("lemma-agent-in", {
+        named_tracked("lemma-agent-in", &io_remaining, {
             let log = raw_log.clone();
             move || write_stdin(stdin, &line_rx, log.as_ref())
         })?,
-        named("lemma-agent-err", {
+        named_tracked("lemma-agent-err", &io_remaining, {
             let ring = stderr_ring.clone();
             let log = raw_log.clone();
             move || read_stderr(stderr, &ring, log.as_ref())
@@ -305,10 +312,7 @@ pub(crate) fn spawn(cfg: AgentConfig) -> io::Result<AgentHandle> {
     if cfg.flavor == AcpFlavor::Generic && !cfg.system_prompt_append.is_empty() {
         shared.lock().instructions = Some(cfg.system_prompt_append.clone());
     }
-    let fs = Arc::new(FsRouter {
-        tools: fs_tools,
-        shared: shared.clone(),
-    });
+    let fs = Arc::new(FsRouter::new(fs_tools, shared.clone()));
     let session = Session {
         cfg,
         socket,
@@ -321,6 +325,7 @@ pub(crate) fn spawn(cfg: AgentConfig) -> io::Result<AgentHandle> {
         session,
         process,
         io_threads,
+        io_remaining,
         line_tx,
         incoming_rx,
         stderr_ring,
@@ -345,8 +350,31 @@ fn named(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle
     thread::Builder::new().name(name.into()).spawn(f)
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// Decrements a completion counter on drop (including panics) and wakes waiters when it hits 0.
+struct CompleteOnDrop(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for CompleteOnDrop {
+    fn drop(&mut self) {
+        let mut remaining = lock(&self.0.0);
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Spawns a named thread tracked by `remaining` for [`join_all`].
+fn named_tracked(
+    name: &str,
+    remaining: &Arc<(Mutex<usize>, Condvar)>,
+    f: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    *lock(&remaining.0) += 1;
+    let done = CompleteOnDrop(Arc::clone(remaining));
+    named(name, move || {
+        let _done = done;
+        f();
+    })
 }
 
 // =================================================================================== the agent
@@ -356,6 +384,7 @@ struct AgentThread {
     session: Session,
     process: AgentProcess,
     io_threads: Vec<JoinHandle<()>>,
+    io_remaining: Arc<(Mutex<usize>, Condvar)>,
     line_tx: Arc<mpsc::Sender<String>>,
     incoming_rx: async_channel::Receiver<io::Result<String>>,
     stderr_ring: Arc<Mutex<StderrRing>>,
@@ -382,12 +411,14 @@ impl AgentThread {
             session,
             mut process,
             io_threads,
+            io_remaining,
             line_tx,
             incoming_rx,
             stderr_ring,
             mcp_server,
         } = self;
         let shared = session.shared.clone();
+        let fs = session.fs.clone();
         let sink = LineSink { tx: Some(line_tx) };
         let end = match std::panic::catch_unwind(AssertUnwindSafe(|| {
             futures_executor::block_on(session.connect(sink, incoming_rx))
@@ -407,7 +438,8 @@ impl AgentThread {
             server.stop();
         }
         drop(mcp_server);
-        join_all(io_threads, JOIN_WAIT);
+        fs.shutdown();
+        join_all(io_threads, &io_remaining, JOIN_WAIT);
 
         let stderr = lock(&stderr_ring).text();
         let mut st = shared.lock();
@@ -484,28 +516,31 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Joins the threads that finish within `wait`; detaches (and logs) the rest.
-fn join_all(threads: Vec<JoinHandle<()>>, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    let mut pending = threads;
-    loop {
-        let (done, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(JoinHandle::is_finished);
-        for handle in done {
+fn join_all(
+    threads: Vec<JoinHandle<()>>,
+    remaining: &Arc<(Mutex<usize>, Condvar)>,
+    wait: Duration,
+) {
+    if threads.is_empty() {
+        return;
+    }
+    let all_done = {
+        let guard = lock(&remaining.0);
+        let (guard, _) = remaining
+            .1
+            .wait_timeout_while(guard, wait, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard == 0
+    };
+    for handle in threads {
+        if all_done || handle.is_finished() {
             let _ = handle.join();
+        } else {
+            tracing::warn!(
+                thread = handle.thread().name().unwrap_or("?"),
+                "an agent I/O thread is still blocked; detaching it"
+            );
         }
-        pending = rest;
-        if pending.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            for handle in pending {
-                tracing::warn!(
-                    thread = handle.thread().name().unwrap_or("?"),
-                    "an agent I/O thread is still blocked; detaching it"
-                );
-            }
-            return;
-        }
-        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1031,9 +1066,48 @@ struct FsRouter {
     /// `handle.tools`, for [`AcpFlavor::Generic`]; `None` refuses every `fs/*` request.
     tools: Option<async_channel::Sender<ToolCall>>,
     shared: Arc<Shared>,
+    shutting_down: Arc<AtomicBool>,
+    state: Arc<Mutex<FsState>>,
+    remaining: Arc<(Mutex<usize>, Condvar)>,
+}
+
+#[derive(Default)]
+struct FsState {
+    in_flight: usize,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// Decrements [`FsState::in_flight`] when a waiter thread finishes (or fails to start / panics).
+struct FsInFlightGuard(Arc<Mutex<FsState>>);
+
+impl Drop for FsInFlightGuard {
+    fn drop(&mut self) {
+        let mut st = lock(&self.0);
+        st.in_flight = st.in_flight.saturating_sub(1);
+    }
 }
 
 impl FsRouter {
+    fn new(tools: Option<async_channel::Sender<ToolCall>>, shared: Arc<Shared>) -> Self {
+        Self {
+            tools,
+            shared,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            state: Arc::default(),
+            remaining: Arc::default(),
+        }
+    }
+
+    /// Cancels pending waiters and joins all `lemma-agent-fs` threads within [`JOIN_WAIT`].
+    fn shutdown(&self) {
+        let threads = {
+            let mut st = lock(&self.state);
+            self.shutting_down.store(true, Ordering::SeqCst);
+            std::mem::take(&mut st.threads)
+        };
+        join_all(threads, &self.remaining, JOIN_WAIT);
+    }
+
     fn read(&self, req: s::ReadTextFileRequest, responder: Responder<s::ReadTextFileResponse>) {
         let request = EditorRequest::ReadText {
             path: req.path,
@@ -1085,6 +1159,37 @@ impl FsRouter {
             )));
             return;
         }
+        // Reap finished waiter handles and enforce the in-flight cap under one lock.
+        let (finished, refused) = {
+            let mut st = lock(&self.state);
+            let mut still_running = Vec::with_capacity(st.threads.len());
+            let mut done = Vec::new();
+            for h in st.threads.drain(..) {
+                if h.is_finished() {
+                    done.push(h);
+                } else {
+                    still_running.push(h);
+                }
+            }
+            st.threads = still_running;
+            let refused = if self.shutting_down.load(Ordering::SeqCst) {
+                Some("the agent session ended")
+            } else if st.in_flight >= MAX_FS_IN_FLIGHT {
+                Some("too many file requests at once; wait for the running ones to finish")
+            } else {
+                st.in_flight += 1;
+                None
+            };
+            (done, refused)
+        };
+        for handle in finished {
+            let _ = handle.join();
+        }
+        if let Some(reason) = refused {
+            finish(Err(fs_error(reason)));
+            return;
+        }
+        let in_flight_guard = FsInFlightGuard(Arc::clone(&self.state));
         let timeout = mcp::Timeouts::default().for_request(&request);
         let (reply, answer) = mpsc::sync_channel::<ToolReply>(1);
         // The waiting thread starts before the editor gets the request: when it cannot start, the
@@ -1092,43 +1197,62 @@ impl FsRouter {
         // makes a write the agent would be told had failed. `finish` is in the slot until then.
         let finish = Arc::new(Mutex::new(Some(finish)));
         let waiter = Arc::clone(&finish);
-        let spawned = spawn_fs_waiter(move || {
-            let result = match answer.recv_timeout(timeout) {
-                Ok(reply) => {
-                    let text = reply
-                        .content
-                        .iter()
-                        .filter_map(|c| match c {
-                            crate::ToolContent::Text(t) => Some(t.as_str()),
-                            crate::ToolContent::Png(_) => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    if reply.is_error {
-                        Err(fs_error(&text))
-                    } else {
-                        Ok(text)
-                    }
+        let shutting_down = Arc::clone(&self.shutting_down);
+        let spawned = spawn_fs_waiter(&self.remaining, move || {
+            let _guard = in_flight_guard;
+            let deadline = Instant::now() + timeout;
+            let result = loop {
+                if shutting_down.load(Ordering::SeqCst) {
+                    break Err(fs_error("the agent session ended"));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(fs_error(&format!(
-                    "the editor did not answer within {} s",
-                    timeout.as_secs()
-                ))),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err(fs_error("the editor dropped the request"))
+                let now = Instant::now();
+                if now >= deadline {
+                    break match answer.try_recv() {
+                        Ok(reply) => format_fs_reply(reply),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Err(fs_error("the editor dropped the request"))
+                        }
+                        Err(mpsc::TryRecvError::Empty) => Err(fs_error(&format!(
+                            "the editor did not answer within {} s",
+                            timeout.as_secs()
+                        ))),
+                    };
+                }
+                match answer.recv_timeout((deadline - now).min(mcp::POLL_SLICE)) {
+                    Ok(reply) => break format_fs_reply(reply),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(fs_error("the editor dropped the request"));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             };
             if let Some(finish) = lock(&waiter).take() {
                 finish(result);
             }
         });
-        if let Err(e) = spawned {
-            tracing::warn!("cannot start an fs request thread: {e}");
-            if let Some(finish) = lock(&finish).take() {
-                finish(Err(fs_error(&format!(
-                    "the editor cannot take the request now: {e}"
-                ))));
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::warn!("cannot start an fs request thread: {e}");
+                if let Some(finish) = lock(&finish).take() {
+                    finish(Err(fs_error(&format!(
+                        "the editor cannot take the request now: {e}"
+                    ))));
+                }
+                return;
             }
+        };
+        let late_shutdown = {
+            let mut st = lock(&self.state);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                true
+            } else {
+                st.threads.push(handle);
+                false
+            }
+        };
+        if late_shutdown {
+            drop(reply);
             return;
         }
         let call = ToolCall {
@@ -1138,7 +1262,7 @@ impl FsRouter {
         };
         if let Err(e) = tools.try_send(call) {
             // The waiting thread passes this on.
-            let _ = e.into_inner().reply.send(ToolReply {
+            let _ = e.into_inner().reply.try_send(ToolReply {
                 content: vec![crate::ToolContent::Text(
                     "the editor is not taking requests".into(),
                 )],
@@ -1148,13 +1272,33 @@ impl FsRouter {
     }
 }
 
+fn format_fs_reply(reply: ToolReply) -> Result<String, agent_client_protocol::Error> {
+    let text = reply
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            crate::ToolContent::Text(t) => Some(t.as_str()),
+            crate::ToolContent::Png(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if reply.is_error {
+        Err(fs_error(&text))
+    } else {
+        Ok(text)
+    }
+}
+
 /// Starts the thread that waits for the editor's answer to an `fs/*` request.
-fn spawn_fs_waiter(f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+fn spawn_fs_waiter(
+    remaining: &Arc<(Mutex<usize>, Condvar)>,
+    f: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
     #[cfg(test)]
     if tests::FAIL_FS_SPAWN.with(std::cell::Cell::get) {
         return Err(io::Error::other("no threads left (test)"));
     }
-    named("lemma-agent-fs", f).map(drop)
+    named_tracked("lemma-agent-fs", remaining, f)
 }
 
 /// The JSON-RPC error of a failed `fs/*` request: the editor's message.
@@ -1517,7 +1661,7 @@ impl Shared {
         let options: Vec<PermOption> = req
             .options
             .iter()
-            .filter(|o| !ELEVATING_OPTIONS.contains(&&*o.option_id.0))
+            .filter(|o| !is_elevating_option(&o.option_id.0))
             .map(|o| PermOption {
                 id: o.option_id.0.to_string(),
                 name: o.name.clone(),
@@ -2119,29 +2263,6 @@ impl futures_sink::Sink<String> for LineSink {
     }
 }
 
-/// `raw_log`: every JSON-RPC line (`>>` to the agent, `<<` from it) and stderr line (`!!`).
-/// Debug only: the file can hold account details. It is created with mode 0600.
-#[derive(Clone)]
-struct RawLog(Arc<Mutex<File>>);
-
-impl RawLog {
-    fn create(path: &std::path::Path) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path)?;
-        #[cfg(unix)]
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self(Arc::new(Mutex::new(file))))
-    }
-
-    fn line(&self, direction: &str, line: &str) {
-        let mut file = lock(&self.0);
-        let _ = writeln!(file, "{direction} {line}");
-    }
-}
-
 fn read_stdout(
     stdout: impl Read,
     max_line: usize,
@@ -2562,57 +2683,75 @@ impl AgentProcess {
         }
     }
 
-    /// True while the leader runs or any other member of its group is alive.
-    fn group_alive(&self) -> bool {
-        #[cfg(unix)]
-        return !self.has_exited() || group_has_members(self.pid);
-        #[cfg(windows)]
-        return !self.has_exited() || self.job.has_processes();
-    }
-
     /// Ends the process group: `grace` for the leader to exit by itself, then SIGTERM to the
     /// group and [`TERM_GRACE`] for it to empty, then SIGKILL; then the leader is reaped. Returns
     /// the leader's exit code (`None` when a signal ended it).
     fn terminate(&mut self, grace: Duration) -> Option<i32> {
         self.wait_exit(grace);
-        if self.group_alive() {
+        let mut killed = false;
+        let term_deadline = if !self.has_exited() {
             self.stop_group();
             let deadline = Instant::now() + TERM_GRACE;
-            while self.group_alive() && Instant::now() < deadline {
-                if !self.has_exited() {
-                    self.wait_exit(Duration::from_millis(10));
-                } else {
-                    thread::sleep(Duration::from_millis(10));
-                }
+            self.wait_exit(TERM_GRACE);
+            if !self.has_exited() {
+                self.kill_group();
+                killed = true;
+                self.wait_exit(KILL_WAIT);
             }
-        }
-        self.kill_group();
-        let code = self.wait_exit(KILL_WAIT).flatten();
-        {
+            deadline
+        } else {
+            // The leader exited on its own; signal any surviving members of its group while the
+            // unreaped leader still pins the pgid.
+            #[cfg(unix)]
+            self.stop_group();
+            #[cfg(windows)]
+            if self.job.has_processes() {
+                self.kill_group();
+                killed = true;
+            }
+            Instant::now() + TERM_GRACE
+        };
+        let code = lock(&self.shared.0).exited.flatten();
+        let reaped = {
             let mut st = lock(&self.shared.0);
             st.reap_allowed = true;
             self.shared.1.notify_all();
-            let deadline = Instant::now() + KILL_WAIT;
-            while !st.reaped && Instant::now() < deadline {
-                st = self
-                    .shared
-                    .1
-                    .wait_timeout(st, Duration::from_millis(50))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-            if !st.reaped {
-                tracing::warn!(
-                    pid = self.pid,
-                    "the agent process did not die; leaving it to its wait thread"
-                );
-                drop(st);
-                drop(self.waiter.take());
-                return code;
-            }
+            let (st, _) = self
+                .shared
+                .1
+                .wait_timeout_while(st, KILL_WAIT, |st| !st.reaped)
+                .unwrap_or_else(|e| e.into_inner());
+            st.reaped
+        };
+        if !reaped {
+            tracing::warn!(
+                pid = self.pid,
+                "the agent process did not die; leaving it to its wait thread"
+            );
+            drop(self.waiter.take());
+            return code;
         }
         if let Some(waiter) = self.waiter.take() {
             let _ = waiter.join();
+        }
+        // Now that the leader is reaped, `kill(-pgid, 0)` returns ESRCH immediately when no
+        // other member remains in the process group; otherwise wait out the remainder of
+        // `TERM_GRACE` before sending SIGKILL.
+        #[cfg(unix)]
+        if !killed && group_has_members(self.pid) {
+            while group_has_members(self.pid) && Instant::now() < term_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if group_has_members(self.pid) {
+                // SAFETY: signal remaining members of the process group still pinned by them.
+                unsafe {
+                    libc::kill(-self.pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if !killed && self.job.has_processes() {
+            self.kill_group();
         }
         code
     }
@@ -2672,82 +2811,18 @@ fn reap(pid: libc::pid_t) {
     }
 }
 
-/// True if a live (non-zombie) process is in process group `pgid`. Reads `/proc/*/stat`.
-#[cfg(all(unix, not(target_os = "macos")))]
+/// True if any process is in process group `pgid` (O(1) `kill(-pgid, 0)` checking `ESRCH`).
+#[cfg(unix)]
 fn group_has_members(pgid: libc::pid_t) -> bool {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
+    if pgid <= 0 {
         return false;
-    };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // "pid (comm) state ppid pgrp …": comm may contain spaces and parentheses.
-        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let state = fields.next();
-        let pgrp = fields.nth(1).and_then(|p| p.parse::<libc::pid_t>().ok());
-        if pgrp == Some(pgid) && !matches!(state, Some("Z" | "X")) {
-            return true;
-        }
     }
-    false
-}
-
-/// True if a live (non-zombie) process is in process group `pgid`. Asks libproc: the group's
-/// members (`proc_listpids(PROC_PGRP_ONLY)`), then each one's state (`PROC_PIDTBSDINFO`, which
-/// also answers for zombies).
-#[cfg(target_os = "macos")]
-fn group_has_members(pgid: libc::pid_t) -> bool {
-    /// `PROC_PGRP_ONLY` from `<sys/proc_info.h>`: list the members of one process group.
-    const PROC_PGRP_ONLY: u32 = 2;
-    let Ok(group) = u32::try_from(pgid) else {
-        return false;
-    };
-    let mut pids: Vec<libc::pid_t> = vec![0; 64];
-    let count = loop {
-        let bytes = std::mem::size_of_val(pids.as_slice());
-        let Ok(size) = libc::c_int::try_from(bytes) else {
-            return false;
-        };
-        // SAFETY: proc_listpids writes at most `size` bytes into `pids`; it returns the number of
-        // bytes written.
-        let filled =
-            unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), size) };
-        let Ok(filled) = usize::try_from(filled) else {
-            return false;
-        };
-        let count = filled / std::mem::size_of::<libc::pid_t>();
-        // A full buffer may have cut the list short: ask again with a larger one.
-        if count < pids.len() {
-            break count;
-        }
-        pids.resize(pids.len() * 2, 0);
-    };
-    pids[..count]
-        .iter()
-        .any(|&pid| pid > 0 && is_live_process(pid))
-}
-
-/// True if `pid` exists and is not a zombie.
-#[cfg(target_os = "macos")]
-fn is_live_process(pid: libc::pid_t) -> bool {
-    // SAFETY: an all-zero proc_bsdinfo is a valid value for proc_pidinfo to fill in.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let Ok(size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
-        return false;
-    };
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
-    let filled =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    // Anything short of a full answer: the process is gone.
-    filled == size && info.pbi_status != libc::SZOMB
+    // SAFETY: signal 0 checks whether any process in group `pgid` exists without sending a signal.
+    let r = unsafe { libc::kill(-pgid, 0) };
+    if r == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(test)]
@@ -2763,10 +2838,10 @@ mod tests {
 
     fn fs_router(tools: async_channel::Sender<ToolCall>) -> FsRouter {
         let (events, _) = async_channel::unbounded();
-        FsRouter {
-            tools: Some(tools),
-            shared: Arc::new(Shared::new(events, Arc::default(), AcpFlavor::Generic)),
-        }
+        FsRouter::new(
+            Some(tools),
+            Arc::new(Shared::new(events, Arc::default(), AcpFlavor::Generic)),
+        )
     }
 
     /// Routes a read and waits for its answer.
@@ -2811,6 +2886,53 @@ mod tests {
         // And an editor that takes no requests is an error too.
         let e = route_read(&router).unwrap_err();
         assert!(e.message.contains("not taking requests"), "{e:?}");
+        router.shutdown();
+    }
+
+    #[test]
+    fn fs_router_caps_in_flight_requests_and_cancels_on_shutdown() {
+        let (tools, calls) = async_channel::unbounded();
+        let router = fs_router(tools);
+        let mut answers = Vec::with_capacity(MAX_FS_IN_FLIGHT);
+        for _ in 0..MAX_FS_IN_FLIGHT {
+            let (tx, rx) = mpsc::channel();
+            let req = EditorRequest::ReadText {
+                path: "/p/main.tex".into(),
+                line: None,
+                limit: None,
+            };
+            router.route(&s::SessionId::new("s"), req, move |ans| {
+                let _ = tx.send(ans);
+            });
+            answers.push(rx);
+        }
+        let held: Vec<ToolCall> = (0..MAX_FS_IN_FLIGHT)
+            .map(|_| calls.recv_blocking().unwrap())
+            .collect();
+        // One more exceeds MAX_FS_IN_FLIGHT and is refused immediately without reaching the editor.
+        let overflow = route_read(&router).unwrap_err();
+        assert!(
+            overflow.message.contains("too many file requests"),
+            "{overflow:?}"
+        );
+        assert!(calls.try_recv().is_err());
+
+        // Shutdown cancels all pending waiters promptly (not waiting 30s) and joins their threads.
+        let t0 = Instant::now();
+        router.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "shutdown took {:?}",
+            t0.elapsed()
+        );
+        for rx in answers {
+            let err = rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap_err();
+            assert!(err.message.contains("session ended"), "{err:?}");
+        }
+        drop(held);
     }
 
     #[test]

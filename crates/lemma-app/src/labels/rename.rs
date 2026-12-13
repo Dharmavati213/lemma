@@ -35,6 +35,7 @@ struct Session {
     old: String,
     popover: gtk::Popover,
     entry: gtk::Entry,
+    submit: gtk::Button,
     status: gtk::Label,
     /// "7 places in 2 files", once known.
     count: RefCell<Option<String>>,
@@ -85,7 +86,7 @@ pub fn rename_label(state: &Rc<WindowState>) {
 }
 
 /// Why `new` cannot replace the label `old` in `state`'s project (`None`: it can).
-pub fn problem(state: &WindowState, old: &str, new: &str) -> Option<String> {
+fn problem(state: &WindowState, old: &str, new: &str) -> Option<String> {
     if new == old {
         return Some("Type a new name".to_owned());
     }
@@ -115,9 +116,19 @@ fn open(state: &Rc<WindowState>, editor: &Rc<Editor>, range: Range<usize>, old: 
     let entry = gtk::Entry::builder()
         .text(old)
         .width_chars(32)
+        .hexpand(true)
         .activates_default(false)
         .build();
     entry.update_property(&[gtk::accessible::Property::Label("New label name")]);
+    let submit = gtk::Button::builder()
+        .label("Rename")
+        .valign(gtk::Align::Center)
+        .sensitive(false)
+        .css_classes(["suggested-action"])
+        .build();
+    let entry_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    entry_row.append(&entry);
+    entry_row.append(&submit);
     let status = gtk::Label::builder()
         .label("Looking for its references…")
         .xalign(0.0)
@@ -132,7 +143,7 @@ fn open(state: &Rc<WindowState>, editor: &Rc<Editor>, range: Range<usize>, old: 
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
     content.append(&heading);
-    content.append(&entry);
+    content.append(&entry_row);
     content.append(&status);
     content.append(&hint);
     let popover = gtk::Popover::builder()
@@ -144,21 +155,18 @@ fn open(state: &Rc<WindowState>, editor: &Rc<Editor>, range: Range<usize>, old: 
     popover.add_css_class("lemma-rename");
     let view = editor.view();
     view.adopt_popover(&popover);
-    if let Some(rect) = editor.range_rect(range.clone(), range.start) {
-        let x = rect.x().clamp(0, (view.width() - 1).max(0));
-        let y = rect.y().clamp(0, (view.height() - 1).max(0));
-        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
-            x,
-            y,
-            rect.width().max(1),
-            rect.height().max(1),
-        )));
+    if let Some(rect) = editor
+        .range_rect(range.clone(), range.start)
+        .map(|r| crate::editor::clamp_rect_to_view(r, view.width(), view.height()))
+    {
+        popover.set_pointing_to(Some(&rect));
     }
     let session = Rc::new(Session {
         editor: Rc::downgrade(editor),
         old: old.to_owned(),
         popover: popover.clone(),
         entry: entry.clone(),
+        submit: submit.clone(),
         status: status.clone(),
         count: RefCell::new(None),
         closed: Cell::new(false),
@@ -203,6 +211,12 @@ fn open(state: &Rc<WindowState>, editor: &Rc<Editor>, range: Range<usize>, old: 
             submit_rename(&state, &entry.text());
         }
     });
+    let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+    submit.connect_clicked(move |_| {
+        if let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade()) {
+            submit_rename(&state, &session.entry.text());
+        }
+    });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(state);
@@ -240,8 +254,11 @@ fn open(state: &Rc<WindowState>, editor: &Rc<Editor>, range: Range<usize>, old: 
 /// Shows why the typed name cannot be used (or the count of places again).
 fn validate(state: &WindowState, session: &Session) {
     let new = session.entry.text();
-    match problem(state, &session.old, new.trim()) {
-        Some(problem) if new.trim() != session.old => {
+    let trimmed = new.trim();
+    let issue = problem(state, &session.old, trimmed);
+    session.submit.set_sensitive(issue.is_none());
+    match issue {
+        Some(problem) if trimmed != session.old => {
             session.entry.add_css_class("error");
             session.status.remove_css_class("dim-label");
             session.status.add_css_class("error");
@@ -267,6 +284,7 @@ pub fn submit_rename(state: &Rc<WindowState>, new: &str) -> bool {
     };
     let new = new.trim().to_owned();
     if let Some(problem) = problem(state, &session.old, &new) {
+        session.submit.set_sensitive(false);
         session.entry.add_css_class("error");
         session.status.remove_css_class("dim-label");
         session.status.add_css_class("error");

@@ -10,7 +10,7 @@
 //! - [`FileReview::recompute`] re-diffs baseline and current text (a deterministic Myers line
 //!   diff, plus intra-line word spans refined for at most 8 ms) and keeps [`HunkId`]s stable;
 //! - [`FileReview::accept`] moves a hunk into the baseline, [`FileReview::reject`] returns the
-//!   buffer edit that restores it; both are journalled for [`FileReview::undo_review_action`], and
+//!   buffer edit that restores it; both are journalled for [`FileReview::undo_last_review_action`], and
 //!   buffer undo (`Origin::History`) of a reject re-opens the hunk with the same id;
 //! - every agent edit is attributed to the current agent turn ([`FileReview::set_turn`]), so each
 //!   hunk knows the turns that made it ([`Hunk::turns`]) and a whole turn can be kept or rejected
@@ -143,7 +143,7 @@ impl fmt::Display for ReviewError {
 
 impl std::error::Error for ReviewError {}
 
-/// What `undo_review_action` asks the caller to do.
+/// What [`FileReview::undo_last_review_action`] asks the caller to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UndoAction {
     /** baseline restored, no buffer change */

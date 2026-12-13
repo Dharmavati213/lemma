@@ -217,13 +217,13 @@ pub fn plan_replace(
 ) -> Vec<Replacement> {
     let literal = template.literal_text();
     let mut out = Vec::new();
-    let _ = matcher.for_each_line(text, |hits| {
-        let line = &text[hits.span.clone()];
+    let _ = matcher.for_each_candidate_line(text, |line_no, span| {
+        let line = &text[span.clone()];
         // (range in the line, replacement) of the kept matches.
         let mut parts: Vec<(Range<usize>, String)> = Vec::new();
         let mut decide = |range: Range<usize>, replacement: &dyn Fn() -> String| {
             let hit = Hit {
-                line: hits.line,
+                line: line_no,
                 column: range.start,
                 text: &line[range.clone()],
             };
@@ -233,8 +233,8 @@ pub fn plan_replace(
         };
         match &literal {
             Some(literal) => {
-                for range in &hits.ranges {
-                    decide(range.clone(), &|| literal.clone());
+                for range in matcher.find_in_line(line) {
+                    decide(range, &|| literal.clone());
                 }
             }
             None => {
@@ -255,9 +255,9 @@ pub fn plan_replace(
             }
             if new != line[start..end] {
                 out.push(Replacement {
-                    range: hits.span.start + start..hits.span.start + end,
+                    range: span.start + start..span.start + end,
                     text: new,
-                    line: hits.line,
+                    line: line_no,
                     matches: parts.len(),
                 });
             }

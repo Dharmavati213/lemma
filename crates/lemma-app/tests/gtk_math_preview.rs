@@ -126,6 +126,9 @@ fn fixture(name: &str, configure: impl FnOnce(&mut Config)) -> Fixture {
     config.build.on_save = false;
     config.editor.vim = false;
     config.spell.enabled = false;
+    config.lint.chktex = false;
+    config.status.word_count = false;
+    config.git.gutter = false;
     config.preview.delay_ms = 60;
     configure(&mut config);
     let ws = Workspace::new(ProjectRoot::new(&proj).unwrap());
@@ -186,8 +189,10 @@ fn offset_of(editor: &Editor, needle: &str, delta: usize) -> usize {
 
 /// Shows `offset` on screen (the popover points into the view).
 fn reveal(f: &Fixture, editor: &Editor, offset: usize) {
+    drain();
     let mut iter = editor.iter_near(offset).unwrap();
     editor.view().scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.5);
+    drain();
     assert!(block_on(testmode::wait_for_frames(&f.state.window, 1)));
 }
 
@@ -225,7 +230,23 @@ fn hover_at(f: &Fixture, editor: &Editor, offset: usize) -> gtk::Widget {
 fn wait_shown(editor: &Editor) -> gtk::Widget {
     let view = editor.view();
     common::pump_until(TIMEOUT, || {
-        hover::shown_widget(view).is_some_and(|w| w.is::<FormulaPicture>() || is_error(&w))
+        assert!(
+            hover::is_shown(view),
+            "hover was dismissed before rendering finished"
+        );
+        let Some(w) = hover::shown_widget(view) else {
+            return false;
+        };
+        if w.is::<FormulaPicture>() || is_error(&w) {
+            return true;
+        }
+        assert!(
+            w.is::<adw::Spinner>(),
+            "unexpected hover widget {}: {:?}",
+            w.type_().name(),
+            texts(&w)
+        );
+        false
     });
     hover::shown_widget(view).unwrap()
 }
@@ -265,6 +286,14 @@ fn rss_kb() -> u64 {
 fn unused() {
     let f = fixture("unused", |_| {});
     let editor = f.open("main.tex");
+    common::pump_until(TIMEOUT, || {
+        !lemma_app::editor::completion::project_busy(&f.state)
+    });
+    // Bring the text around "Introduction" / "scheme and" / "Lorem ipsum" into view before the
+    // baseline so `GSK_RENDERER=cairo` on Broadway does not accumulate per-frame Cairo surfaces
+    // across 3 extra full-window redraws inside the RSS measurement window.
+    let at = offset_of(&editor, "Lorem ipsum", 0);
+    reveal(&f, &editor, at);
     common::pump_for(Duration::from_millis(300));
     let before = rss_kb();
     let view = editor.view();
@@ -273,14 +302,12 @@ fn unused() {
         "the provider is registered"
     );
     // Typing and hovering text: no formula, nothing loads.
-    let at = offset_of(&editor, "Lorem ipsum", 0);
     editor.buffer().place_cursor(&editor.iter_near(at).unwrap());
     editor.buffer().insert_at_cursor("Some words ");
-    reveal(&f, &editor, at + 3);
+    drain();
     assert!(!hover::show_at(&editor, at + 3, Trigger::Pointer));
     for word in ["Introduction", "scheme and"] {
         let at = offset_of(&editor, word, 1);
-        reveal(&f, &editor, at);
         assert!(!hover::show_at(&editor, at, Trigger::Pointer), "{word}");
     }
     common::pump_for(Duration::from_millis(300));
@@ -377,6 +404,7 @@ fn chapter() {
     ] {
         let w = hover_at(&f, &editor, offset_of(&editor, needle, 1));
         picture(&w);
+        hover::hide(editor.view());
     }
     // A macro the chapter defines itself.
     let buffer = editor.buffer();
@@ -756,10 +784,14 @@ fn keyboard() {
     let f = fixture("keyboard", |_| {});
     let editor = f.open("main.tex");
     // On the `X`: the keyboard on `\cO` shows its definition (WP3.2).
+    // Place the cursor and settle focus/scroll before calling `show_at_cursor`, so GTK's deferred
+    // `scroll_mark_onscreen` idle does not fire after the hover opens and dismiss it.
     let at = offset_of(&editor, "\\cO_X", 4);
+    assert!(editor.place_cursor_at(at));
     reveal(&f, &editor, at);
     editor.view().grab_focus();
-    assert!(editor.place_cursor_at(at));
+    common::pump_until(TIMEOUT, || editor.view().has_focus());
+    drain();
     assert!(hover::show_at_cursor(&f.state));
     let w = wait_shown(&editor);
     picture(&w);
@@ -869,7 +901,7 @@ fn live() {
     // Vim's normal mode: none.
     f.state.set_vim_enabled(true);
     assert!(editor.place_cursor_at(at));
-    common::pump_for(Duration::from_millis(900));
+    common::pump_for(math_preview::LIVE_DELAY + Duration::from_millis(100));
     assert!(math_preview::live_card(&editor).is_none(), "normal mode");
     f.state.set_vim_enabled(false);
     // Turned off: the card, its tag and its signals go.
@@ -1011,7 +1043,7 @@ fn quitting_stops_tex() {
     // load.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemma"))
         .arg(format!("{}:3:14", main.display()))
-        .args(["--quit-after-ms", "5000"])
+        .args(["--quit-after-ms", "800"])
         .env("LEMMA_CONFIG", "/dev/null")
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_DATA_HOME", dir.join("data"))

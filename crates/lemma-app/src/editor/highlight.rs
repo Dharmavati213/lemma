@@ -942,15 +942,15 @@ impl Highlighter {
     }
 
     /// How GTK's lines map to `index`'s now (see [`Locator`]): built once after each change.
-    fn locator(&self, index: &LineIndex) -> Locator {
-        let gtk_lines = u32::try_from(self.buffer.line_count()).unwrap_or(u32::MAX);
-        if gtk_lines == index.line_count() {
+    fn locator(&self, doc: &Document, index: &LineIndex) -> Locator {
+        if doc.gtk_lines_match() {
             self.mapping.replace(None);
             return Locator::Gtk;
         }
         if let Some(locator) = self.mapping.borrow().as_ref() {
             return locator.clone();
         }
+        let gtk_lines = u32::try_from(self.buffer.line_count()).unwrap_or(u32::MAX);
         let text = crate::document::buffer_text(&self.buffer);
         let locator = match Breaks::new(&text, index, gtk_lines) {
             Some(breaks) => Locator::Breaks(Rc::new(breaks)),
@@ -977,7 +977,7 @@ impl Highlighter {
         let doc = self.doc.upgrade()?;
         let index = doc.line_index();
         let count = index.line_count();
-        let locator = self.locator(&index);
+        let locator = self.locator(&doc, &index);
         let line_of = |iter: &gtk::TextIter| locator.line_of(&index, iter);
         let rect = view.visible_rect();
         if rect.height() <= 0 || rect.width() <= 0 {
@@ -1065,7 +1065,7 @@ impl Highlighter {
             }
         };
         let index = doc.line_index();
-        let locator = self.locator(&index);
+        let locator = self.locator(&doc, &index);
         let mut scratch = self.scratch.borrow_mut();
         let deadline = budget.map(|b| Instant::now() + b);
         let mut tagged = 0;
@@ -1129,6 +1129,8 @@ impl Highlighter {
             want,
             have,
             open,
+            diff_remove,
+            diff_apply,
         } = scratch;
         tokens.clear();
         states.tokens(line, &loc.text, tokens);
@@ -1153,9 +1155,18 @@ impl Highlighter {
                 if have[i] == *ranges {
                     continue;
                 }
-                if !have[i].is_empty() {
-                    buffer.remove_tag(tag, &loc.start, &loc.end);
+                diff_ranges(&have[i], ranges, diff_remove, diff_apply);
+                for range in diff_remove.iter() {
+                    let start = locator.at(&loc, range.start);
+                    let end = locator.at(&loc, range.end);
+                    buffer.remove_tag(tag, &start, &end);
                 }
+                for range in diff_apply.iter() {
+                    let start = locator.at(&loc, range.start);
+                    let end = locator.at(&loc, range.end);
+                    buffer.apply_tag(tag, &start, &end);
+                }
+                continue;
             }
             for range in ranges {
                 let start = locator.at(&loc, range.start);
@@ -1276,6 +1287,89 @@ struct Scratch {
     want: Vec<Vec<Range<u32>>>,
     have: Vec<Vec<Range<u32>>>,
     open: Vec<Option<u32>>,
+    /// Minimal sub-ranges to remove (`have \ want`) and apply (`want \ have`).
+    diff_remove: Vec<Range<u32>>,
+    diff_apply: Vec<Range<u32>>,
+}
+
+/// Computes the minimal sub-ranges to remove (`have \ want`) and apply (`want \ have`) for two
+/// sorted, non-overlapping lists of half-open byte ranges (adjacent ranges are coalesced in-place
+/// by the sweep).
+fn diff_ranges(
+    have: &[Range<u32>],
+    want: &[Range<u32>],
+    remove: &mut Vec<Range<u32>>,
+    apply: &mut Vec<Range<u32>>,
+) {
+    remove.clear();
+    apply.clear();
+    let (mut i, mut j) = (0, 0);
+    let (mut hs, mut ws) = (0u32, 0u32);
+    let mut h_active = false;
+    let mut w_active = false;
+    loop {
+        if !h_active && i < have.len() {
+            hs = have[i].start;
+            h_active = true;
+        }
+        if !w_active && j < want.len() {
+            ws = want[j].start;
+            w_active = true;
+        }
+        match (h_active, w_active) {
+            (false, false) => break,
+            (true, false) => {
+                let he = have[i].end;
+                if hs < he {
+                    remove.push(hs..he);
+                }
+                i += 1;
+                h_active = false;
+            }
+            (false, true) => {
+                let we = want[j].end;
+                if ws < we {
+                    apply.push(ws..we);
+                }
+                j += 1;
+                w_active = false;
+            }
+            (true, true) => {
+                let he = have[i].end;
+                let we = want[j].end;
+                if he <= ws {
+                    if hs < he {
+                        remove.push(hs..he);
+                    }
+                    i += 1;
+                    h_active = false;
+                } else if we <= hs {
+                    if ws < we {
+                        apply.push(ws..we);
+                    }
+                    j += 1;
+                    w_active = false;
+                } else {
+                    if hs < ws {
+                        remove.push(hs..ws);
+                    } else if ws < hs {
+                        apply.push(ws..hs);
+                    }
+                    let overlap_end = he.min(we);
+                    hs = overlap_end;
+                    ws = overlap_end;
+                    if hs >= he {
+                        i += 1;
+                        h_active = false;
+                    }
+                    if ws >= we {
+                        j += 1;
+                        w_active = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A line located in the buffer.
@@ -1464,6 +1558,9 @@ impl Locator {
 
     /// The iter at byte `col` of the line `loc` (a token boundary, so a character boundary).
     fn at(&self, loc: &LineLoc, col: u32) -> gtk::TextIter {
+        if col >= loc.len {
+            return loc.end;
+        }
         if !loc.split {
             let mut iter = loc.start;
             iter.set_line_index(col as i32);
@@ -1510,10 +1607,14 @@ pub fn phantom_context(view: &TexView, line: u32) -> Option<Context> {
     let offset = {
         let index = doc.line_index();
         if line < index.line_count() {
-            index.line_start(line)
-        } else {
-            index.text_len()
+            let states = doc.line_states.borrow();
+            return Some(
+                states
+                    .as_ref()
+                    .map_or(Context::Text, |s| s.context_at(line, "", 0)),
+            );
         }
+        index.text_len()
     };
     Some(doc.context_at_byte(offset))
 }
@@ -1976,5 +2077,38 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::Math);
         assert_eq!(tokens[1].kind, TokenKind::MathDelim);
         assert_eq!(tokens[2].kind, TokenKind::Text);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn diff_ranges_computes_minimal_changes() {
+        let mut remove = Vec::new();
+        let mut apply = Vec::new();
+
+        // Identical or coalesced adjacent spans require zero tag operations.
+        diff_ranges(&[0..5], &[0..5], &mut remove, &mut apply);
+        assert!(remove.is_empty() && apply.is_empty());
+        diff_ranges(&[0..5], &[0..2, 2..5], &mut remove, &mut apply);
+        assert!(remove.is_empty() && apply.is_empty());
+
+        // Appending a character to a command only applies the new byte.
+        diff_ranges(&[0..6], &[0..7], &mut remove, &mut apply);
+        assert_eq!(remove, []);
+        assert_eq!(apply, [6..7]);
+
+        // Adding a second span leaves the existing span untouched.
+        diff_ranges(&[4..7], &[4..7, 8..12], &mut remove, &mut apply);
+        assert_eq!(remove, []);
+        assert_eq!(apply, [8..12]);
+
+        // Splitting and extending removes only the gaps and applies only the new tail.
+        diff_ranges(&[2..10], &[4..6, 8..12], &mut remove, &mut apply);
+        assert_eq!(remove, [2..4, 6..8]);
+        assert_eq!(apply, [10..12]);
+
+        // Merging two spans only applies the bridge between them.
+        diff_ranges(&[0..3, 5..8], &[0..8], &mut remove, &mut apply);
+        assert_eq!(remove, []);
+        assert_eq!(apply, [3..5]);
     }
 }

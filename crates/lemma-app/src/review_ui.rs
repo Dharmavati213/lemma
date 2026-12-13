@@ -83,9 +83,23 @@ pub const ACCELS: &[(&str, &[&str])] = &[
     ("win.review-reading-mode", &["<Alt>d"]),
 ];
 
+/// Subtle native accent styling for the header-bar review summary pill while hunks are pending.
+const SUMMARY_CSS: &str = "
+button.lemma-review-summary.pending {
+    color: var(--accent-color);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
+}
+button.lemma-review-summary.pending:hover {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+}
+button.lemma-review-summary.pending:active {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 30%, transparent);
+}
+";
+
 /// How `accel` (`"<Alt>y"`) is shown to the user: `"Alt+Y"` (GTK's label, which follows the
 /// platform's conventions). `None` when it does not parse.
-pub fn accel_label(accel: &str) -> Option<String> {
+fn accel_label(accel: &str) -> Option<String> {
     let (key, mods) = gtk::accelerator_parse(accel)?;
     Some(gtk::accelerator_get_label(key, mods).to_string()).filter(|l| !l.is_empty())
 }
@@ -160,11 +174,7 @@ fn keep_dropped_events(path: &Path, events: Vec<ReviewEvent>) {
     }
     let shorten = |text: &mut String| {
         if text.len() > 2 * FEEDBACK_QUOTE_MAX {
-            let mut end = 2 * FEEDBACK_QUOTE_MAX;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
+            text.truncate(text.floor_char_boundary(2 * FEEDBACK_QUOTE_MAX));
         }
     };
     DROPPED_EVENTS.with(|dropped| {
@@ -535,11 +545,10 @@ fn quote(text: &str) -> String {
     if text.len() <= FEEDBACK_QUOTE_MAX {
         return format!("{text:?}");
     }
-    let mut end = FEEDBACK_QUOTE_MAX;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{:?}…", &text[..end])
+    format!(
+        "{:?}…",
+        &text[..text.floor_char_boundary(FEEDBACK_QUOTE_MAX)]
+    )
 }
 
 // ----- the controller -----
@@ -651,6 +660,11 @@ impl Inner {
         };
         let summary = review_summary(&state);
         let hunks = summary.hunks;
+        state.set_sidebar_badge(
+            PAGE_CHANGES,
+            u32::try_from(hunks).unwrap_or(u32::MAX),
+            hunks > 0,
+        );
         if hunks > self.last_total.get() {
             self.banner_dismissed.set(false);
         }
@@ -668,6 +682,7 @@ impl Inner {
         };
         if hunks == 0 {
             state.banner.set_revealed(false);
+            self.summary_button.remove_css_class("pending");
             self.summary_button.set_visible(false);
         } else {
             let counts = format!(
@@ -692,6 +707,7 @@ impl Inner {
                 .set_text(&plural(hunks, "change", "changes"));
             self.summary_button
                 .set_tooltip_text(Some(&format!("{text}. Show the Changes panel")));
+            self.summary_button.add_css_class("pending");
             self.summary_button.set_visible(true);
         }
         if let Some(panel) = self.panel.borrow().clone() {
@@ -830,6 +846,7 @@ pub fn install(state: &Rc<WindowState>) -> ReviewController {
     if let Some(display) = gtk::gdk::Display::default() {
         review_overlay::install_css(&display);
     }
+    crate::build_ui::install_css_once("lemma-review-summary", SUMMARY_CSS);
     let summary_label = gtk::Label::new(None);
     let summary_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary_content.append(&gtk::Image::from_icon_name("document-edit-symbolic"));
@@ -863,7 +880,7 @@ pub fn install(state: &Rc<WindowState>) -> ReviewController {
     });
 
     install_actions(state);
-    install_accels(state);
+    crate::app::set_default_accels(state, ACCELS);
 
     let inner = Rc::new(Inner {
         state: Rc::downgrade(state),
@@ -933,21 +950,6 @@ fn install_actions(state: &Rc<WindowState>) {
     window.add_action(&reading);
 }
 
-/// Sets the default chords of [`ACCELS`], keeping any `[keys]` override from the configuration
-/// (an empty string there removes the binding).
-fn install_accels(state: &WindowState) {
-    let keys = &state.config.keys.bindings;
-    for (action, accels) in ACCELS {
-        match keys.get(*action) {
-            Some(accel) if accel.is_empty() => state.app.set_accels_for_action(action, &[]),
-            Some(accel) if gtk::accelerator_parse(accel).is_some() => {
-                state.app.set_accels_for_action(action, &[accel.as_str()]);
-            }
-            _ => state.app.set_accels_for_action(action, accels),
-        }
-    }
-}
-
 /// Called after an editor tab is created: attaches the review renderer to its view.
 pub fn attach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     let weak = Rc::downgrade(state);
@@ -1015,12 +1017,7 @@ pub fn detach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
 /// True when `doc`'s text is what this document last wrote to its file (or is writing now).
 fn text_is_saved(doc: &Document) -> bool {
     let charset = doc.charset();
-    let hash = doc.with_text(|text| match charset.as_deref() {
-        None => Some(lemma_core::fnv1a64(&[text.as_bytes()])),
-        Some(charset) => glib::convert(text.as_bytes(), charset, "UTF-8")
-            .ok()
-            .map(|(bytes, _)| lemma_core::fnv1a64(&[&bytes[..]])),
-    });
+    let hash = doc.with_text(|text| crate::saver::encoded_hash(text, charset.as_deref()));
     hash.is_some_and(|h| doc.is_own_write(h))
 }
 
@@ -1306,7 +1303,7 @@ pub fn on_turn_started(state: &Rc<WindowState>, turn: u32) {
         review_turn,
         TurnInfo {
             label: turn,
-            started_unix: unix_now(),
+            started_unix: crate::fsutil::unix_now(),
             this_session: true,
             name: None,
             outside: false,
@@ -1390,7 +1387,7 @@ fn begin_named(state: &Rc<WindowState>, name: &str, outside: bool) -> u32 {
         turn,
         TurnInfo {
             label: 0,
-            started_unix: unix_now(),
+            started_unix: crate::fsutil::unix_now(),
             this_session: true,
             name: Some(name.to_owned()),
             outside,
@@ -1482,12 +1479,6 @@ pub fn announce_restored(state: &WindowState, restored: usize) {
     inner.notice.replace(Some((text, hunks_fingerprint(&docs))));
     inner.banner_dismissed.set(false);
     inner.queue_refresh();
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// What [`decide_turn`] did.
@@ -1801,7 +1792,7 @@ pub fn hunk_at_cursor(editor: &Editor) -> Option<HunkId> {
 
 /// The hunk a cursor on `line` (0-based) decides: the hunk whose lines contain it, or the pure
 /// deletion anchored at it; on the last line with text, also a deletion at the end of the file.
-pub fn hunk_for_line(doc: &Document, line: u32) -> Option<HunkId> {
+pub(crate) fn hunk_for_line(doc: &Document, line: u32) -> Option<HunkId> {
     let review = doc.review.borrow();
     let review = review.as_ref()?;
     if let Some(h) = review.hunk_at_line(line) {
@@ -2021,10 +2012,7 @@ fn trash_new_file(state: &Rc<WindowState>, doc: &DocRef, before: &str) {
                 Err(e) if e.matches(gio::IOErrorEnum::NotSupported) => {
                     match std::fs::remove_file(&path) {
                         Ok(()) => {
-                            let name = path.file_name().map_or_else(
-                                || path.display().to_string(),
-                                |n| n.to_string_lossy().into_owned(),
-                            );
+                            let name = crate::fsutil::display_name(&path);
                             let toast = adw::Toast::builder()
                                 .title(format!("{name} was deleted: this folder has no trash"))
                                 .use_markup(false)

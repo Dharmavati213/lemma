@@ -64,7 +64,7 @@ mod text;
 mod words;
 
 pub use complete::{Completer, MAX_ITEMS};
-pub use db::{BUILTIN_PACKAGES, CompletionDb, document_class};
+pub use db::{CompletionDb, document_class};
 pub use request::CompletionRequest;
 pub use tables::glyph_for;
 pub use words::WordList;

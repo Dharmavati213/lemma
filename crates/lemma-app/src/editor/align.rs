@@ -59,6 +59,8 @@ pub const ALIGN_FAMILY: &[&str] = &[
     "vmatrix",
     "Vmatrix",
     "smallmatrix",
+    "tikzcd",
+    "cd",
 ];
 
 /// Environments that Add Column works in.
@@ -76,7 +78,12 @@ pub const TABLE_FAMILY: &[&str] = &[
     "vmatrix",
     "Vmatrix",
     "smallmatrix",
+    "tikzcd",
+    "cd",
 ];
+
+/// Multi-line math environments without `&` columns where Insert Row Below inserts a new row.
+pub const ROW_FAMILY: &[&str] = &["gather", "multline"];
 
 /// List environments where Insert Row Below inserts a new `\item ` line.
 pub const LIST_FAMILY: &[&str] = &["itemize", "enumerate", "description"];
@@ -490,6 +497,32 @@ pub fn add_column_edits(text: &str, span: &EnvSpan) -> Vec<TextEdit> {
     edits
 }
 
+/// The post-edit byte offset of the new empty cell on the cursor's active row after
+/// [`add_column_edits`], or `None` if the cursor is not on an edited row.
+fn add_column_cursor(
+    text: &str,
+    span: &EnvSpan,
+    cursor: usize,
+    edits: &[TextEdit],
+) -> Option<usize> {
+    let body = body_lines(text, span);
+    let (line_start, line) = body
+        .iter()
+        .copied()
+        .find(|&(start, l)| (start..=start + l.len()).contains(&cursor))?;
+    let line_end = line_start + line.len();
+    let target = edits
+        .iter()
+        .find(|e| (line_start..=line_end).contains(&e.range.start))?;
+    let mut delta = 0isize;
+    for e in edits {
+        if e.range.start < target.range.start {
+            delta += e.text.len() as isize - e.range.len() as isize;
+        }
+    }
+    usize::try_from(target.range.start as isize + delta + target.text.len() as isize).ok()
+}
+
 // ───────────── Commands ─────────────
 
 /// Adds the actions, their default accelerators and their palette descriptions.
@@ -506,7 +539,14 @@ pub fn install(state: &Rc<WindowState>) {
                 return;
             };
             let result = match action_name.as_str() {
-                "align-columns" => align_in(&editor),
+                "align-columns" => match align_in_with_status(&editor) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        state.toast("Columns are already aligned");
+                        Ok(())
+                    }
+                    Err(message) => Err(message),
+                },
                 "insert-row-below" => insert_row_in(&editor),
                 _ => add_column_in(&editor),
             };
@@ -538,12 +578,15 @@ fn enclosing(editor: &Editor, family: &[&str]) -> Option<EnvSpan> {
     }
 }
 
-/// The innermost environment matching either `ALIGN_FAMILY` or `LIST_FAMILY`.
+/// The innermost environment matching `ALIGN_FAMILY`, `ROW_FAMILY`, or `LIST_FAMILY`.
 fn enclosing_row_or_list(editor: &Editor) -> Option<EnvSpan> {
     let mut offset = editor.cursor_offset();
     loop {
         let span = pairs::enclosing_env(editor, offset)?;
-        if in_family(ALIGN_FAMILY, &span.name) || in_family(LIST_FAMILY, &span.name) {
+        if in_family(ALIGN_FAMILY, &span.name)
+            || in_family(ROW_FAMILY, &span.name)
+            || in_family(LIST_FAMILY, &span.name)
+        {
             return Some(span);
         }
         offset = span.begin.start.checked_sub(1)?;
@@ -580,21 +623,28 @@ fn apply(editor: &Editor, edits: &[TextEdit]) -> Result<(), String> {
         .map_err(|e| format!("Could not change the text: {e}"))
 }
 
-/// `win.align-columns` in `editor`.
-pub fn align_in(editor: &Editor) -> Result<(), String> {
+/// `win.align-columns` in `editor`; returns `Ok(true)` if edits were applied, `Ok(false)` if
+/// columns were already aligned.
+fn align_in_with_status(editor: &Editor) -> Result<bool, String> {
     let span = enclosing(editor, ALIGN_FAMILY)
         .ok_or("Put the cursor inside an align, tabular, array or matrix environment")?;
     let edits = editor.document().with_text(|t| align_edits(t, &span));
     if edits.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    apply(editor, &edits)
+    apply(editor, &edits)?;
+    Ok(true)
+}
+
+/// `win.align-columns` in `editor`.
+pub fn align_in(editor: &Editor) -> Result<(), String> {
+    align_in_with_status(editor).map(|_| ())
 }
 
 /// `win.insert-row-below` in `editor`.
 pub fn insert_row_in(editor: &Editor) -> Result<(), String> {
     let span = enclosing_row_or_list(editor)
-        .ok_or("Put the cursor inside a tabular, align, matrix or list environment")?;
+        .ok_or("Put the cursor inside a tabular, align, gather, matrix or list environment")?;
     let cursor = editor.cursor_offset();
     let (edits, at) = if in_family(LIST_FAMILY, &span.name) {
         editor
@@ -616,11 +666,20 @@ pub fn insert_row_in(editor: &Editor) -> Result<(), String> {
 pub fn add_column_in(editor: &Editor) -> Result<(), String> {
     let span = enclosing(editor, TABLE_FAMILY)
         .ok_or("Put the cursor inside a tabular, array or matrix environment")?;
-    let edits = editor.document().with_text(|t| add_column_edits(t, &span));
+    let cursor = editor.cursor_offset();
+    let (edits, next_cursor) = editor.document().with_text(|t| {
+        let edits = add_column_edits(t, &span);
+        let next = add_column_cursor(t, &span, cursor, &edits);
+        (edits, next)
+    });
     if edits.is_empty() {
         return Ok(());
     }
-    apply(editor, &edits)
+    apply(editor, &edits)?;
+    if let Some(at) = next_cursor {
+        editor.place_cursor_at(at);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -838,13 +897,70 @@ mod tests {
         assert!(in_family(LIST_FAMILY, "itemize"));
         assert!(in_family(LIST_FAMILY, "enumerate*"));
         assert!(in_family(LIST_FAMILY, "description"));
+        assert!(in_family(ROW_FAMILY, "gather"));
+        assert!(in_family(ROW_FAMILY, "gather*"));
+        assert!(in_family(ROW_FAMILY, "multline"));
+        assert!(in_family(ROW_FAMILY, "multline*"));
+        assert!(!in_family(ALIGN_FAMILY, "gather"));
+        assert!(!in_family(ALIGN_FAMILY, "multline"));
+        assert!(in_family(ALIGN_FAMILY, "tikzcd"));
+        assert!(in_family(ALIGN_FAMILY, "cd"));
+        assert!(in_family(TABLE_FAMILY, "tikzcd"));
+        assert!(in_family(TABLE_FAMILY, "cd"));
+    }
+
+    #[test]
+    fn align_tikzcd_diagram() {
+        let text = "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] \\\\\n  C \\arrow[r, \"k\"'] & D\n\\end{tikzcd}";
+        let want = "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] \\\\\n  C \\arrow[r, \"k\"']                & D\n\\end{tikzcd}";
+        assert_eq!(align(text, "tikzcd"), want);
+        assert!(align_edits(want, &span(want, "tikzcd")).is_empty());
+
+        let with_col = apply_all(want, &add_column_edits(want, &span(want, "tikzcd")));
+        assert_eq!(
+            with_col,
+            "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] & \\\\\n  C \\arrow[r, \"k\"']                & D &\n\\end{tikzcd}"
+        );
+    }
+
+    #[test]
+    fn add_column_cursor_lands_on_new_cell() {
+        let text = "\\begin{tabular}{lc}\n  a & b \\\\\n  c & d\n\\end{tabular}";
+        let s = span(text, "tabular");
+        let edits = add_column_edits(text, &s);
+        let out = apply_all(text, &edits);
+        let cursor0 = add_column_cursor(text, &s, text.find("a & b").unwrap(), &edits).unwrap();
+        assert_eq!(&out[cursor0..cursor0 + 3], " \\\\");
+        let cursor1 = add_column_cursor(text, &s, text.find("c & d").unwrap(), &edits).unwrap();
+        assert_eq!(&out[cursor1..cursor1 + 1], "\n");
+    }
+
+    #[test]
+    fn insert_row_gather_and_multline() {
+        let text = "\\begin{gather*}\n  a = 1 \\\\\n  b = 2\n\\end{gather*}";
+        let s = span(text, "gather*");
+        let (edits, cursor) = insert_row_edits(text, &s, text.find("a = 1").unwrap()).unwrap();
+        let out = apply_all(text, &edits);
+        assert_eq!(
+            out,
+            "\\begin{gather*}\n  a = 1 \\\\\n   \\\\\n  b = 2\n\\end{gather*}"
+        );
+        assert_eq!(&out[cursor..cursor + 3], " \\\\");
+
+        let text = "\\begin{multline}\n  x + y\n\\end{multline}";
+        let s = span(text, "multline");
+        let (edits, cursor) = insert_row_edits(text, &s, text.find("x + y").unwrap()).unwrap();
+        let out = apply_all(text, &edits);
+        assert_eq!(out, "\\begin{multline}\n  x + y \\\\\n  \n\\end{multline}");
+        assert_eq!(&out[cursor..cursor + 1], "\n");
     }
 
     #[test]
     fn insert_list_item_table() {
         let text = "\\begin{itemize}\n  \\item First\n\\end{itemize}\n";
         let s = span(text, "itemize");
-        let (edits, cursor) = insert_list_item_edits(text, &s, text.find("First").unwrap()).unwrap();
+        let (edits, cursor) =
+            insert_list_item_edits(text, &s, text.find("First").unwrap()).unwrap();
         let out = apply_all(text, &edits);
         assert_eq!(
             out,

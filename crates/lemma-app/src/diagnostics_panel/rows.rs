@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 /// What one row of the list shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Row {
+pub(super) enum Row {
     /// Build problem `index` (of the panel's problems).
     Problem(usize),
     /// The line after the build's listed problems: how many it leaves out.
@@ -31,7 +31,7 @@ pub enum Row {
 /// Where a group goes on the page, and which it is: groups of two updates with the same key are
 /// the same file's rows.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum GroupKey {
+pub(super) enum GroupKey {
     /// The `n`th run of one file's problems in the build's list.
     Build(usize),
     /// A file of a section of findings: the section's place on the page, whether the file is
@@ -41,44 +41,47 @@ pub enum GroupKey {
 
 /// The header of a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Heading {
+pub(super) struct Heading {
     /// The file, relative to the project's directory.
-    pub name: String,
+    pub(super) name: String,
     /// Its problems or findings (all of them, listed or not).
-    pub count: usize,
+    pub(super) count: usize,
     /// Above the first file of a section of findings: the section's title and its findings in
     /// all.
-    pub section: Option<(&'static str, usize)>,
+    pub(super) section: Option<(&'static str, usize)>,
 }
 
 /// The rows of one file: one section of the model.
 #[derive(Clone, Debug)]
-pub struct Group {
-    pub key: GroupKey,
+pub(super) struct Group {
+    pub(super) key: GroupKey,
     /// Changes whenever the rows show something else (a new build, the file's findings
     /// replaced): groups with equal keys, versions and numbers of rows have equal rows.
-    pub version: u64,
-    pub heading: Heading,
-    pub rows: Vec<Row>,
+    pub(super) version: u64,
+    pub(super) heading: Heading,
+    pub(super) rows: Vec<Row>,
 }
 
 /// One `items-changed` of [`RowsModel::update`]: the rows at `position..position + removed`
 /// become `added` new ones, after which the groups before `old_end` of the old list and before
 /// `new_end` of the new one are done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Splice {
-    pub position: u32,
-    pub removed: u32,
-    pub added: u32,
-    pub old_end: usize,
-    pub new_end: usize,
+pub(super) struct Splice {
+    pub(super) position: u32,
+    pub(super) removed: u32,
+    pub(super) added: u32,
+    pub(super) old_end: usize,
+    pub(super) new_end: usize,
 }
 
 /// The splices that turn the groups `old` into `new`, each given as `(key, version, rows)` in
 /// page order: one per run of groups that changed, went or came. `None` when the keys of either
 /// list are not ascending (the update then replaces every row).
-pub fn splices(old: &[(GroupKey, u64, u32)], new: &[(GroupKey, u64, u32)]) -> Option<Vec<Splice>> {
-    let ascending = |groups: &[(GroupKey, u64, u32)]| groups.windows(2).all(|w| w[0].0 < w[1].0);
+pub(super) fn splices(
+    old: &[(&GroupKey, u64, u32)],
+    new: &[(&GroupKey, u64, u32)],
+) -> Option<Vec<Splice>> {
+    let ascending = |groups: &[(&GroupKey, u64, u32)]| groups.windows(2).all(|w| w[0].0 < w[1].0);
     if !ascending(old) || !ascending(new) {
         return None;
     }
@@ -87,7 +90,7 @@ pub fn splices(old: &[(GroupKey, u64, u32)], new: &[(GroupKey, u64, u32)]) -> Op
     let (mut i, mut j, mut position) = (0, 0, 0u32);
     while i < old.len() || j < new.len() {
         let order = match (old.get(i), new.get(j)) {
-            (Some(o), Some(n)) => o.0.cmp(&n.0),
+            (Some(o), Some(n)) => o.0.cmp(n.0),
             (Some(_), None) => std::cmp::Ordering::Less,
             _ => std::cmp::Ordering::Greater,
         };
@@ -136,10 +139,10 @@ mod imp {
     use super::*;
 
     #[derive(Default)]
-    pub struct RowsModel {
-        pub groups: RefCell<Vec<Rc<Group>>>,
+    pub(in super::super) struct RowsModel {
+        pub(super) groups: RefCell<Vec<Rc<Group>>>,
         /// Where each group starts, then the number of rows.
-        pub starts: RefCell<Vec<u32>>,
+        pub(super) starts: RefCell<Vec<u32>>,
     }
 
     #[glib::object_subclass]
@@ -182,7 +185,7 @@ mod imp {
 
 glib::wrapper! {
     /// The rows of the Problems page, grouped by file (see the module docs).
-    pub struct RowsModel(ObjectSubclass<imp::RowsModel>)
+    pub(super) struct RowsModel(ObjectSubclass<imp::RowsModel>)
         @implements gio::ListModel, gtk::SectionModel;
 }
 
@@ -194,14 +197,14 @@ impl Default for RowsModel {
 
 impl RowsModel {
     /// The row at `position`.
-    pub fn row(&self, position: u32) -> Option<Row> {
+    pub(super) fn row(&self, position: u32) -> Option<Row> {
         let (group, at) = self.locate(position)?;
         let groups = self.imp().groups.borrow();
         groups[group].rows.get(at).cloned()
     }
 
     /// The header of the group that holds `position`.
-    pub fn heading(&self, position: u32) -> Option<Heading> {
+    pub(super) fn heading(&self, position: u32) -> Option<Heading> {
         let (group, _) = self.locate(position)?;
         Some(self.imp().groups.borrow()[group].heading.clone())
     }
@@ -218,15 +221,14 @@ impl RowsModel {
 
     /// Shows `groups` (in page order) in place of the rows shown: unchanged groups keep their
     /// rows (and the view their widgets), each run of changed ones is one `items-changed`.
-    pub fn update(&self, groups: Vec<Group>) {
-        let new: Vec<Rc<Group>> = groups.into_iter().map(Rc::new).collect();
+    pub(super) fn update(&self, new: Vec<Rc<Group>>) {
         let old = self.imp().groups.borrow().clone();
-        let summary = |groups: &[Rc<Group>]| -> Vec<(GroupKey, u64, u32)> {
+        fn summary(groups: &[Rc<Group>]) -> Vec<(&GroupKey, u64, u32)> {
             groups
                 .iter()
-                .map(|g| (g.key.clone(), g.version, rows_of(g)))
+                .map(|g| (&g.key, g.version, rows_of(g)))
                 .collect()
-        };
+        }
         let (old_summary, new_summary) = (summary(&old), summary(&new));
         let plan = splices(&old_summary, &new_summary);
         let plan = plan.unwrap_or_else(|| {
@@ -276,10 +278,10 @@ type ToggledFn = dyn Fn(&RowWidgets, bool);
 /// The widgets of one row, which the view recycles: they show one [`Row`] at a time. The
 /// details toggle, the details and the line of a [`Row::More`] are made when a row first needs
 /// them: most rows (bad boxes, warnings) have none, and the view keeps about 200 rows' widgets.
-pub struct RowWidgets {
+pub(super) struct RowWidgets {
     /// The list item's child.
-    pub root: gtk::Box,
-    pub icon: gtk::Image,
+    pub(super) root: gtk::Box,
+    pub(super) icon: gtk::Image,
     message: gtk::Label,
     location: gtk::Label,
     content: gtk::Box,
@@ -292,14 +294,14 @@ pub struct RowWidgets {
     details: RefCell<Option<gtk::Revealer>>,
     more: RefCell<Option<gtk::Label>>,
     /// The row shown, while bound.
-    pub row: RefCell<Option<Row>>,
+    pub(super) row: RefCell<Option<Row>>,
     /// True while a bind sets the toggle: its handler then does nothing.
     binding: Cell<bool>,
     me: std::rc::Weak<RowWidgets>,
 }
 
 impl RowWidgets {
-    pub fn new() -> Rc<Self> {
+    pub(super) fn new() -> Rc<Self> {
         let icon = gtk::Image::builder().valign(gtk::Align::Start).build();
         let message = gtk::Label::builder()
             .xalign(0.0)
@@ -314,7 +316,6 @@ impl RowWidgets {
             .valign(gtk::Align::Start)
             .xalign(1.0)
             .width_chars(4)
-            .tooltip_text("Line")
             .css_classes(["dim-label", "numeric"])
             .build();
         let toggle_slot = gtk::Box::builder()
@@ -350,12 +351,12 @@ impl RowWidgets {
     }
 
     /// Calls `f` when the user presses (`true`) or releases the details toggle.
-    pub fn connect_toggled(&self, f: impl Fn(&RowWidgets, bool) + 'static) {
+    pub(super) fn connect_toggled(&self, f: impl Fn(&RowWidgets, bool) + 'static) {
         self.on_toggled.replace(Some(Box::new(f)));
     }
 
     /// Shows `problem`, with `tooltip`.
-    pub fn show_problem(&self, problem: &crate::diagnostics_panel::Problem, tooltip: &str) {
+    pub(super) fn show_problem(&self, problem: &crate::diagnostics_panel::Problem, tooltip: &str) {
         let (icon, class) = match problem.severity {
             Severity::Error => ("dialog-error-symbolic", "error"),
             Severity::Warning => ("dialog-warning-symbolic", "warning"),
@@ -365,13 +366,14 @@ impl RowWidgets {
         self.icon.set_icon_name(Some(icon));
         self.icon.set_css_classes(&[class]);
         self.message.set_label(display_message(&problem.message));
-        let location = match (problem.line, problem.source) {
-            (Some(line), _) => line.to_string(),
-            (None, DiagSource::Biber) => "biber".to_owned(),
-            (None, DiagSource::Bibtex) => "bibtex".to_owned(),
-            (None, _) => String::new(),
+        let (location, location_tooltip) = match (problem.line, problem.source) {
+            (Some(line), _) => (line.to_string(), Some("Line")),
+            (None, DiagSource::Biber) => ("biber".to_owned(), Some("Biber bibliography tool")),
+            (None, DiagSource::Bibtex) => ("bibtex".to_owned(), Some("BibTeX bibliography tool")),
+            (None, _) => (String::new(), None),
         };
         self.location.set_label(&location);
+        self.location.set_tooltip_text(location_tooltip);
         self.root.set_tooltip_text(Some(tooltip));
         self.content.set_visible(true);
         if let Some(more) = self.more.borrow().as_ref() {
@@ -380,7 +382,7 @@ impl RowWidgets {
     }
 
     /// Shows the line counting the problems the list leaves out.
-    pub fn show_more(&self, left_out: usize) {
+    pub(super) fn show_more(&self, left_out: usize) {
         let more = self
             .more
             .borrow_mut()
@@ -403,7 +405,7 @@ impl RowWidgets {
     }
 
     /// Shows the details toggle, pressed when `Some(true)`, or nothing in its place.
-    pub fn set_toggle(&self, toggle: Option<bool>) {
+    pub(super) fn set_toggle(&self, toggle: Option<bool>) {
         let Some(active) = toggle else {
             if let Some(button) = self.toggle.borrow().as_ref() {
                 button.set_visible(false);
@@ -433,6 +435,7 @@ impl RowWidgets {
             .tooltip_text("Explain and Fix")
             .css_classes(["flat", "circular", "lemma-problem-toggle"])
             .build();
+        button.update_property(&[gtk::accessible::Property::Label("Explain and Fix")]);
         let me = self.me.clone();
         button.connect_toggled(move |button| {
             if let Some(widgets) = me.upgrade()
@@ -460,7 +463,7 @@ impl RowWidgets {
     }
 
     /// Shows `content` below the row at once (a bind), or nothing when `None` (collapsed).
-    pub fn bind_details(&self, content: Option<gtk::Widget>) {
+    pub(super) fn bind_details(&self, content: Option<gtk::Widget>) {
         if content.is_none() && self.details.borrow().is_none() {
             return;
         }
@@ -472,7 +475,7 @@ impl RowWidgets {
 
     /// Slides the details in or out (a click on the toggle): `content` replaces what is below
     /// the row when it is `Some`.
-    pub fn reveal_details(&self, content: Option<gtk::Widget>, revealed: bool) {
+    pub(super) fn reveal_details(&self, content: Option<gtk::Widget>, revealed: bool) {
         let details = self.revealer();
         if let Some(content) = content {
             details.set_child(Some(&content));
@@ -489,7 +492,7 @@ impl RowWidgets {
     }
 
     /// True while the row has details below it.
-    pub fn has_details(&self) -> bool {
+    pub(super) fn has_details(&self) -> bool {
         self.details
             .borrow()
             .as_ref()
@@ -498,9 +501,9 @@ impl RowWidgets {
 }
 
 /// The widgets of a group's header.
-pub struct HeaderWidgets {
+pub(super) struct HeaderWidgets {
     /// The list header's child.
-    pub root: gtk::Box,
+    pub(super) root: gtk::Box,
     section: gtk::Box,
     section_title: gtk::Label,
     section_count: gtk::Label,
@@ -509,19 +512,25 @@ pub struct HeaderWidgets {
 }
 
 impl HeaderWidgets {
-    pub fn new() -> Rc<Self> {
+    pub(super) fn new() -> Rc<Self> {
         let section_title = gtk::Label::builder()
             .xalign(0.0)
             .hexpand(true)
-            .css_classes(["heading"])
+            .css_classes(["caption-heading", "dim-label"])
             .build();
         let section_count = gtk::Label::builder()
+            .margin_end(8)
             .css_classes(["dim-label", "numeric", "caption"])
             .build();
         let section = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         section.add_css_class("lemma-problems-heading");
         section.append(&section_title);
         section.append(&section_count);
+        let file_icon = gtk::Image::builder()
+            .icon_name("text-x-generic-symbolic")
+            .pixel_size(14)
+            .css_classes(["dim-label"])
+            .build();
         let name = gtk::Label::builder()
             .xalign(0.0)
             .hexpand(true)
@@ -529,10 +538,12 @@ impl HeaderWidgets {
             .css_classes(["heading"])
             .build();
         let count = gtk::Label::builder()
+            .margin_end(8)
             .css_classes(["dim-label", "numeric", "caption"])
             .build();
         let file = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         file.add_css_class("lemma-problems-header");
+        file.append(&file_icon);
         file.append(&name);
         file.append(&count);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -549,7 +560,7 @@ impl HeaderWidgets {
     }
 
     /// Shows `heading`; `first` is the list's first header (with less space above it).
-    pub fn show(&self, heading: &Heading, first: bool) {
+    pub(super) fn show(&self, heading: &Heading, first: bool) {
         match heading.section {
             Some((title, total)) => {
                 self.section_title.set_label(title);
@@ -564,6 +575,7 @@ impl HeaderWidgets {
             self.section.remove_css_class("first");
         }
         self.name.set_label(&heading.name);
+        self.name.set_tooltip_text(Some(&heading.name));
         self.count.set_label(&heading.count.to_string());
     }
 }
@@ -577,10 +589,15 @@ mod tests {
     }
 
     fn plan(old: &[(usize, u64, u32)], new: &[(usize, u64, u32)]) -> Option<Vec<Splice>> {
-        let keyed = |groups: &[(usize, u64, u32)]| -> Vec<(GroupKey, u64, u32)> {
-            groups.iter().map(|g| (key(g.0), g.1, g.2)).collect()
-        };
-        splices(&keyed(old), &keyed(new))
+        let old_owned: Vec<(GroupKey, u64, u32)> =
+            old.iter().map(|g| (key(g.0), g.1, g.2)).collect();
+        let new_owned: Vec<(GroupKey, u64, u32)> =
+            new.iter().map(|g| (key(g.0), g.1, g.2)).collect();
+        let old_refs: Vec<(&GroupKey, u64, u32)> =
+            old_owned.iter().map(|(k, v, n)| (k, *v, *n)).collect();
+        let new_refs: Vec<(&GroupKey, u64, u32)> =
+            new_owned.iter().map(|(k, v, n)| (k, *v, *n)).collect();
+        splices(&old_refs, &new_refs)
     }
 
     fn splice(position: u32, removed: u32, added: u32, ends: (usize, usize)) -> Splice {

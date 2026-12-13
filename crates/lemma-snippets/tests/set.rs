@@ -138,7 +138,7 @@ context = 'math'
 #[test]
 fn user_entries_replace_defaults_with_the_same_key() {
     let merged = SnippetSet::merged(SnippetSet::defaults(), set(USER_FF));
-    assert_eq!(merged.len(), 71);
+    assert_eq!(merged.len(), 101);
     let m = merged.auto_match("x ff", &math()).expect("ff fires");
     assert_eq!(to_body(m.chunks), r"\dfrac{$1}{$2}$0");
     assert_eq!(merged.iter().filter(|c| c.def.trigger == "ff").count(), 1);
@@ -166,7 +166,7 @@ auto = true
 context = 'math'
 ");
     let merged = SnippetSet::merged(SnippetSet::defaults(), user);
-    assert_eq!(merged.len(), 74);
+    assert_eq!(merged.len(), 104);
     // Same rank as the default math `ff`: the user's entry comes first and wins.
     let m = merged.auto_match("x ff", &math()).expect("fires");
     assert_eq!(to_body(m.chunks), "any-ff$0");
@@ -296,9 +296,9 @@ fn manual_matches_by_prefix_and_reports_the_prefix_length() {
 fn manual_with_an_empty_prefix_lists_by_priority() {
     let s = SnippetSet::defaults();
     let at_line_start = s.manual("", "", &text());
-    assert_eq!(at_line_start.len(), 21);
-    assert!(at_line_start[..18].iter().all(|m| m.def.priority == 2000));
-    assert_eq!(triggers(&at_line_start[18..]), ["sec", "sub", "ssub"]);
+    assert_eq!(at_line_start.len(), 26);
+    assert!(at_line_start[..23].iter().all(|m| m.def.priority == 2000));
+    assert_eq!(triggers(&at_line_start[23..]), ["sec", "sub", "ssub"]);
     // Mid-line only the sections qualify.
     assert_eq!(
         triggers(&s.manual("", "Text ", &text())),
@@ -382,7 +382,7 @@ fn if_undefined_snippets_carry_the_alternative() {
 fn every_if_undefined_default_names_its_body_macro() {
     let s = SnippetSet::defaults();
     let with_alt: Vec<_> = s.iter().filter(|c| c.def.if_undefined.is_some()).collect();
-    assert_eq!(with_alt.len(), 12);
+    assert_eq!(with_alt.len(), 13);
     for c in with_alt {
         let name = c.def.required_macro().expect("a control word");
         assert_eq!(format!("\\{name}"), c.def.body);

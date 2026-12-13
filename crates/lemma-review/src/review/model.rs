@@ -7,9 +7,7 @@
 
 use super::records::{Claim, Kind, Pieces, Placement, Step, add_piece};
 use super::{FileReview, Meta, hunk_id, pair_hash};
-use crate::text::{
-    count_newlines, line_span, newlines, offset, shift_bytes, shift_lines, signed, to_u32,
-};
+use crate::text::{line_span, newlines, offset, shift_bytes, shift_lines, signed, to_u32};
 use crate::{EditClass, Hunk, ReviewEvent};
 use std::ops::Range;
 
@@ -33,7 +31,7 @@ fn common_start(x: &str, y: &str, max: usize) -> usize {
         .take(max)
         .take_while(|(p, q)| p == q)
         .count();
-    (0..=n).rev().find(|&k| x.is_char_boundary(k)).unwrap_or(0)
+    x.floor_char_boundary(n)
 }
 
 /// How many bytes `x` and `y` have in common at their end, up to `max`, starting on a char
@@ -46,10 +44,7 @@ fn common_end(x: &str, y: &str, max: usize) -> usize {
         .take(max)
         .take_while(|(p, q)| p == q)
         .count();
-    (0..=n)
-        .rev()
-        .find(|&k| x.is_char_boundary(x.len() - k))
-        .unwrap_or(0)
+    x.len() - x.ceil_char_boundary(x.len() - n)
 }
 
 /// `0..len` in pieces, each with whether it is one of `both`'s.
@@ -81,20 +76,32 @@ pub(super) struct Merged {
     pub removed: String,
 }
 
+/// One piece of `current[range]`: either a slice of a hunk's `new_text` or a logical byte range
+/// of the baseline gap buffer.
+enum CurrentPiece<'a> {
+    Hunk(&'a str),
+    Base(Range<usize>),
+}
+
 impl FileReview {
     /// Index of the first hunk that does not end at or before `x`.
     pub(super) fn first_ending_after(&self, x: usize) -> usize {
         self.hunks.partition_point(|h| h.cur_bytes.end <= x)
     }
 
+    /// Classifies `[a, b)` by the Inside formula given `i = first_ending_after(a)`.
+    pub(super) fn classify_at(&self, i: usize, a: usize, b: usize) -> EditClass {
+        match self.hunks.get(i) {
+            Some(h) if inside(&h.cur_bytes, a, b) => EditClass::Inside(h.id),
+            _ => EditClass::Outside,
+        }
+    }
+
     /// Classifies `[a, b)` by the Inside formula; also returns the index of the first hunk that
     /// does not end at or before `a` (where an Inside hunk, if any, is).
     pub(super) fn classify(&self, a: usize, b: usize) -> (EditClass, usize) {
         let i = self.first_ending_after(a);
-        match self.hunks.get(i) {
-            Some(h) if inside(&h.cur_bytes, a, b) => (EditClass::Inside(h.id), i),
-            _ => (EditClass::Outside, i),
-        }
+        (self.classify_at(i, a, b), i)
     }
 
     /// Net growth of `hunks[..i]`: current offset minus baseline offset in the gap after them.
@@ -146,9 +153,35 @@ impl FileReview {
     /// `current[range]` according to the model, if `range` fits the text.
     pub(super) fn current_text(&self, range: &Range<usize>) -> Option<String> {
         let mut out = String::with_capacity(range.len());
-        self.current_pieces(range, |piece| {
-            out.push_str(piece);
-            true
+        self.current_pieces(range, |piece| match piece {
+            CurrentPiece::Hunk(s) => {
+                out.push_str(s);
+                true
+            }
+            CurrentPiece::Base(r) => self.baseline.try_push_range(r, &mut out),
+        })
+        .then_some(out)
+    }
+
+    /// `current[range]` when `range` has already been verified to fit the text on char boundaries,
+    /// reusing `first = first_ending_after(range.start)` and `growth_first = growth_before(first)`
+    /// when known.
+    pub(super) fn current_text_at(
+        &self,
+        range: &Range<usize>,
+        first: usize,
+        growth_first: Option<isize>,
+    ) -> Option<String> {
+        if range.is_empty() {
+            return Some(String::new());
+        }
+        let mut out = String::with_capacity(range.len());
+        self.walk_current_pieces(range, first, growth_first, |piece| match piece {
+            CurrentPiece::Hunk(s) => {
+                out.push_str(s);
+                true
+            }
+            CurrentPiece::Base(r) => self.baseline.try_push_range(r, &mut out),
         })
         .then_some(out)
     }
@@ -160,12 +193,25 @@ impl FileReview {
             return false;
         }
         let mut rest = text;
-        self.current_pieces(range, |piece| match rest.strip_prefix(piece) {
-            Some(after) => {
-                rest = after;
+        self.current_pieces(range, |piece| match piece {
+            CurrentPiece::Hunk(s) => match rest.strip_prefix(s) {
+                Some(after) => {
+                    rest = after;
+                    true
+                }
+                None => false,
+            },
+            CurrentPiece::Base(r) => {
+                let n = r.len();
+                let Some((head, tail)) = rest.split_at_checked(n) else {
+                    return false;
+                };
+                if !self.baseline.range_eq(r, head) {
+                    return false;
+                }
+                rest = tail;
                 true
             }
-            None => false,
         })
     }
 
@@ -193,50 +239,99 @@ impl FileReview {
             };
         }
         while pos < range.end {
-            let (piece, end) = match self.hunks.get(i) {
+            match self.hunks.get(i) {
                 Some(h) if h.cur_bytes.start <= pos => {
                     let (s, end) = (h.cur_bytes.start, range.end.min(h.cur_bytes.end));
                     grown += growth(h);
                     i += 1;
-                    (
-                        self.meta[i - 1].new_text.as_bytes().get(pos - s..end - s),
-                        end,
-                    )
+                    let piece = self.meta[i - 1].new_text.as_bytes().get(pos - s..end - s);
+                    if piece != text.as_bytes().get(pos - range.start..end - range.start) {
+                        return false;
+                    }
+                    pos = end;
                 }
                 next => {
                     let end = next.map_or(range.end, |h| h.cur_bytes.start.min(range.end));
                     let at = offset(pos, -grown);
-                    (self.baseline.as_bytes().get(at..at + (end - pos)), end)
+                    let Some(expected) = text.as_bytes().get(pos - range.start..end - range.start)
+                    else {
+                        return false;
+                    };
+                    if !self.baseline.bytes_eq(at..at + (end - pos), expected) {
+                        return false;
+                    }
+                    pos = end;
                 }
-            };
-            if piece != text.as_bytes().get(pos - range.start..end - range.start) {
-                return false;
             }
-            pos = end;
         }
         true
     }
 
     /// Hands the pieces of `current[range]` (hunk texts and baseline gaps, in order) to `piece`
     /// while it returns true. False when `range` does not fit the text or `piece` stopped.
-    fn current_pieces(&self, range: &Range<usize>, mut piece: impl FnMut(&str) -> bool) -> bool {
-        if range.start > range.end
-            || range.end > self.expected_len()
-            || !self.is_char_boundary(range.start)
-            || !self.is_char_boundary(range.end)
-        {
+    fn current_pieces<'a>(
+        &'a self,
+        range: &Range<usize>,
+        piece: impl FnMut(CurrentPiece<'a>) -> bool,
+    ) -> bool {
+        if range.start > range.end || range.end > self.expected_len() {
             return false;
         }
-        let mut pos = range.start;
-        let mut i = self.first_ending_after(pos);
-        // The growth of the hunks before `i`, once it is needed.
+        let i = self.first_ending_after(range.start);
         let mut grown: Option<isize> = None;
+        let start_ok = match self.hunks.get(i) {
+            Some(h) if h.cur_bytes.start <= range.start => self.meta[i]
+                .new_text
+                .is_char_boundary(range.start - h.cur_bytes.start),
+            _ => {
+                let g = self.growth_before(i);
+                grown = Some(g);
+                self.baseline.is_char_boundary(offset(range.start, -g))
+            }
+        };
+        if !start_ok {
+            return false;
+        }
+        if range.start == range.end {
+            return true;
+        }
+        let end_ok = if let Some(g) = grown
+            && self
+                .hunks
+                .get(i)
+                .is_none_or(|h| range.end < h.cur_bytes.start)
+        {
+            self.baseline.is_char_boundary(offset(range.end, -g))
+        } else if let Some(h) = self.hunks.get(i)
+            && h.cur_bytes.start <= range.end
+            && range.end <= h.cur_bytes.end
+        {
+            self.meta[i]
+                .new_text
+                .is_char_boundary(range.end - h.cur_bytes.start)
+        } else {
+            self.is_char_boundary(range.end)
+        };
+        if !end_ok {
+            return false;
+        }
+        self.walk_current_pieces(range, i, grown, piece)
+    }
+
+    fn walk_current_pieces<'a>(
+        &'a self,
+        range: &Range<usize>,
+        mut i: usize,
+        mut grown: Option<isize>,
+        mut piece: impl FnMut(CurrentPiece<'a>) -> bool,
+    ) -> bool {
+        let mut pos = range.start;
         while pos < range.end {
             match self.hunks.get(i) {
                 Some(h) if h.cur_bytes.start <= pos => {
                     let end = range.end.min(h.cur_bytes.end);
                     let s = h.cur_bytes.start;
-                    if !piece(&self.meta[i].new_text[pos - s..end - s]) {
+                    if !piece(CurrentPiece::Hunk(&self.meta[i].new_text[pos - s..end - s])) {
                         return false;
                     }
                     pos = end;
@@ -247,10 +342,10 @@ impl FileReview {
                     let end = next.map_or(range.end, |h| h.cur_bytes.start.min(range.end));
                     let g = *grown.get_or_insert_with(|| self.growth_before(i));
                     let at = offset(pos, -g);
-                    match self.baseline.get(at..at + (end - pos)) {
-                        Some(gap) if piece(gap) => pos = end,
-                        _ => return false,
+                    if !piece(CurrentPiece::Base(at..at + (end - pos))) {
+                        return false;
                     }
+                    pos = end;
                 }
             }
         }
@@ -264,7 +359,6 @@ impl FileReview {
     /// texts), so a run of edits landing next to each other, like a replace_all, does not rescan
     /// the file for each of them.
     pub(super) fn gap_lines(&self, i: usize, at: usize) -> (u32, u32) {
-        let bytes = self.baseline.as_bytes();
         let (cur, base, from) = match i.checked_sub(1) {
             Some(k) => {
                 let h = &self.hunks[k];
@@ -281,13 +375,13 @@ impl FileReview {
         if let Some(next) = self.hunks.get(i)
             && next.base_bytes.start - at < at - from
         {
-            let n = to_u32(count_newlines(&bytes[at..next.base_bytes.start]));
+            let n = to_u32(self.baseline.count_newlines(at..next.base_bytes.start));
             return (
                 next.cur_lines.start.saturating_sub(n),
                 next.base_lines.start.saturating_sub(n),
             );
         }
-        let n = to_u32(count_newlines(&bytes[from..at]));
+        let n = to_u32(self.baseline.count_newlines(from..at));
         (cur.saturating_add(n), base.saturating_add(n))
     }
 
@@ -401,12 +495,12 @@ impl FileReview {
         let mut cur = String::with_capacity(end - start + text.len());
         let mut pos = base_start;
         for (h, m) in self.hunks[i..j].iter().zip(&self.meta[i..j]) {
-            cur.push_str(&self.baseline[pos..h.base_bytes.start]);
+            self.baseline.push_range(pos..h.base_bytes.start, &mut cur);
             cur.push_str(&m.new_text);
             pos = h.base_bytes.end;
         }
-        cur.push_str(&self.baseline[pos..base_end]);
-        let mut old = self.baseline[base_start..base_end].to_owned();
+        self.baseline.push_range(pos..base_end, &mut cur);
+        let mut old = self.baseline.range_to_string(base_start..base_end);
         let (at, base_at) = (a - start, base - base_start);
         if cur.get(at..at + n).is_none() || cur.get(at..at + n) != old.get(base_at..base_at + n) {
             return false;
@@ -469,12 +563,12 @@ impl FileReview {
 
     /// Replaces `[a, b)` of the current text, which is `[at, at + b - a)` of the baseline in the
     /// gap before `hunks[i]`, by `text` in both texts.
-    fn fold_at(&mut self, i: usize, at: usize, a: usize, b: usize, text: &str) -> bool {
-        let Some(removed) = self.baseline.get(at..at + (b - a)) else {
+    pub(super) fn fold_at(&mut self, i: usize, at: usize, a: usize, b: usize, text: &str) -> bool {
+        let Some(removed_lines) = self.baseline.try_count_newlines(at..at + (b - a)) else {
             debug_assert!(false, "edit {a}..{b} does not map into the baseline");
             return false;
         };
-        let lines = i64::from(newlines(text)) - i64::from(newlines(removed));
+        let lines = i64::from(newlines(text)) - i64::from(to_u32(removed_lines));
         self.baseline.replace_range(at..at + (b - a), text);
         let delta = signed(text.len()) - signed(b - a);
         for h in &mut self.hunks[i..] {
@@ -750,8 +844,8 @@ impl FileReview {
                 .filter(|_| is_both);
             // There, if the baseline holds the piece there; else where both texts hold it.
             let held = |base: &usize| {
-                let piece = self.current_text(&(x..y));
-                piece.is_some() && self.baseline.get(*base..*base + (y - x)) == piece.as_deref()
+                self.current_text(&(x..y))
+                    .is_some_and(|piece| self.baseline.range_eq(*base..*base + (y - x), &piece))
             };
             let base = base
                 .filter(held)
@@ -877,18 +971,18 @@ impl FileReview {
         let mut cur = String::with_capacity(end - start + text.len());
         let mut pos = base_start;
         for (h, m) in touched.iter().zip(&self.meta[i..j]) {
-            cur.push_str(&self.baseline[pos..h.base_bytes.start]);
+            self.baseline.push_range(pos..h.base_bytes.start, &mut cur);
             cur.push_str(&m.new_text);
             pos = h.base_bytes.end;
         }
-        cur.push_str(&self.baseline[pos..base_end]);
+        self.baseline.push_range(pos..base_end, &mut cur);
         debug_assert_eq!(cur.len(), end - start);
 
         let removed = cur[a - start..b - start].to_owned();
         let lines = i64::from(newlines(text)) - i64::from(newlines(&removed));
         let delta = signed(text.len()) - signed(b - a);
         cur.replace_range(a - start..b - start, text);
-        let old_text = self.baseline[base_start..base_end].to_owned();
+        let old_text = self.baseline.range_to_string(base_start..base_end);
 
         let user_touched = touched.iter().any(|h| h.user_touched);
         let (id, meta) = if i < j {

@@ -63,15 +63,7 @@ windows-sys = { workspace = true, features = [
 
 # GTK integration tests run on the main thread with their own `main` (ARCHITECTURE §10.1).
 [[test]]
-name = "gtk_document"
-harness = false
-
-[[test]]
 name = "gtk_vim"
-harness = false
-
-[[test]]
-name = "gtk_app"
 harness = false
 
 [[test]]
@@ -90,32 +82,6 @@ harness = false
 name = "gtk_review"
 harness = false
 
-[[test]]
-name = "gtk_regress_d"
-harness = false
-
-[[test]]
-name = "gtk_regress_a"
-harness = false
-
-[[test]]
-name = "gtk_regress_b"
-harness = false
-
-[[test]]
-name = "gtk_regress_c"
-harness = false
-
-# M2 (WP2.0): scanner line states, shell hooks
-[[test]]
-name = "gtk_line_states"
-harness = false
-
-[[test]]
-name = "gtk_shell_m2"
-harness = false
-
-# M2 work packages (placeholders created by WP2.0; each WP fills its file)
 [[test]]
 name = "gtk_agent_tools"
 harness = false
@@ -141,67 +107,11 @@ name = "gtk_completion"
 harness = false
 
 [[test]]
-name = "gtk_autosnippets"
-harness = false
-
-[[test]]
-name = "gtk_typing"
-harness = false
-
-[[test]]
-name = "gtk_spell"
-harness = false
-
-[[test]]
-name = "gtk_keys"
-harness = false
-
-[[test]]
-name = "gtk_e2e_agent"
-harness = false
-
-# Second review round, area F (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_f"
-harness = false
-
-# Second review round, area E2 (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_e2"
-harness = false
-
-# Second review round, area B (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_b"
-harness = false
-
-# Second review round, area C (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_c"
-harness = false
-
-# Second review round, area E1 (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_e1"
-harness = false
-
-# Second review round, area D (regression tests that fail until fixed)
-[[test]]
-name = "gtk_regress2_d"
-harness = false
-
-# M3 (WP3.0): the shell hooks
-[[test]]
 name = "gtk_shell_m3"
 harness = false
 
-# M3 work packages (placeholders created by WP3.0; each WP fills its file)
 [[test]]
 name = "gtk_outline"
-harness = false
-
-[[test]]
-name = "gtk_goto"
 harness = false
 
 [[test]]
@@ -213,15 +123,7 @@ name = "gtk_math_preview"
 harness = false
 
 [[test]]
-name = "gtk_pdf_m3"
-harness = false
-
-[[test]]
 name = "gtk_palette"
-harness = false
-
-[[test]]
-name = "gtk_prefs"
 harness = false
 
 [[test]]
@@ -237,10 +139,6 @@ name = "gtk_session"
 harness = false
 
 [[test]]
-name = "gtk_git_gutter"
-harness = false
-
-[[test]]
 name = "gtk_pairs"
 harness = false
 
@@ -250,12 +148,4 @@ harness = false
 
 [[test]]
 name = "gtk_envtools"
-harness = false
-
-[[test]]
-name = "gtk_improve_editor"
-harness = false
-
-[[test]]
-name = "gtk_qol_improvements"
 harness = false

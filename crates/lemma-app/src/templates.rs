@@ -2,8 +2,8 @@
 //!
 //! - **Templates:** `win.new-from-template` ("New from Template…" in the main menu's file
 //!   section and the command palette) opens a dialog listing [`TEMPLATES`] (amsart, article,
-//!   beamer, a thesis as a book with chapters, and a minimal document; their files are
-//!   `data/templates/<id>/`, compiled in). Create writes the template's files into the chosen
+//!   beamer, a thesis as a book with chapters, lecture notes, and a minimal document; their files
+//!   are `data/templates/<id>/`, compiled in). Create writes the template's files into the chosen
 //!   folder, all or nothing: when any of them exists already nothing is written and the dialog
 //!   says which, and a write that fails part of the way takes back the files and the folders it
 //!   made (never what was there before). Then `main.tex` opens: in this window when it lies in
@@ -117,6 +117,12 @@ pub const TEMPLATES: &[Template] = &[
             file!("thesis", "chapters/preliminaries.tex"),
             file!("thesis", "references.bib"),
         ],
+    },
+    Template {
+        id: "notes",
+        title: "Lecture Notes",
+        description: "article with lecture sections, theorem and exercise environments, and cleveref",
+        files: &[file!("notes", "main.tex")],
     },
     Template {
         id: "minimal",
@@ -256,11 +262,18 @@ pub struct TemplateDialog {
     pub dialog: adw::Dialog,
     checks: Vec<gtk::CheckButton>,
     selected: Cell<usize>,
+    files_preview: gtk::Label,
     folder: RefCell<Option<PathBuf>>,
     folder_row: adw::ActionRow,
     pub create_button: gtk::Button,
+    busy_spinner: adw::Spinner,
     error: gtk::Label,
     busy: Cell<bool>,
+}
+
+fn files_preview_text(template: &Template) -> String {
+    let names: Vec<&str> = template.files.iter().map(|(name, _)| *name).collect();
+    format!("Creates {}", names.join(", "))
 }
 
 thread_local! {
@@ -310,10 +323,29 @@ impl TemplateDialog {
             templates.add(&row);
             checks.push(check);
         }
+        let files_preview = gtk::Label::builder()
+            .label(files_preview_text(&TEMPLATES[0]))
+            .xalign(0.0)
+            .wrap(true)
+            .margin_start(6)
+            .margin_end(6)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        let template_section = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        template_section.append(&templates);
+        template_section.append(&files_preview);
+
         let choose = gtk::Button::builder()
             .label("_Choose…")
             .use_underline(true)
             .valign(gtk::Align::Center)
+            .build();
+        let folder_icon = gtk::Image::builder()
+            .icon_name("folder-symbolic")
+            .css_classes(["dim-label"])
             .build();
         let folder_row = adw::ActionRow::builder()
             .title("Folder")
@@ -322,6 +354,7 @@ impl TemplateDialog {
             .use_markup(false)
             .activatable_widget(&choose)
             .build();
+        folder_row.add_prefix(&folder_icon);
         folder_row.add_suffix(&choose);
         let location = adw::PreferencesGroup::builder()
             .title("Location")
@@ -338,11 +371,11 @@ impl TemplateDialog {
             .orientation(gtk::Orientation::Vertical)
             .spacing(18)
             .margin_top(12)
-            .margin_bottom(18)
+            .margin_bottom(24)
             .margin_start(18)
             .margin_end(18)
             .build();
-        page.append(&templates);
+        page.append(&template_section);
         page.append(&location);
         page.append(&error);
         let scrolled = gtk::ScrolledWindow::builder()
@@ -356,14 +389,20 @@ impl TemplateDialog {
             .sensitive(false)
             .css_classes(["suggested-action"])
             .build();
+        let busy_spinner = adw::Spinner::builder()
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .build();
         let header = adw::HeaderBar::new();
         header.pack_end(&create_button);
+        header.pack_end(&busy_spinner);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&scrolled));
         let dialog = adw::Dialog::builder()
             .title("New Document from Template")
             .content_width(480)
+            .content_height(660)
             .child(&toolbar)
             .default_widget(&create_button)
             .build();
@@ -372,9 +411,11 @@ impl TemplateDialog {
             dialog,
             checks,
             selected: Cell::new(0),
+            files_preview,
             folder: RefCell::new(None),
             folder_row,
             create_button,
+            busy_spinner,
             error,
             busy: Cell::new(false),
         });
@@ -385,6 +426,8 @@ impl TemplateDialog {
                     && check.is_active()
                 {
                     this.selected.set(i);
+                    this.files_preview
+                        .set_label(&files_preview_text(&TEMPLATES[i]));
                     this.show_error(None);
                 }
             });
@@ -477,6 +520,7 @@ impl TemplateDialog {
             return;
         }
         self.create_button.set_sensitive(false);
+        self.busy_spinner.set_visible(true);
         let this = self.clone();
         let template = self.selected();
         glib::spawn_future_local(async move {
@@ -484,7 +528,9 @@ impl TemplateDialog {
                 .await
                 .unwrap_or_else(|_| Err("Creating the files failed".into()));
             this.busy.set(false);
-            this.create_button.set_sensitive(true);
+            this.busy_spinner.set_visible(false);
+            this.create_button
+                .set_sensitive(this.folder.borrow().is_some());
             let Some(state) = this.state.upgrade() else {
                 return;
             };
@@ -501,6 +547,13 @@ impl TemplateDialog {
                             }
                             Err(e) => state.toast(&e),
                         }
+                    }
+                    if state.workspace.is_empty()
+                        && !state.is_root_pinned()
+                        && let Some(dir) = main.parent()
+                        && let Ok(root) = lemma_core::ProjectRoot::new(dir)
+                    {
+                        state.switch_project_root(root);
                     }
                     if let Err(e) = state.open_file(&main).await {
                         state.toast(&e);
@@ -551,6 +604,10 @@ pub struct ProjectFacts {
     pub macros: Vec<PathBuf>,
     /// True when the main document's preamble defines macros itself.
     pub preamble_macros: bool,
+    /// Theorem-like environment names defined with `\newtheorem` (in source order, deduplicated).
+    pub theorems: Vec<String>,
+    /// Whether the project loads `cleveref` (`\cref` / `\Cref`).
+    pub cleveref: bool,
     /// The document language (babel's main language or polyglossia's default), in English.
     pub language: Option<String>,
 }
@@ -638,6 +695,8 @@ pub fn infer_from(
         facts.bibliography = Some("BibTeX".into());
         facts.bibliography_style = argument_of(&joined, "\\bibliographystyle");
     }
+    facts.theorems = newtheorem_names(&joined);
+    facts.cleveref = uses_package(&joined, "cleveref");
     facts.macros = texts
         .iter()
         .zip(&all)
@@ -707,6 +766,67 @@ fn usepackage_options(text: &str, package: &str) -> Vec<String> {
                     .map(|o| o.trim().to_owned())
                     .filter(|o| !o.is_empty()),
             );
+        }
+    }
+    out
+}
+
+/// True when `text` loads `package` via `\usepackage` or `\RequirePackage`.
+fn uses_package(text: &str, package: &str) -> bool {
+    for cmd in ["\\usepackage", "\\RequirePackage"] {
+        let mut rest = text;
+        while let Some(at) = rest.find(cmd) {
+            rest = &rest[at + cmd.len()..];
+            if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            let s = rest.trim_start();
+            let after = match s.strip_prefix('[') {
+                Some(s) => match s.find(']') {
+                    Some(end) => &s[end + 1..],
+                    None => continue,
+                },
+                None => s,
+            };
+            let Some(after) = after.trim_start().strip_prefix('{') else {
+                continue;
+            };
+            let Some(end) = after.find('}') else {
+                continue;
+            };
+            if after[..end].split(',').any(|p| p.trim() == package) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Environment names declared with `\newtheorem{name}` or `\newtheorem*{name}`, in order,
+/// deduplicated.
+fn newtheorem_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\\newtheorem") {
+        rest = &rest[at + "\\newtheorem".len()..];
+        // Ignore `\newtheoremstyle`, `\newtheoremspec`, etc.
+        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let s = rest.trim_start();
+        let s = s.strip_prefix('*').map(str::trim_start).unwrap_or(s);
+        let Some(after) = s.strip_prefix('{') else {
+            continue;
+        };
+        let Some(end) = after.find('}') else {
+            continue;
+        };
+        let name = after[..end].trim();
+        if !name.is_empty()
+            && !name.contains('\\')
+            && !out.iter().any(|existing: &String| existing == name)
+        {
+            out.push(name.to_owned());
         }
     }
     out
@@ -855,6 +975,27 @@ pub fn instructions_text(facts: &ProjectFacts) -> String {
             places.join(" and ")
         ));
     }
+    if !facts.theorems.is_empty() || facts.cleveref {
+        out.push_str("\n## Theorems and references\n\n");
+        if !facts.theorems.is_empty() {
+            let envs = facts
+                .theorems
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "- Theorem environments: {envs}. Use these environments rather than defining \
+                 ad-hoc ones.\n"
+            ));
+        }
+        if facts.cleveref {
+            out.push_str(
+                "- Cross-references use `cleveref`: prefer `\\cref{...}` (and `\\Cref{...}` at \
+                 the start of a sentence) over manual prefixes like `Theorem~\\ref{...}`.\n",
+            );
+        }
+    }
     out.push_str("\n## Language\n\n");
     match &facts.language {
         Some(language) => out.push_str(&format!(
@@ -909,7 +1050,17 @@ mod tests {
             assert!(main.contains("\\end{document}"), "{}", t.id);
         }
         let ids: Vec<&str> = TEMPLATES.iter().map(|t| t.id).collect();
-        assert_eq!(ids, ["amsart", "article", "beamer", "thesis", "minimal"]);
+        assert_eq!(
+            ids,
+            ["amsart", "article", "beamer", "thesis", "notes", "minimal"]
+        );
+        let amsart = template("amsart").unwrap().files[0].1;
+        let hyperref_pos = amsart.find("{hyperref}").expect("amsart loads hyperref");
+        let cleveref_pos = amsart.find("{cleveref}").expect("amsart loads cleveref");
+        assert!(
+            hyperref_pos < cleveref_pos,
+            "amsart must load hyperref before cleveref"
+        );
         assert!(
             template("thesis")
                 .unwrap()
@@ -918,6 +1069,9 @@ mod tests {
                 .any(|(f, _)| f.starts_with("chapters/"))
         );
         assert!(template("thesis").unwrap().files[0].1.contains("{book}"));
+        let notes = template("notes").unwrap().files[0].1;
+        assert!(notes.contains("\\lecture"));
+        assert!(notes.find("{hyperref}").unwrap() < notes.find("{cleveref}").unwrap());
     }
 
     /// A create that fails part of the way takes back the files and the directories it made,
@@ -1029,5 +1183,38 @@ mod tests {
             assert!(text.contains(name), "{name} in\n{text}");
         }
         assert!(!text.contains('\\'), "{text}");
+    }
+
+    #[test]
+    fn theorems_and_cleveref_inferred_for_instructions() {
+        let tex = r"\documentclass[11pt]{amsart}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalize]{cleveref}
+\newtheoremstyle{plain}{3pt}{3pt}{}{}{\bfseries}{.}{.5em}{}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem*{claim}{Claim}
+\newtheorem{theorem}{Duplicate}
+% \newtheorem{commented}{Commented}
+\begin{document}
+\end{document}
+";
+        let facts = infer_from(
+            Path::new("/tmp"),
+            &[(PathBuf::from("main.tex"), tex.to_owned())],
+            ProjectFacts::default(),
+        );
+        assert_eq!(facts.theorems, ["theorem", "lemma", "claim"]);
+        assert!(facts.cleveref);
+        assert!(uses_package(
+            "\\RequirePackage{amsmath, cleveref}",
+            "cleveref"
+        ));
+        assert!(!uses_package("\\usepackage{amsmath}", "cleveref"));
+
+        let text = instructions_text(&facts);
+        assert!(text.contains("## Theorems and references"), "{text}");
+        assert!(text.contains("`theorem`, `lemma`, `claim`"), "{text}");
+        assert!(text.contains("`\\cref{...}`"), "{text}");
     }
 }

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The action that lists the unused labels and entries.
-pub const UNUSED_ACTION: &str = "unused-labels";
+const UNUSED_ACTION: &str = "unused-labels";
 
 /// The labels state of the Problems page of one window.
 #[derive(Default)]

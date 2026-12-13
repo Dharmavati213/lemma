@@ -93,17 +93,13 @@ fn clean_title(title: &str) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// One label per page of `doc`: the PDF's page label, else the 1-based page number.
-pub(crate) fn page_labels(doc: &poppler::Document) -> Vec<String> {
-    (0..doc.n_pages())
-        .map(|i| {
-            doc.page(i)
-                .and_then(|p| p.label())
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| (i + 1).to_string())
-        })
-        .collect()
+/// The label of the 0-based page `i` of `doc`: the PDF's page label, else the 1-based page number.
+pub(crate) fn page_label(doc: &poppler::Document, i: i32) -> String {
+    doc.page(i)
+        .and_then(|p| p.label())
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| (i + 1).to_string())
 }
 
 #[cfg(test)]

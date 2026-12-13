@@ -55,8 +55,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The timeout of a render with the format (ARCHITECTURE §5: 2 s).
@@ -231,21 +231,32 @@ pub fn project_key(root: Option<&Path>) -> String {
 }
 
 /// Renders going on, in every [`Previewer`] of the process (see [`stop_all`]).
-static RENDERING: AtomicUsize = AtomicUsize::new(0);
+static RENDERING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Counts a render in [`RENDERING`] while it lives.
 struct Rendering;
 
 impl Rendering {
     fn enter() -> Self {
-        RENDERING.fetch_add(1, Ordering::SeqCst);
+        let mut count = RENDERING
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count += 1;
         Rendering
     }
 }
 
 impl Drop for Rendering {
     fn drop(&mut self) {
-        RENDERING.fetch_sub(1, Ordering::SeqCst);
+        let mut count = RENDERING
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            RENDERING.1.notify_all();
+        }
     }
 }
 
@@ -257,16 +268,25 @@ impl Drop for Rendering {
 /// in the cache directory any more; true when they did.
 pub fn stop_all(wait: Duration) -> bool {
     run::stop_all();
-    // A render counted after this load sees the stop (both sequentially consistent), and
-    // returns before it touches the disk.
-    let deadline = Instant::now() + wait;
-    while RENDERING.load(Ordering::SeqCst) > 0 {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    // A render that locks `RENDERING` after this lock sees `run::stopped()` and returns
+    // before it touches the disk.
+    let guard = RENDERING
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let had_active = *guard > 0;
+    let (count, _) = RENDERING
+        .1
+        .wait_timeout_while(guard, wait, |count| *count > 0)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let done = *count == 0;
+    drop(count);
+    if had_active && done {
+        // `Rendering::drop` notifies just before `Previewer::render` finishes returning its
+        // `Outcome`; give the thread a brief moment to complete its return frame.
+        std::thread::sleep(Duration::from_millis(2).min(wait));
     }
-    true
+    done
 }
 
 /// Renders formulas (see the crate docs). Cheap to create; holds no process or file open.
@@ -635,7 +655,7 @@ impl Previewer {
             // must not call the format current, so the next preview builds it again.
             let now = SystemTime::now();
             for dep in &mut deps {
-                if saved_between(dep.mtime, started, now) {
+                if lemma_build::preamble::saved_between(dep.mtime, started, now) {
                     dep.mtime = 0;
                 }
             }
@@ -786,25 +806,6 @@ impl Dep {
     fn is_current(&self) -> bool {
         Dep::of(&self.path).is_some_and(|now| now == *self)
     }
-}
-
-/// Whether a modification time (in ns, as [`mtime_ns`]) is a save from `from` until `to`. A
-/// whole second may be one up to two seconds later (FAT and HFS+ keep no fractions). A save in
-/// the first milliseconds may have a time just before `from` (the kernel's clock for file times
-/// is coarse) but TeX, which takes longer to start, read it. A time after `to` is a clock that
-/// differs, not a save.
-fn saved_between(mtime: u128, from: SystemTime, to: SystemTime) -> bool {
-    const SECOND: u128 = Duration::from_secs(1).as_nanos();
-    let nanos = |t: SystemTime| {
-        t.duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    };
-    let coarse = if mtime.is_multiple_of(SECOND) {
-        2 * SECOND
-    } else {
-        0
-    };
-    (nanos(from).saturating_sub(coarse)..=nanos(to)).contains(&mtime)
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> u128 {

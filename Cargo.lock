@@ -1258,6 +1258,7 @@ dependencies = [
 name = "lemma-core"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "proptest",
  "serde",
  "tempfile",
@@ -1286,7 +1287,6 @@ dependencies = [
  "glib",
  "lemma-core",
  "lemma-synctex",
- "libc",
  "poppler-rs",
  "proptest",
  "tracing",

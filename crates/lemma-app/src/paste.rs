@@ -288,6 +288,7 @@ async fn ask_name(state: &Rc<WindowState>, figures: &Path) -> Option<String> {
         .text(&default)
         .activates_default(true)
         .build();
+    entry.update_property(&[gtk::accessible::Property::Label("Figure file name")]);
     let error = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -410,8 +411,7 @@ pub fn known_path_base(state: &WindowState, doc: &DocRef) -> Option<PathBuf> {
         let index = state.workspace.index.borrow();
         match index.files.get(&path) {
             Some(file) => file.magic.subfiles_parent.is_some(),
-            None => doc
-                .with_text(lemma_syntax::parse_magic)
+            None => crate::editor::math_preview::parse_doc_magic(doc)
                 .subfiles_parent
                 .is_some(),
         }
@@ -499,16 +499,7 @@ pub fn uses_biblatex(text: &str) -> bool {
 
 /// `line` up to its first unescaped `%`.
 pub(crate) fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'%' => return &line[..i],
-            _ => i += 1,
-        }
-    }
-    line
+    lemma_core::strip_comment(line)
 }
 
 /// Inserts the commands for `files` into `editor` at byte `offset`, one per line, as one undo
@@ -530,10 +521,7 @@ pub fn drop_files(
     let mut skipped = Vec::new();
     let mut refused = Vec::new();
     for file in files {
-        let name = file.file_name().map_or_else(
-            || file.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        let name = crate::fsutil::display_name(file);
         match drop_command(&base, &resolved_dir(file), biblatex) {
             Some(line) => lines.push(line),
             None if drop_kind(file).is_some() => refused.push(name),

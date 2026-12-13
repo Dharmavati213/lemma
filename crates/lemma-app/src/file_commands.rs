@@ -119,11 +119,16 @@ fn display(state: &WindowState, path: &Path) -> String {
 /// `win.new-file` (Ctrl+N): asks for the new file's name and folder, then opens it
 /// ([`new_file`]).
 pub fn new_file_dialog(state: &Rc<WindowState>) {
+    new_file_in_folder(state, active_folder(state));
+}
+
+/// Like [`new_file_dialog`], starting the save dialog in `folder`.
+pub fn new_file_in_folder(state: &Rc<WindowState>, folder: PathBuf) {
     let state = state.clone();
     glib::spawn_future_local(async move {
         let question = SaveDialog {
             title: "New File",
-            folder: active_folder(&state),
+            folder,
             name: NEW_FILE_NAME.to_owned(),
         };
         let Some(path) = ask(&state, question, "_Create").await else {
@@ -132,15 +137,14 @@ pub fn new_file_dialog(state: &Rc<WindowState>) {
         if !state.opens_inside_root(&path) {
             let normalized = normalize(&path);
             let current_root = state.workspace.root().path().to_path_buf();
-            let detected = crate::workspace::detect_project_root(&normalized)
+            let detected = crate::workspace::detect_project_root_async(normalized.clone())
+                .await
                 .or_else(|| normalized.parent().map(Path::to_path_buf));
             let is_ancestor = detected
                 .as_ref()
                 .is_some_and(|dir| current_root.starts_with(dir));
             if !is_ancestor && !state.scripted && crate::templates::launch(&normalized).is_ok() {
-                let name = normalized
-                    .file_name()
-                    .map_or_else(|| normalized.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let name = crate::fsutil::display_name(&normalized);
                 state.toast(&format!("Creating “{name}” in a new window"));
                 return;
             }
@@ -344,7 +348,8 @@ pub async fn save_as(
     state.replace_tab(editor, &new);
     if !target.starts_with(state.workspace.root().path()) {
         let current_root = state.workspace.root().path().to_path_buf();
-        let detected = crate::workspace::detect_project_root(&target)
+        let detected = crate::workspace::detect_project_root_async(target.clone())
+            .await
             .or_else(|| target.parent().map(Path::to_path_buf));
         if let Some(dir) = detected
             && (current_root.starts_with(&dir)

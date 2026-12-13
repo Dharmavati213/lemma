@@ -266,17 +266,12 @@ impl Segments {
             let (lo, hi) = self.free_around(&range);
             let left_ctx = {
                 // On a char boundary: of the text before the hull, or of the hull after the edit.
-                let boundary = |x: usize| {
-                    if x < hull.start {
-                        ctx.is_char_boundary(at(x))
-                    } else {
-                        after.is_char_boundary(x - start)
-                    }
+                let raw_from = ctx_start.max(range.start.saturating_sub(MAX_SLIDE)).max(lo);
+                let from = if raw_from < hull.start {
+                    ctx_start + ctx.ceil_char_boundary(at(raw_from))
+                } else {
+                    start + after.ceil_char_boundary(raw_from - start)
                 };
-                let mut from = ctx_start.max(range.start.saturating_sub(MAX_SLIDE)).max(lo);
-                while !boundary(from) {
-                    from += 1;
-                }
                 let mut s = String::new();
                 if from < hull.start {
                     s.push_str(&ctx[at(from)..at(hull.start)]);
@@ -293,11 +288,7 @@ impl Segments {
                 }
                 // In the text after the edit, `s` starts at `range.end`.
                 let limit = hi.saturating_sub(range.end).min(MAX_SLIDE).min(s.len());
-                let mut end = limit;
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                s.truncate(end);
+                s.truncate(s.floor_char_boundary(limit));
                 s
             };
             let window = if cur.is_empty() {
@@ -315,14 +306,10 @@ impl Segments {
                     right_ctx.as_bytes(),
                 )
             };
-            let mut left = range.start - window.start;
-            while !left_ctx.is_char_boundary(left_ctx.len() - left) {
-                left -= 1;
-            }
-            let mut right = window.end - range.end;
-            while !right_ctx.is_char_boundary(right) {
-                right -= 1;
-            }
+            let left_from =
+                left_ctx.ceil_char_boundary(left_ctx.len() - (range.start - window.start));
+            let left = left_ctx.len() - left_from;
+            let right = right_ctx.floor_char_boundary(window.end - range.end);
             old = [
                 &left_ctx[left_ctx.len() - left..],
                 old.as_str(),

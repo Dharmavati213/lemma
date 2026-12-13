@@ -147,19 +147,16 @@ pub(crate) fn packages() -> Vec<&'static str> {
 }
 
 /// Whether `name` is a static (core) table.
+#[cfg(test)]
 pub(crate) fn is_static(name: &str) -> bool {
     PACKAGES.binary_search_by(|p| p.name.cmp(name)).is_ok()
 }
 
 /// The packages decompressed so far in this process, in order.
-pub(crate) fn decompressed() -> Vec<&'static str> {
+#[cfg(test)]
+fn decompressed() -> Vec<&'static str> {
     let decoded = DECODED.lock().unwrap_or_else(|e| e.into_inner());
     decoded.iter().map(|p| p.name).collect()
-}
-
-/// The size of the packed tables (`packages.zst`) in bytes.
-pub(crate) fn packed_size() -> usize {
-    PACKED_BYTES.len()
 }
 
 /// Decompresses and parses one packed package (the format of xtask's `encode`). The text is
@@ -444,5 +441,16 @@ mod tests {
         );
         assert_eq!(common_command("align").bonus, 0);
         assert!(common_command("mathbb").rank < common_command("sum").rank);
+    }
+
+    #[test]
+    fn packed_tables_fit_binary_budget() {
+        const PACKED_BUDGET: usize = 3 << 20;
+        assert!(!PACKED_BYTES.is_empty());
+        assert!(
+            PACKED_BYTES.len() <= PACKED_BUDGET,
+            "{} bytes",
+            PACKED_BYTES.len()
+        );
     }
 }

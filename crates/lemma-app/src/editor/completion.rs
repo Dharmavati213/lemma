@@ -88,7 +88,7 @@
 //! `WindowState::snippets()` (reloads apply at once).
 
 use super::snippets::{self, Driver};
-use super::{Editor, TexView, VimMode, keys, spell};
+use super::{Editor, TexView, VimMode, ends_with_unescaped_backslash, keys, spell};
 use crate::document::{DocRef, Document, ObserverId};
 use crate::hooks::HookId;
 use crate::labels::scan::{self, bibliographies};
@@ -136,17 +136,27 @@ const WALK_MAX_DIRS: usize = 400;
 const MAX_NAMED_DIRS: usize = 8;
 /// Longest detail shown next to a proposal (the full text is in the comment row).
 const DETAIL_CHARS: usize = 48;
+/// Longest snippet/macro preview shown in the comment row.
+const COMMENT_PREVIEW_CHARS: usize = 96;
 
 // ───────────── Proposals and the provider (GObjects) ─────────────
 
 mod imp {
     use super::*;
 
-    #[derive(Default)]
     pub struct Proposal {
         pub item: RefCell<Option<Item>>,
-        /// The text being completed when the proposal was made (for highlighting).
-        pub needle: RefCell<String>,
+        /// The casefolded text being completed when the proposal was made (for highlighting).
+        pub needle: RefCell<Rc<str>>,
+    }
+
+    impl Default for Proposal {
+        fn default() -> Self {
+            Self {
+                item: RefCell::new(None),
+                needle: RefCell::new(Rc::from("")),
+            }
+        }
     }
 
     #[glib::object_subclass]
@@ -252,29 +262,32 @@ mod imp {
             };
             match cell.column() {
                 sourceview5::CompletionColumn::Icon => cell.set_icon_name(icon_name(item.kind)),
-                sourceview5::CompletionColumn::Before => {
-                    let glyph = item.glyph.map(String::from);
-                    cell.set_text(glyph.as_deref());
-                }
+                sourceview5::CompletionColumn::Before => match item.glyph {
+                    Some(ch) => cell.set_markup(&glyph_markup(ch)),
+                    None => cell.set_text(None),
+                },
                 sourceview5::CompletionColumn::TypedText => {
-                    let needle = glib::casefold(proposal.imp().needle.borrow().as_str());
-                    match sourceview5::Completion::fuzzy_highlight(&item.label, &needle) {
-                        Some(attrs) if !needle.is_empty() => {
-                            cell.set_text_with_attributes(&item.label, &attrs);
-                        }
-                        _ => cell.set_text(Some(&item.label)),
+                    let needle = proposal.imp().needle.borrow();
+                    if !needle.is_empty()
+                        && let Some(attrs) =
+                            sourceview5::Completion::fuzzy_highlight(&item.label, &needle)
+                    {
+                        cell.set_text_with_attributes(&item.label, &attrs);
+                    } else {
+                        cell.set_text(Some(&item.label));
                     }
                 }
-                sourceview5::CompletionColumn::After => {
-                    let short = item.detail.as_deref().map(|d| shorten(d, DETAIL_CHARS));
-                    cell.set_text(short.as_deref());
+                sourceview5::CompletionColumn::After => match item.detail.as_deref() {
+                    Some(detail) => {
+                        cell.set_markup(&detail_markup(item.kind, detail, DETAIL_CHARS))
+                    }
+                    None => cell.set_text(None),
+                },
+                // The full detail when shortened, otherwise a compact snippet/macro preview.
+                sourceview5::CompletionColumn::Comment => {
+                    let comment = comment_for(item);
+                    cell.set_text(comment.as_deref());
                 }
-                // The whole detail, when the row had to shorten it.
-                sourceview5::CompletionColumn::Comment => cell.set_text(
-                    item.detail
-                        .as_deref()
-                        .filter(|d| d.chars().count() > DETAIL_CHARS),
-                ),
                 _ => cell.set_text(None),
             }
         }
@@ -301,10 +314,10 @@ glib::wrapper! {
 }
 
 impl Proposal {
-    fn new(item: Item, needle: &str) -> Self {
+    fn new(item: Item, needle: Rc<str>) -> Self {
         let proposal: Self = glib::Object::new();
         proposal.imp().item.replace(Some(item));
-        proposal.imp().needle.replace(needle.to_owned());
+        proposal.imp().needle.replace(needle);
         proposal
     }
 
@@ -372,6 +385,146 @@ fn shorten(s: &str, max: usize) -> String {
     out
 }
 
+/// Pango markup for a proposal's Unicode glyph in the `Before` column.
+fn glyph_markup(ch: char) -> String {
+    let mut buf = [0u8; 4];
+    let escaped = glib::markup_escape_text(ch.encode_utf8(&mut buf));
+    format!("<span size=\"115%\" weight=\"semibold\">{escaped}</span>")
+}
+
+/// Pango markup for a proposal's `detail` in the `After` column: splits on `" · "` so primary
+/// signatures, equation/theorem numbers, and theorem titles stay crisp while provenance
+/// (`· amsmath`, `· LaTeX`) and environment names render dimmer.
+fn detail_markup(kind: ItemKind, detail: &str, max: usize) -> String {
+    let short = shorten(detail, max);
+    let dim = |s: &str| {
+        format!(
+            "<span alpha=\"55%\" size=\"smaller\">{}</span>",
+            glib::markup_escape_text(s)
+        )
+    };
+    if kind == ItemKind::Label
+        && let Some((p0, rest)) = short.split_once(" · ")
+    {
+        if let Some((p1, p2)) = rest.split_once(" · ") {
+            // `3.2 · theorem · Main result`: keep number & title crisp, dim env.
+            return format!(
+                "{}{}{}",
+                glib::markup_escape_text(p0),
+                dim(&format!(" · {p1} · ")),
+                glib::markup_escape_text(p2),
+            );
+        }
+        // `(1) · equation` (number + env) vs `theorem · Main result` (env + title).
+        let has_number = p0.starts_with('(') || p0.chars().any(|c| c.is_ascii_digit());
+        return if has_number {
+            format!(
+                "{}{}",
+                glib::markup_escape_text(p0),
+                dim(&format!(" · {rest}")),
+            )
+        } else {
+            format!(
+                "{}{}",
+                dim(&format!("{p0} · ")),
+                glib::markup_escape_text(rest),
+            )
+        };
+    }
+    match short.split_once(" · ") {
+        Some((head, rest)) => format!(
+            "{}{}",
+            glib::markup_escape_text(head),
+            dim(&format!(" · {rest}")),
+        ),
+        None => glib::markup_escape_text(&short).to_string(),
+    }
+}
+
+/// Compact single-line preview of snippet `chunks`, replacing tab stops with `□` (e.g.
+/// `\frac{□}{□}`) and collapsing line breaks and continuation indentation into single spaces.
+fn snippet_preview(chunks: &[Chunk]) -> String {
+    let mut out = String::new();
+    let push_collapsed = |out: &mut String, s: &str| {
+        let mut in_newline = false;
+        for ch in s.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => {
+                    if !out.ends_with(' ') && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    in_newline = true;
+                }
+                ' ' | '\t' if in_newline => {}
+                other => {
+                    in_newline = false;
+                    out.push(other);
+                }
+            }
+        }
+    };
+    let default_for = |stop: u8| -> Option<&str> {
+        chunks.iter().find_map(|c| match c {
+            Chunk::Stop { n, default } if *n == stop && !default.is_empty() => {
+                Some(default.as_str())
+            }
+            _ => None,
+        })
+    };
+    for chunk in chunks {
+        match chunk {
+            Chunk::Text(t) => push_collapsed(&mut out, t),
+            Chunk::Stop { n: 0, default } => {
+                if !default.is_empty() {
+                    push_collapsed(&mut out, default);
+                }
+            }
+            Chunk::Stop { default, .. } => {
+                if default.is_empty() {
+                    out.push('□');
+                } else {
+                    push_collapsed(&mut out, default);
+                }
+            }
+            Chunk::Mirror(n) => match default_for(*n) {
+                Some(default) => push_collapsed(&mut out, default),
+                None => out.push('□'),
+            },
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Text shown in the completion popup's `Comment` row for `item`: the full `detail` when the
+/// `After` column had to shorten it, otherwise a compact snippet expansion preview or user macro
+/// expansion.
+fn comment_for(item: &Item) -> Option<String> {
+    if let Some(detail) = item
+        .detail
+        .as_deref()
+        .filter(|d| d.chars().count() > DETAIL_CHARS)
+    {
+        return Some(detail.to_owned());
+    }
+    match &item.insert {
+        Insert::Snippet(chunks) => {
+            let preview = snippet_preview(chunks);
+            if preview.is_empty() || preview == item.label {
+                None
+            } else {
+                Some(shorten(&preview, COMMENT_PREVIEW_CHARS))
+            }
+        }
+        Insert::Text(_) if item.kind == ItemKind::UserMacro => item
+            .detail
+            .as_deref()
+            .filter(|d| !d.is_empty() && *d != "user macro")
+            .map(|d| shorten(d, COMMENT_PREVIEW_CHARS)),
+        Insert::Text(_) => None,
+    }
+}
+
 // ───────────── What triggers the popup ─────────────
 
 /// Why the popup opens (see the module docs).
@@ -391,11 +544,6 @@ fn completes_argument(kind: ArgKind) -> bool {
         kind,
         ArgKind::Ref | ArgKind::Cite | ArgKind::File | ArgKind::Env | ArgKind::Package
     )
-}
-
-/// Whether `s` ends with a backslash that is not itself escaped.
-fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// Bytes that end an argument item when scanning backwards.
@@ -569,7 +717,10 @@ fn shared_for(state: &Rc<WindowState>) -> Rc<Shared> {
             }
         });
     }
-    shared.feed.dictionary_lists.replace(word_lists(state));
+    shared
+        .feed
+        .dictionary_lists
+        .replace(spell::configured_lists(state));
     shared.load_dictionary();
     shared
 }
@@ -582,7 +733,7 @@ impl Shared {
     fn config_changed(self: &Rc<Self>, state: &Rc<WindowState>, file: ConfigFile) {
         match file {
             ConfigFile::Config => {
-                let lists = word_lists(state);
+                let lists = spell::configured_lists(state);
                 if *self.feed.dictionary_lists.borrow() != lists {
                     self.feed.dictionary_lists.replace(lists);
                     self.load_dictionary();
@@ -618,25 +769,6 @@ fn index_defines(index: &ProjectIndex, name: &str) -> bool {
     })
 }
 
-/// The `spell.word_lists`, `~` expanded.
-fn word_lists(state: &WindowState) -> Vec<PathBuf> {
-    let home = state
-        .paths
-        .as_ref()
-        .map(|p| p.home.clone())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    state
-        .config
-        .spell
-        .word_lists
-        .iter()
-        .map(|p| match &home {
-            Some(home) => lemma_config::expand_tilde(p, home),
-            None => p.clone(),
-        })
-        .collect()
-}
-
 // ───────────── Per editor ─────────────
 
 /// A key press waiting for its character to arrive in the buffer.
@@ -654,6 +786,8 @@ struct Stash {
     needle: String,
     /// One of them is exactly the typed text (accepting it changes nothing).
     exact: bool,
+    /// Plain prose word position (not a command or command argument).
+    is_word: bool,
 }
 
 /// Completion and the snippet driver of one editor.
@@ -879,11 +1013,18 @@ impl Attached {
             || (ctrl && event.keyval == gdk::Key::bracketleft)
             || (ctrl && event.vim && event.keyval == gdk::Key::c);
         if leaves_insert {
+            let popup_was_visible = self.popup_visible();
             self.hide();
             // Vim leaves insert mode: the snippet is done (GtkSourceView's sessions do not
             // survive normal-mode edits such as `dd` inside them).
             if event.vim {
                 self.driver.end_sessions();
+            } else if event.keyval == gdk::Key::Escape
+                && !popup_was_visible
+                && self.driver.is_active()
+            {
+                self.driver.end_sessions();
+                return glib::Propagation::Stop;
             }
             return glib::Propagation::Proceed;
         }
@@ -895,6 +1036,16 @@ impl Attached {
             let back = event.keyval == gdk::Key::ISO_Left_Tab
                 || event.state.contains(gdk::ModifierType::SHIFT_MASK);
             return self.tab(back);
+        }
+        if event.keyval == gdk::Key::BackSpace && modifiers.is_empty() && self.popup_visible() {
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                if let Some(attached) = weak.upgrade() {
+                    attached.after_backspace();
+                }
+                glib::ControlFlow::Break
+            });
+            return glib::Propagation::Proceed;
         }
         let Some(c) = snippets::typed_char(event.keyval, event.state) else {
             return glib::Propagation::Proceed;
@@ -1032,7 +1183,7 @@ impl Attached {
         } else {
             None
         };
-        let Some(stash) = current.or_else(|| self.compute()) else {
+        let Some(stash) = current.or_else(|| self.compute_with(Some(position))) else {
             self.hide();
             return;
         };
@@ -1046,25 +1197,50 @@ impl Attached {
         self.show_stash(stash, select);
     }
 
+    /// Updates popup row selection after Backspace refilters an open popup, in case `exact` (or
+    /// whole-word status) flipped (e.g. `\item` → `\ite` or `\itemx` → `\item`).
+    fn after_backspace(self: &Rc<Self>) {
+        if !self.popup_visible() {
+            return;
+        }
+        let stash = if self.stash_is_current() {
+            self.stash.take()
+        } else {
+            self.compute()
+        };
+        let Some(stash) = stash else {
+            self.hide();
+            return;
+        };
+        if stash.items.is_empty() {
+            self.hide();
+            return;
+        }
+        let select = !stash.exact
+            && !(stash.is_word
+                && self
+                    .shared()
+                    .is_some_and(|shared| self.whole_word(&shared, &stash.needle)));
+        if self.selecting.get() != select {
+            self.show_stash(stash, select);
+        } else {
+            self.stash.replace(Some(stash));
+        }
+    }
+
     /// Whether `word`, typed in text, is already a whole word, so that Enter after it breaks the
     /// line: the spell checker accepts it, or the project uses it. Without spell checking (or a
     /// dictionary, as libspelling then accepts everything) every word is.
     fn whole_word(&self, shared: &Shared, word: &str) -> bool {
+        if shared.words.borrow().contains_word(word) {
+            return true;
+        }
         let checker = self
             .editor
             .upgrade()
             .and_then(|editor| spell::adapter(&editor))
             .and_then(|adapter| adapter.checker());
-        let Some(checker) = checker else {
-            return true;
-        };
-        checker.check_word(word)
-            || shared
-                .words
-                .borrow()
-                .words()
-                .binary_search_by(|w| (**w).cmp(word))
-                .is_ok()
+        checker.is_none_or(|checker| checker.check_word(word))
     }
 
     /// Opens the popup at the cursor when there is something to propose: computes the
@@ -1188,6 +1364,11 @@ impl Attached {
     /// The proposals at the cursor, best first (at most `completion.max_items`); `None` when
     /// nothing can be completed there (a selection, a closed document, no window).
     fn compute(&self) -> Option<Stash> {
+        self.compute_with(None)
+    }
+
+    /// [`Self::compute`], reusing `position` when the caller already computed it for this key.
+    fn compute_with(&self, position: Option<Position>) -> Option<Stash> {
         self.computations.set(self.computations.get() + 1);
         let (view, doc, shared) = (self.view.upgrade()?, self.doc.upgrade()?, self.shared()?);
         let state = shared.state()?;
@@ -1195,10 +1376,15 @@ impl Attached {
         if buffer.has_selection() {
             return None;
         }
-        let position = Position::at_cursor(&doc, &buffer)?;
+        let position = match position {
+            Some(position) => position,
+            None => Position::at_cursor(&doc, &buffer)?,
+        };
         let req = CompletionRequest::new(&position.ctx, &position.line_before);
         let mut items = Vec::new();
-        shared.name_files_for(&state, &doc);
+        if is_file_target(&shared.db.borrow(), &req) {
+            shared.name_files_for(&state, &doc);
+        }
         {
             let words = shared.words.borrow().clone();
             let index = state.workspace.index.borrow();
@@ -1213,7 +1399,8 @@ impl Attached {
         }
         let typed = &position.line_before[req.replace_start()..];
         // After `\end{`, the environment that is open at the cursor comes first.
-        let closing = argument_command(&position.line_before) == Some("end");
+        let arg_cmd = argument_command(&position.line_before);
+        let closing = arg_cmd == Some("end");
         if closing {
             // The text looked back at, in one slice (a GTK call per line cost as much as copying
             // the whole document): `OPEN_ENV_SCAN` characters hold at least as many bytes, and
@@ -1236,12 +1423,16 @@ impl Attached {
                 && items
                     .iter()
                     .any(|i| i.kind == ItemKind::Environment && i.label == typed));
+        let is_word = !req.is_command()
+            && matches!(position.at_cursor, Context::Text | Context::TextInMath)
+            && arg_cmd.is_none();
         Some(Stash {
             version: doc.version(),
             cursor: buffer.iter_at_mark(&buffer.get_insert()).offset(),
             items,
             needle: req.prefix.to_owned(),
             exact,
+            is_word,
         })
     }
 
@@ -1279,11 +1470,16 @@ impl Attached {
             .stash
             .borrow()
             .as_ref()
-            .map(|s| (s.items.clone(), s.needle.clone()))
-            .unwrap_or_default();
+            .map(|s| {
+                (
+                    s.items.clone(),
+                    Rc::<str>::from(glib::casefold(&s.needle).as_str()),
+                )
+            })
+            .unwrap_or_else(|| (Vec::new(), Rc::from("")));
         let objects: Vec<glib::Object> = items
             .into_iter()
-            .map(|item| Proposal::new(item, &needle).upcast())
+            .map(|item| Proposal::new(item, needle.clone()).upcast())
             .collect();
         store.splice(0, store.n_items(), &objects);
         self.model.replace(store.downgrade());
@@ -1312,7 +1508,7 @@ impl Attached {
                     && argument_command(&position.line_before)
                         .is_some_and(|c| c.trim_end_matches('*') == "begin") =>
             {
-                self.accept_environment(&shared, &doc, &position, name, typed);
+                self.accept_environment(&shared, &position, name, typed);
             }
             Insert::Text(name)
                 if item.kind == ItemKind::Environment
@@ -1350,15 +1546,8 @@ impl Attached {
 
     /// An environment chosen after `\begin{`: the whole environment when it is not closed
     /// further on, else just its name (and the closing brace).
-    fn accept_environment(
-        &self,
-        shared: &Shared,
-        doc: &Document,
-        position: &Position,
-        name: &str,
-        typed: &str,
-    ) {
-        let Some(view) = self.view.upgrade() else {
+    fn accept_environment(&self, shared: &Shared, position: &Position, name: &str, typed: &str) {
+        let (Some(view), Some(editor)) = (self.view.upgrade(), self.editor.upgrade()) else {
             return;
         };
         let buffer = view.buffer();
@@ -1367,15 +1556,10 @@ impl Attached {
         // nested environment of the same name, or a commented-out `\end`, is no closing one.
         // A name that live rename links to its `\end` (the user is renaming an environment)
         // is closed by that `\end`, which follows the new name.
-        let linked = self.editor.upgrade().is_some_and(|editor| {
-            super::envtools::linked(&editor)
-                .is_some_and(|l| l.name.start <= position.offset && position.offset <= l.name.end)
-        });
+        let linked = super::envtools::linked(&editor)
+            .is_some_and(|l| l.name.start <= position.offset && position.offset <= l.name.end);
         let closed = linked
-            || doc.with_text(|text| {
-                let from = position.offset.min(text.len());
-                !super::typing::env_unclosed(text, from, name, false)
-            });
+            || !super::typing::is_env_unclosed(&editor, position.line, position.col, name, false);
         let begin = position.line_before.rfind("\\begin").filter(|_| !closed);
         let Some(begin) = begin else {
             let text = if has_brace {
@@ -1480,10 +1664,7 @@ pub fn open_environment<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Op
     for line in lines {
         let line = line.as_ref();
         // The line where the budget ends counts from that byte on.
-        let mut from = line.len().saturating_sub(left);
-        while !line.is_char_boundary(from) {
-            from += 1;
-        }
+        let from = line.ceil_char_boundary(line.len().saturating_sub(left));
         for (begin, name) in env_tokens(&line[from..]).into_iter().rev() {
             if !begin {
                 closed.push(name.to_owned());
@@ -1541,38 +1722,14 @@ fn env_tokens(line: &str) -> Vec<(bool, &str)> {
     out
 }
 
-/// Whether `rest` (the text after an unfinished `\begin{name`) contains the `\end{name}` that
-/// closes it: one that is not matched by a later `\begin{name}` first. (A forward scan only;
-/// accepting an environment uses the typing helpers' whole-document balance instead.)
-pub fn environment_closed(rest: &str, name: &str) -> bool {
-    let begin = format!("\\begin{{{name}}}");
-    let end = format!("\\end{{{name}}}");
-    let mut depth = 0usize;
-    let mut at = 0;
-    loop {
-        let next_begin = rest[at..].find(&begin).map(|i| at + i);
-        let next_end = rest[at..].find(&end).map(|i| at + i);
-        match (next_begin, next_end) {
-            (Some(b), Some(e)) if b < e => {
-                depth += 1;
-                at = b + begin.len();
-            }
-            (_, Some(e)) => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-                at = e + end.len();
-            }
-            (_, None) => return false,
-        }
-    }
-}
-
 /// The cursor's line and contexts, as completion needs them.
 struct Position {
     /// Byte offset of the cursor.
     offset: usize,
+    /// 0-based line of the cursor.
+    line: u32,
+    /// Byte column of the cursor in its line.
+    col: usize,
     /// The line up to the cursor.
     line_before: String,
     /// The line after the cursor (without its line break).
@@ -1589,7 +1746,6 @@ impl Position {
         let cursor = buffer.iter_at_mark(&buffer.get_insert());
         let offset = doc.byte_offset(&cursor);
         let (line, col) = doc.line_index().position(offset);
-        let line_start = doc.line_index().line_start(line);
         let mut text = doc.line_text(line)?;
         if text.ends_with('\r') {
             text.pop();
@@ -1598,11 +1754,9 @@ impl Position {
         if !text.is_char_boundary(col) {
             return None;
         }
-        let line_after = text.split_off(col);
-        let line_before = text;
-        let at_cursor = doc.context_at_byte(offset);
+        let at_cursor = doc.context_at_line_col(line, &text, col as u32);
         let ctx = match &at_cursor {
-            Context::CommandName { start } => doc.context_at_byte(line_start + *start as usize),
+            Context::CommandName { start } => doc.context_at_line_col(line, &text, *start),
             // `\end{` closes whatever is open, math-starting environments included: no mode.
             Context::Arg {
                 cmd,
@@ -1610,18 +1764,20 @@ impl Position {
                 start,
                 ..
             } if &**cmd == "begin" => {
-                let head = line_before
-                    .get(..(*start as usize).min(line_before.len()))
-                    .unwrap_or("");
-                match head.rfind(&format!("\\{cmd}")) {
-                    Some(backslash) => doc.context_at_byte(line_start + backslash),
+                let head = text.get(..(*start as usize).min(col)).unwrap_or("");
+                match head.rfind("\\begin") {
+                    Some(backslash) => doc.context_at_line_col(line, &text, backslash as u32),
                     None => at_cursor.clone(),
                 }
             }
             _ => at_cursor.clone(),
         };
+        let line_after = text.split_off(col);
+        let line_before = text;
         Some(Self {
             offset,
+            line,
+            col,
             line_before,
             line_after,
             at_cursor,
@@ -1976,6 +2132,9 @@ struct Feed {
     /// them, for tests).
     base_generation: Cell<u64>,
     words_timer: RefCell<Option<glib::SourceId>>,
+    /// What the combined words were last built from: the base words and each open `.tex`
+    /// document's `(path, version)`, so unchanged buffers are not copied again.
+    words_inputs: RefCell<Option<WordsInputs>>,
     /// Bumped by every job start, so stale word rebuilds are dropped.
     words_generation: Cell<u64>,
 }
@@ -2024,6 +2183,10 @@ type Followed = (Option<PathBuf>, HashSet<PathBuf>);
 /// What the base words are built from: the dictionary, and the `.tex` files read from disk with
 /// the hashes of their texts, by path.
 type BaseInputs = (Arc<WordList>, Vec<(PathBuf, u64)>);
+
+/// What the combined words are built from: the base words and each open `.tex` document's
+/// `(path, version)`.
+type WordsInputs = (Arc<WordList>, Vec<(PathBuf, u64)>);
 
 /// A file a discovery job read: `key`, its path normalized on the jobs thread (the key of the
 /// document it would be, when it was read; else the path); `real`, where it is on disk (also
@@ -3061,7 +3224,7 @@ impl Shared {
             let dictionary = gio::spawn_blocking(move || {
                 let texts: Vec<String> = lists
                     .iter()
-                    .filter_map(|p| read_text(p, MAX_FILE_BYTES))
+                    .filter_map(|p| crate::fsutil::read_regular_bounded(p, MAX_FILE_BYTES))
                     // A LaTeX source is not a word list.
                     .filter(|t| !t.contains(['\\', '$']))
                     .collect();
@@ -3137,13 +3300,12 @@ impl Shared {
         self.feed.jobs.set(self.feed.jobs.get() + 1);
         glib::spawn_future_local(async move {
             let base = gio::spawn_blocking(move || {
-                let mut words = (*dictionary).clone();
-                words.add_project_texts(
-                    files
-                        .iter()
-                        .filter_map(|file| read_text(file, MAX_FILE_BYTES)),
-                );
-                words
+                WordList::with_project_texts(
+                    dictionary,
+                    files.iter().filter_map(|file| {
+                        crate::fsutil::read_regular_bounded(file, MAX_FILE_BYTES)
+                    }),
+                )
             })
             .await;
             let Some(shared) = weak.upgrade() else {
@@ -3183,24 +3345,39 @@ impl Shared {
             old.remove();
         }
         let base = self.feed.base_words.borrow().clone();
-        let texts: Vec<String> = state
+        let mut open_docs: Vec<DocRef> = state
             .workspace
             .documents()
-            .iter()
+            .into_iter()
             .filter(|d| d.is_open() && d.path().extension().is_some_and(|e| e == "tex"))
-            .map(|d| d.text())
             .collect();
+        open_docs.sort_by(|a, b| a.path().cmp(b.path()));
+        let versions: Vec<(PathBuf, u64)> = open_docs
+            .iter()
+            .map(|d| (d.path().to_path_buf(), d.version()))
+            .collect();
+        let unchanged =
+            self.feed
+                .words_inputs
+                .borrow()
+                .as_ref()
+                .is_some_and(|(built_base, built_versions)| {
+                    Arc::ptr_eq(built_base, &base) && *built_versions == versions
+                });
+        if unchanged {
+            return;
+        }
+        self.feed
+            .words_inputs
+            .replace(Some((base.clone(), versions)));
+        let texts: Vec<String> = open_docs.iter().map(|d| d.text()).collect();
         let generation = self.feed.words_generation.get() + 1;
         self.feed.words_generation.set(generation);
         let weak = Rc::downgrade(self);
         self.feed.jobs.set(self.feed.jobs.get() + 1);
         glib::spawn_future_local(async move {
-            let words = gio::spawn_blocking(move || {
-                let mut words = (*base).clone();
-                words.add_project_texts(&texts);
-                words
-            })
-            .await;
+            let words =
+                gio::spawn_blocking(move || WordList::with_project_texts(base, &texts)).await;
             let Some(shared) = weak.upgrade() else {
                 return;
             };
@@ -3230,18 +3407,20 @@ fn listed_name(rel: &Path) -> Option<String> {
 /// `dir` joined with `rel`, `.` and `..` folded without touching the file system (as
 /// `ProjectIndex::project_files` does).
 fn lexical_join(dir: &Path, rel: impl AsRef<Path>) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in dir.join(rel).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+    crate::fsutil::clean_path(&dir.join(rel))
+}
+
+/// Whether `req` completes a file-path argument (`\input`, `\includegraphics`, …).
+fn is_file_target(db: &CompletionDb, req: &CompletionRequest<'_>) -> bool {
+    match req.ctx {
+        Context::Arg { kind, .. } => *kind == ArgKind::File,
+        Context::Comment | Context::Verbatim | Context::CommandName { .. } => false,
+        _ => {
+            !req.is_command()
+                && argument_command(req.line_before).and_then(|cmd| db.arg_kind(cmd))
+                    == Some(ArgKind::File)
         }
     }
-    out
 }
 
 /// The keys among `keys` that name the file at the normalized `path` (as the file monitor
@@ -3362,23 +3541,6 @@ fn magic_root(path: &Path, file: &FileIndex) -> Option<PathBuf> {
     Some(root)
 }
 
-/// The text of the regular file at `path` (lossy UTF-8), when it is at most `cap` bytes.
-fn read_text(path: &Path, cap: u64) -> Option<String> {
-    use std::io::Read;
-    // Not blocking: opening a FIFO must not wait for a writer.
-    let file = crate::fsutil::open_nonblocking(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > cap {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > cap {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// A hash of a file's text, to tell whether a file read again changed.
 fn text_hash(text: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -3422,7 +3584,7 @@ fn read_wanted(wanted: Wanted) -> Discovered {
             break;
         }
         budget -= 1;
-        let text = read_text(&path, MAX_FILE_BYTES);
+        let text = crate::fsutil::read_regular_bounded(&path, MAX_FILE_BYTES);
         // A listed file that names no open document cannot include one: not indexed (it is
         // listed again only after a build or a root change).
         if listed
@@ -3454,16 +3616,16 @@ fn read_wanted(wanted: Wanted) -> Discovered {
         });
     }
     for path in wanted.bibs {
-        let entries = read_text(&path, MAX_FILE_BYTES).map(|text| scan_bib(&text));
+        let entries =
+            crate::fsutil::read_regular_bounded(&path, MAX_FILE_BYTES).map(|text| scan_bib(&text));
         let real = crate::workspace::normalize(&path);
         found.bibs.push((path, real, entries));
     }
     if let Some((root, candidates)) = wanted.aux {
         let mut aux = AuxInfo::default();
-        if let Some((path, text)) = candidates
-            .iter()
-            .find_map(|p| read_text(p, MAX_FILE_BYTES).map(|t| (p.clone(), t)))
-        {
+        if let Some((path, text)) = candidates.iter().find_map(|p| {
+            crate::fsutil::read_regular_bounded(p, MAX_FILE_BYTES).map(|t| (p.clone(), t))
+        }) {
             aux = parse_aux(&text);
             let dir = path.parent().unwrap_or(Path::new("/"));
             // `\include`d files have their own `.aux`, in the same output directory.
@@ -3476,7 +3638,7 @@ fn read_wanted(wanted: Wanted) -> Discovered {
                 if !seen.insert(input.clone()) || seen.len() > 256 {
                     continue;
                 }
-                if let Some(text) = read_text(&input, MAX_FILE_BYTES) {
+                if let Some(text) = crate::fsutil::read_regular_bounded(&input, MAX_FILE_BYTES) {
                     let more: BTreeMap<_, _> = parse_aux(&text).labels;
                     aux.labels.extend(more);
                     queue.extend(aux_inputs(&text).iter().map(|rel| lexical_join(dir, rel)));
@@ -3612,21 +3774,6 @@ mod tests {
     }
 
     #[test]
-    fn closed_environments() {
-        assert!(environment_closed("}\n  x\n\\end{align}", "align"));
-        assert!(!environment_closed("}\n  x\n", "align"));
-        assert!(!environment_closed(
-            "}\n\\begin{align}a\\end{align}\n",
-            "align"
-        ));
-        assert!(environment_closed(
-            "}\n\\begin{align}a\\end{align}\n\\end{align}",
-            "align"
-        ));
-        assert!(!environment_closed("\\end{align*}", "align"));
-    }
-
-    #[test]
     fn lexical_joins() {
         assert_eq!(
             lexical_join(Path::new("/p/ch"), "../refs"),
@@ -3741,5 +3888,80 @@ mod tests {
     fn shortened_details() {
         assert_eq!(shorten("abc", 3), "abc");
         assert_eq!(shorten("abcd", 3), "ab…");
+    }
+
+    #[test]
+    fn visual_hierarchy_formatting() {
+        assert_eq!(
+            glyph_markup('α'),
+            "<span size=\"115%\" weight=\"semibold\">α</span>"
+        );
+        assert_eq!(
+            glyph_markup('<'),
+            "<span size=\"115%\" weight=\"semibold\">&lt;</span>"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Command, "{num}{den} · LaTeX", DETAIL_CHARS),
+            "{num}{den}<span alpha=\"55%\" size=\"smaller\"> · LaTeX</span>"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Command, "a < b · amsmath", DETAIL_CHARS),
+            "a &lt; b<span alpha=\"55%\" size=\"smaller\"> · amsmath</span>"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Command, "LaTeX", DETAIL_CHARS),
+            "LaTeX"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Label, "3.2 · theorem · Main result", DETAIL_CHARS),
+            "3.2<span alpha=\"55%\" size=\"smaller\"> · theorem · </span>Main result"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Label, "(1) · equation", DETAIL_CHARS),
+            "(1)<span alpha=\"55%\" size=\"smaller\"> · equation</span>"
+        );
+        assert_eq!(
+            detail_markup(ItemKind::Label, "theorem · Main result", DETAIL_CHARS),
+            "<span alpha=\"55%\" size=\"smaller\">theorem · </span>Main result"
+        );
+
+        let frac_chunks = lemma_snippets::parse_body("\\frac{$1}{$2}$0").unwrap();
+        assert_eq!(snippet_preview(&frac_chunks), "\\frac{□}{□}");
+        let env_chunks =
+            lemma_snippets::parse_body("\\begin{align}\n  $1\n\\end{align}$0").unwrap();
+        assert_eq!(
+            snippet_preview(&env_chunks),
+            "\\begin{align} □ \\end{align}"
+        );
+
+        let frac = Item {
+            label: "\\frac".into(),
+            insert: Insert::Snippet(frac_chunks),
+            kind: ItemKind::Command,
+            detail: Some("{num}{den} · LaTeX".into()),
+            glyph: None,
+            score: 0,
+        };
+        assert_eq!(comment_for(&frac).as_deref(), Some("\\frac{□}{□}"));
+
+        let user_macro = Item {
+            label: "\\R".into(),
+            insert: Insert::Text("\\R".into()),
+            kind: ItemKind::UserMacro,
+            detail: Some("\\mathbb{R}".into()),
+            glyph: Some('ℝ'),
+            score: 0,
+        };
+        assert_eq!(comment_for(&user_macro).as_deref(), Some("\\mathbb{R}"));
+
+        let plain_item = Item {
+            label: "\\item".into(),
+            insert: Insert::Snippet(lemma_snippets::parse_body("\\item $0").unwrap()),
+            kind: ItemKind::Command,
+            detail: Some("LaTeX".into()),
+            glyph: None,
+            score: 0,
+        };
+        assert_eq!(comment_for(&plain_item), None);
     }
 }

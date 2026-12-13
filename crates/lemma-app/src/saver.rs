@@ -203,6 +203,18 @@ fn convert(bytes: &[u8], to: &str, from: &str) -> Result<String, String> {
     String::from_utf8(converted.to_vec()).map_err(|_| format!("it cannot be read as {from}"))
 }
 
+/// `fnv1a64` of `text` encoded in `charset` (`None` for UTF-8), as the saver writes it.
+/// Returns `None` when `charset` cannot represent `text`.
+#[allow(dead_code)] // Shared by review_ui and agent::watcher.
+pub(crate) fn encoded_hash(text: &str, charset: Option<&str>) -> Option<u64> {
+    match charset {
+        None => Some(fnv1a64(&[text.as_bytes()])),
+        Some(charset) => glib::convert(text.as_bytes(), charset, "UTF-8")
+            .ok()
+            .map(|(bytes, _)| fnv1a64(&[&bytes[..]])),
+    }
+}
+
 /// The characters of `text` that `charset` (a file's encoding, as the saver writes it) cannot
 /// hold, each once, in the order they come. Every charset a file is read in holds ASCII, so only
 /// the other characters are tried, each once: a whole document costs one conversion per distinct
@@ -296,12 +308,6 @@ impl Saver {
     pub fn is_own_write(&self, hash: u64) -> bool {
         let writes = self.own_writes.get();
         writes.running == Some(hash) || writes.latest == Some(hash)
-    }
-
-    /// The hash of the most recent write (the running one first), if it still counts as ours.
-    pub fn last_write(&self) -> Option<u64> {
-        let writes = self.own_writes.get();
-        writes.running.or(writes.latest)
     }
 
     /// The charset the file is written in (`None` for UTF-8).
@@ -575,5 +581,14 @@ mod tests {
         // UTF-8 files take any text.
         let utf8 = Saver::new();
         assert_eq!(utf8.encode("→\n").unwrap(), "→\n".as_bytes());
+        assert_eq!(
+            encoded_hash("café", None),
+            Some(fnv1a64(&["café".as_bytes()]))
+        );
+        assert_eq!(
+            encoded_hash("café", Some(FALLBACK_CHARSET)),
+            Some(fnv1a64(&[b"caf\xe9"]))
+        );
+        assert_eq!(encoded_hash("a → b", Some(FALLBACK_CHARSET)), None);
     }
 }

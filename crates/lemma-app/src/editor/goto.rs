@@ -69,6 +69,10 @@ pub const PRIORITY_BACK_KEY: i32 = 50;
 pub const MAX_JUMPS: usize = 100;
 /// The tag underlining the name under the pointer while Ctrl is held.
 pub const LINK_TAG: &str = "lemma-goto-link";
+/// The tag briefly pulsing the landing line after a goto jump.
+pub const FLASH_TAG: &str = "lemma-goto-flash";
+/// Duration of the landing line flash fade.
+const FLASH_DURATION: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Where a jump goes.
 #[derive(Clone, Debug, PartialEq)]
@@ -183,11 +187,14 @@ struct ViewGoto {
     /// version it was found in.
     link: RefCell<Option<Range<usize>>>,
     link_version: Cell<u64>,
-    /// True while [`set_link`] applies the underline (any other application is a copy).
+    /// Last pointer position in widget coordinates (so Ctrl press underlines immediately).
+    pointer: Cell<Option<(f64, f64)>>,
+    /// True while [`set_link`] or [`flash_line`] applies a tag (any other application is a copy).
     applying: Cell<bool>,
+    /// Active landing-line flash fade timer.
+    flash_timer: RefCell<Option<glib::SourceId>>,
     controllers: RefCell<Vec<gtk::EventController>>,
-    /// The buffer's `apply-tag` handler.
-    apply_tag: RefCell<Option<(sourceview5::Buffer, glib::SignalHandlerId)>>,
+    signals: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
     key_handler: Cell<Option<keys::HandlerId>>,
 }
 
@@ -569,7 +576,8 @@ fn line_column_offset(editor: &Editor, line: u32, column: Option<u32>) -> usize 
 }
 
 /// Puts `editor`'s cursor at `offset`, scrolls it to the middle of the view (again after the
-/// first frame of a new tab, whose first layout can leave it elsewhere) and focuses the view.
+/// first frame of a new tab, whose first layout can leave it elsewhere), pulses the landing line,
+/// and focuses the view.
 fn show_offset(editor: &Rc<Editor>, offset: usize) {
     editor.place_cursor_at(offset);
     let scroll = |editor: &Rc<Editor>| {
@@ -580,7 +588,83 @@ fn show_offset(editor: &Rc<Editor>, offset: usize) {
     };
     scroll(editor);
     editor.after_first_frame(scroll);
+    flash_line(editor, offset);
     editor.view().grab_focus();
+}
+
+/// Briefly pulses the landing line with an accent tint that fades out over [`FLASH_DURATION`].
+/// Skipped when GTK animations are disabled (so headless tests incur zero timer churn).
+fn flash_line(editor: &Rc<Editor>, offset: usize) {
+    if !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations()) {
+        return;
+    }
+    let Some(vg) = lookup(editor.view()) else {
+        return;
+    };
+    let buffer = editor.buffer();
+    stop_flash(&vg, buffer);
+    let Some(iter) = editor.iter_near(offset) else {
+        return;
+    };
+    let tag = flash_tag(buffer);
+    let line_start = buffer.iter_at_line(iter.line()).unwrap_or(iter);
+    let mut line_end = line_start;
+    if !line_end.ends_line() {
+        line_end.forward_to_line_end();
+    }
+    line_end.forward_char();
+    let style = adw::StyleManager::default();
+    let accent = style.accent_color_rgba();
+    let peak = if style.is_dark() { 0.24 } else { 0.18 };
+    let initial = gtk::gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), peak);
+    tag.set_paragraph_background_rgba(Some(&initial));
+    vg.applying.set(true);
+    buffer.apply_tag(&tag, &line_start, &line_end);
+    vg.applying.set(false);
+
+    let started = std::time::Instant::now();
+    let weak_vg = Rc::downgrade(&vg);
+    let weak_buf = buffer.downgrade();
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let (Some(vg), Some(buffer)) = (weak_vg.upgrade(), weak_buf.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        let elapsed = started.elapsed();
+        if elapsed >= FLASH_DURATION {
+            vg.flash_timer.take();
+            if let Some(tag) = buffer.tag_table().lookup(FLASH_TAG) {
+                super::remove_tag_everywhere(&buffer, &tag);
+            }
+            return glib::ControlFlow::Break;
+        }
+        let t = elapsed.as_secs_f32() / FLASH_DURATION.as_secs_f32();
+        let alpha = peak * (1.0 - t) * (1.0 - t);
+        if let Some(tag) = buffer.tag_table().lookup(FLASH_TAG) {
+            let color = gtk::gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), alpha);
+            tag.set_paragraph_background_rgba(Some(&color));
+        }
+        glib::ControlFlow::Continue
+    });
+    vg.flash_timer.replace(Some(id));
+}
+
+fn stop_flash(vg: &ViewGoto, buffer: &sourceview5::Buffer) {
+    if let Some(id) = vg.flash_timer.take() {
+        id.remove();
+    }
+    if let Some(tag) = buffer.tag_table().lookup(FLASH_TAG) {
+        super::remove_tag_everywhere(buffer, &tag);
+    }
+}
+
+fn flash_tag(buffer: &sourceview5::Buffer) -> gtk::TextTag {
+    let table = buffer.tag_table();
+    if let Some(tag) = table.lookup(FLASH_TAG) {
+        return tag;
+    }
+    let tag = gtk::TextTag::new(Some(FLASH_TAG));
+    table.add(&tag);
+    tag
 }
 
 async fn open_external(state: &Rc<WindowState>, path: &Path) -> Result<(), String> {
@@ -635,6 +719,7 @@ pub fn pointer_moved(editor: &Editor, x: f64, y: f64, ctrl: bool) {
     let Some(vg) = lookup(editor.view()) else {
         return;
     };
+    vg.pointer.set(Some((x, y)));
     let offset = ctrl.then(|| editor.offset_at_point(x, y)).flatten();
     // Still on the underlined link, in the same text: nothing to resolve again.
     if let Some(offset) = offset
@@ -688,6 +773,11 @@ fn set_link(vg: &ViewGoto, editor: &Editor, link: Option<Range<usize>>) {
     }
 }
 
+fn style_link_tag(tag: &gtk::TextTag) {
+    let accent = adw::StyleManager::default().accent_color_rgba();
+    tag.set_foreground_rgba(Some(&accent));
+}
+
 fn link_tag(buffer: &sourceview5::Buffer) -> gtk::TextTag {
     let table = buffer.tag_table();
     if let Some(tag) = table.lookup(LINK_TAG) {
@@ -697,6 +787,7 @@ fn link_tag(buffer: &sourceview5::Buffer) -> gtk::TextTag {
         .name(LINK_TAG)
         .underline(pango::Underline::Single)
         .build();
+    style_link_tag(&tag);
     table.add(&tag);
     tag
 }
@@ -732,9 +823,11 @@ pub fn attach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         next_id: Cell::new(1),
         link: RefCell::new(None),
         link_version: Cell::new(0),
+        pointer: Cell::new(None),
         applying: Cell::new(false),
+        flash_timer: RefCell::new(None),
         controllers: RefCell::new(Vec::new()),
-        apply_tag: RefCell::new(None),
+        signals: RefCell::new(Vec::new()),
         key_handler: Cell::new(None),
     });
     VIEWS.with_borrow_mut(|views| {
@@ -787,24 +880,79 @@ pub fn attach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         if let Some(editor) = ed.upgrade()
             && let Some(vg) = lookup(editor.view())
         {
+            vg.pointer.set(None);
             set_link(&vg, &editor, None);
         }
     });
     view.add_controller(motion.clone());
+
+    // Non-consuming modifier observer: pressing/releasing Ctrl updates the link underline
+    // immediately at the cached pointer position without needing mouse motion.
+    let ctrl_key = gtk::EventControllerKey::new();
+    ctrl_key.set_name(Some("lemma-goto-ctrl"));
+    ctrl_key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let ed = Rc::downgrade(editor);
+    ctrl_key.connect_key_pressed(move |_, keyval, _, state| {
+        if matches!(keyval, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R)
+            && let Some(editor) = ed.upgrade()
+            && let Some(vg) = lookup(editor.view())
+            && let Some((x, y)) = vg.pointer.get()
+        {
+            let ctrl = ctrl_only(state | gtk::gdk::ModifierType::CONTROL_MASK);
+            pointer_moved(&editor, x, y, ctrl);
+        }
+        glib::Propagation::Proceed
+    });
+    let ed = Rc::downgrade(editor);
+    ctrl_key.connect_key_released(move |_, keyval, _, _| {
+        if matches!(keyval, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R)
+            && let Some(editor) = ed.upgrade()
+            && let Some(vg) = lookup(editor.view())
+        {
+            set_link(&vg, &editor, None);
+        }
+    });
+    view.add_controller(ctrl_key.clone());
+
     vg.controllers
-        .replace(vec![click.upcast(), motion.upcast()]);
+        .replace(vec![click.upcast(), motion.upcast(), ctrl_key.upcast()]);
     // Text pasted from the same buffer comes with its tags: an underline copied while Ctrl was
-    // held (Ctrl+C) would stay for good, so the copy is refused.
+    // held (Ctrl+C) or a landing flash would stay for good, so the copy is refused.
+    let mut signals: Vec<(glib::Object, glib::SignalHandlerId)> = Vec::new();
     let buffer = editor.buffer().clone();
     let weak = Rc::downgrade(&vg);
     let id = buffer.connect_apply_tag(move |buffer, tag, _, _| {
         if weak.upgrade().is_some_and(|vg| !vg.applying.get())
-            && tag.name().as_deref() == Some(LINK_TAG)
+            && matches!(tag.name().as_deref(), Some(LINK_TAG | FLASH_TAG))
         {
             buffer.stop_signal_emission_by_name("apply-tag");
         }
     });
-    vg.apply_tag.replace(Some((buffer, id)));
+    signals.push((buffer.clone().upcast(), id));
+    let style = adw::StyleManager::default();
+    let weak_buf = buffer.downgrade();
+    signals.push((
+        style.clone().upcast(),
+        style.connect_accent_color_rgba_notify(move |_| {
+            if let Some(buffer) = weak_buf.upgrade()
+                && let Some(tag) = buffer.tag_table().lookup(LINK_TAG)
+            {
+                style_link_tag(&tag);
+            }
+        }),
+    ));
+    let weak_buf = buffer.downgrade();
+    signals.push((
+        style.clone().upcast(),
+        style.connect_dark_notify(move |_| {
+            if let Some(buffer) = weak_buf.upgrade()
+                && let Some(tag) = buffer.tag_table().lookup(LINK_TAG)
+            {
+                style_link_tag(&tag);
+            }
+        }),
+    ));
+    vg.signals.replace(signals);
 
     let (st, ed) = (Rc::downgrade(state), Rc::downgrade(editor));
     let handler = keys::register(view, PRIORITY_BACK_KEY, move |event, mode| {
@@ -852,13 +1000,14 @@ pub fn detach(_state: &Rc<WindowState>, editor: &Rc<Editor>) {
         return;
     };
     VIEWS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &vg)));
+    stop_flash(&vg, editor.buffer());
     set_link(&vg, editor, None);
     vg.resolvers.borrow_mut().clear();
     for controller in vg.controllers.take() {
         view.remove_controller(&controller);
     }
-    if let Some((buffer, id)) = vg.apply_tag.take() {
-        buffer.disconnect(id);
+    for (object, id) in vg.signals.take() {
+        object.disconnect(id);
     }
     if let Some(id) = vg.key_handler.take() {
         keys::unregister(view, id);

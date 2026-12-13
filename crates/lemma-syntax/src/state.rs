@@ -2,13 +2,13 @@
 //! Incremental per-line scanner states.
 
 use crate::context;
-use crate::lex::{self, Frame, FxBuild, Tables};
+use crate::lex::{self, Frame, FxBuild, SmallStack, Tables};
 use crate::tokens::{Collect, Discard};
 use crate::{Context, Lines, ScanConfig, Token};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Id of the empty state (document text level), interned first.
 const TEXT_STATE: u32 = 0;
@@ -62,7 +62,7 @@ impl LineStates {
         self.interner = Interner::new();
         self.states.clear();
         self.states.reserve(count as usize);
-        let mut frames = Vec::new();
+        let mut frames = SmallStack::new();
         let mut state = TEXT_STATE;
         for i in 0..count {
             self.states.push(state);
@@ -112,7 +112,7 @@ impl LineStates {
         self.states[at] = start;
         let rescan_to = first + added.max(1);
 
-        let mut frames = Vec::new();
+        let mut frames = SmallStack::new();
         let mut state = start;
         let mut line = first;
         loop {
@@ -166,21 +166,18 @@ impl LineStates {
     }
 
     /// The state at the start of `line_no` as a frame stack.
-    fn start_frames(&self, line_no: u32) -> Vec<Frame> {
+    fn start_frames(&self, line_no: u32) -> SmallStack {
         let id = self
             .states
             .get(line_no as usize)
             .copied()
             .unwrap_or(TEXT_STATE);
-        let mut frames = Vec::with_capacity(8);
-        frames.extend_from_slice(self.interner.get(id));
-        frames
+        SmallStack::from_slice(self.interner.get(id))
     }
 
     /// Scans one line from `state` and returns the state at the start of the next line.
-    fn advance(&mut self, state: u32, frames: &mut Vec<Frame>, line: &[u8]) -> u32 {
-        frames.clear();
-        frames.extend_from_slice(self.interner.get(state));
+    fn advance(&mut self, state: u32, frames: &mut SmallStack, line: &[u8]) -> u32 {
+        frames.reset(self.interner.get(state));
         lex::scan(&self.tables, frames, line, line.len(), Discard);
         if frames.as_slice() == self.interner.get(state) {
             state
@@ -222,6 +219,75 @@ impl fmt::Debug for LineStates {
         f.debug_struct("LineStates")
             .field("lines", &self.states.len())
             .field("interned_states", &self.interner.len())
+            .finish_non_exhaustive()
+    }
+}
+
+static DEFAULT_TABLES: LazyLock<Tables> = LazyLock::new(|| Tables::new(&ScanConfig::default()));
+
+enum TablesRef {
+    Shared(&'static Tables),
+    Owned(Tables),
+}
+
+impl TablesRef {
+    fn as_ref(&self) -> &Tables {
+        match self {
+            Self::Shared(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
+
+/// Single-pass streaming line scanner reusing one compiled table across lines and files.
+///
+/// Unlike [`LineStates`], it does not store per-line states or intern them; it scans each line
+/// once, advancing its stack-allocated state and emitting tokens directly.
+pub struct Scanner {
+    tables: TablesRef,
+    frames: SmallStack,
+}
+
+impl Default for Scanner {
+    /// A scanner for [`ScanConfig::default`], sharing one lazily-built table across the process.
+    fn default() -> Self {
+        Self {
+            tables: TablesRef::Shared(&DEFAULT_TABLES),
+            frames: SmallStack::new(),
+        }
+    }
+}
+
+impl Scanner {
+    /// Builds a scanner for `cfg`. Reuse across files via [`Self::reset`].
+    pub fn new(cfg: &ScanConfig) -> Self {
+        Self {
+            tables: TablesRef::Owned(Tables::new(cfg)),
+            frames: SmallStack::new(),
+        }
+    }
+
+    /// Resets the state to the document text level (call between files).
+    pub fn reset(&mut self) {
+        self.frames.clear();
+    }
+
+    /// Scans one line (without its trailing `\n`), advancing state and appending tokens to `out`.
+    pub fn scan_line(&mut self, line: &str, out: &mut Vec<Token>) {
+        lex::scan(
+            self.tables.as_ref(),
+            &mut self.frames,
+            line.as_bytes(),
+            line.len(),
+            Collect::new(out),
+        );
+    }
+}
+
+impl fmt::Debug for Scanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scanner")
+            .field("depth", &self.frames.len())
             .finish_non_exhaustive()
     }
 }
@@ -325,5 +391,22 @@ mod tests {
         assert_eq!(states.apply_edit(&src, 0, 1, 1), 0..3);
         assert_eq!(states.apply_edit(&src, 1, 5, 1), 0..3);
         assert_eq!(states.line_count(), 3);
+    }
+
+    #[test]
+    fn streaming_scanner_matches_line_states_and_resets() {
+        let text = "\\section{Title}\n$x +\ny$ \\begin{verbatim}\nfoo\n\\end{verbatim}\nafter\n";
+        let states = states_for(text);
+        let mut scanner = Scanner::default();
+        for _ in 0..2 {
+            scanner.reset();
+            for (n, line) in text.split('\n').enumerate() {
+                let mut expected = Vec::new();
+                states.tokens(n as u32, line, &mut expected);
+                let mut got = Vec::new();
+                scanner.scan_line(line, &mut got);
+                assert_eq!(got, expected, "line {n}");
+            }
+        }
     }
 }

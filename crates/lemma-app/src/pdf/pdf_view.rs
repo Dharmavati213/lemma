@@ -34,8 +34,8 @@
 //!   pages are re-rendered, so the switch is immediate.
 //! - **SyncTeX:** forward-search boxes are scrolled to a third of the view and flashed for
 //!   [`FLASH_DURATION`]; Ctrl+click reports the page point under the pointer for inverse search,
-//!   and [`PdfView::inverse_search_current`] the last highlight while the view has not moved
-//!   since, else the middle of what the view shows of the current page.
+//!   and [`PdfView::sync_points`] starts with the last highlight while the view has not moved
+//!   since, then probes the visible part of the current page.
 //! - **Search (M3):** the matches of the pages on screen are drawn over them, the current one
 //!   emphasised ([`PdfView::set_search_matches`], [`PdfView::set_current_match`]).
 //! - **Popovers (M3):** popovers parented to the view (the link preview) are positioned on every
@@ -49,12 +49,12 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 use lemma_pdf::{
-    Anchor, PageKey, PageLayout, RenderReq, Rendered, SearchMatch, page_pixels, scale_q, tile_grid,
-    tile_rect,
+    Anchor, PageKey, PageLayout, RenderReq, Rendered, SearchMatch, SpreadMode, page_pixels,
+    scale_q, tile_grid, tile_rect,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -63,8 +63,10 @@ use std::time::{Duration, Instant};
 pub const PAGE_GAP: f64 = 12.0;
 /// The view re-renders this long after the last zoom change; until then textures are stretched.
 pub const RERENDER_DELAY: Duration = Duration::from_millis(120);
-/// How long a SyncTeX highlight takes to fade.
-pub const FLASH_DURATION: Duration = Duration::from_millis(600);
+/// How long a SyncTeX highlight stays visible before fading out.
+const FLASH_HOLD: Duration = Duration::from_millis(250);
+/// How long a SyncTeX highlight lasts in total (250 ms hold + 600 ms ease-out).
+pub const FLASH_DURATION: Duration = Duration::from_millis(850);
 /// The default texture cache size (`pdf.cache_mib`).
 pub const DEFAULT_CACHE_BYTES: usize = 48 << 20;
 /// Zoom factor of one mouse-wheel notch.
@@ -152,6 +154,7 @@ struct Model {
     doc: Option<Doc>,
     zoom: f64,
     fit: Fit,
+    spread: SpreadMode,
     /// The view size the zoom was last fitted to.
     fitted: (f64, f64),
     /// The scale textures are requested at; 0 until the first allocation after a new document.
@@ -186,6 +189,9 @@ struct Model {
     /// A forward-search box waiting to be scrolled into view once the view has a non-zero
     /// allocation (e.g. when `win.sync-forward` just unhid the PDF pane).
     pending_reveal: Option<(u64, u32, PageRect, Reveal)>,
+    /// True when the texture cache may hold textures of an older generation or the opposite
+    /// dark mode (skipped on steady-state scroll once pruned).
+    has_stale_textures: bool,
 }
 
 impl Default for Model {
@@ -194,6 +200,7 @@ impl Default for Model {
             doc: None,
             zoom: 1.0,
             fit: Fit::Width,
+            spread: SpreadMode::Single,
             fitted: (0.0, 0.0),
             target_q: 0,
             device_scale: 1.0,
@@ -212,6 +219,32 @@ impl Default for Model {
             current_match: None,
             held: None,
             pending_reveal: None,
+            has_stale_textures: false,
+        }
+    }
+}
+
+/// Texture layers to draw for one page without heap allocation in the common untiled case.
+enum PageLayers {
+    Empty,
+    One(PageKey),
+    Many(Vec<PageKey>),
+}
+
+impl PageLayers {
+    fn as_slice(&self) -> &[PageKey] {
+        match self {
+            Self::Empty => &[],
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<PageKey> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(key) => vec![key],
+            Self::Many(keys) => keys,
         }
     }
 }
@@ -493,23 +526,52 @@ impl Model {
         generation: u64,
         view_width: f64,
         viewport: Rect,
-    ) -> (bool, Vec<PageKey>) {
-        let size = self
-            .doc
-            .as_ref()
-            .and_then(|d| d.layout.page_size(page))
-            .unwrap_or((1.0, 1.0));
+    ) -> (bool, PageLayers) {
+        let Some(doc) = &self.doc else {
+            return (false, PageLayers::Empty);
+        };
+        let size = doc.layout.page_size(page).unwrap_or((1.0, 1.0));
         let tiled = tile_grid(size, self.target_q).is_some();
+        if !tiled {
+            let current = PageKey {
+                generation,
+                page,
+                scale_q: self.target_q,
+                tile: None,
+                dark: self.dark,
+            };
+            if self.cache.contains(&current) {
+                return (false, PageLayers::One(current));
+            }
+        }
+        let rect = page_rect(&doc.layout, page, self.zoom, view_width);
+        let tile_visible = |k: &PageKey| match k.tile {
+            Some(tile) => {
+                geometry::tile_view_rect(size, k.scale_q, tile, rect).intersects(&viewport)
+            }
+            None => true,
+        };
         let mut paper = false;
-        let mut layers = Vec::new();
-        if !self.page_complete(page, view_width, viewport) {
+        let complete = tiled && self.page_complete(page, view_width, viewport);
+        if !complete {
             let whole = self.fallback_key(page, generation);
-            let tiles = self.fallback_tiles(page, generation);
+            let tiles: Vec<PageKey> = self
+                .fallback_tiles(page, generation)
+                .into_iter()
+                .filter(|k| tile_visible(k))
+                .collect();
             let tiles_better = tiles.first().is_some_and(|t| {
                 whole.is_none_or(|w| {
                     self.stand_in_rank(t, generation) < self.stand_in_rank(&w, generation)
                 })
             });
+            if !tiled && !tiles_better {
+                return match whole {
+                    Some(key) => (false, PageLayers::One(key)),
+                    None => (true, PageLayers::Empty),
+                };
+            }
+            let mut layers = Vec::new();
             match whole {
                 Some(key) => layers.push(key),
                 None => paper = true,
@@ -517,19 +579,21 @@ impl Model {
             if tiles_better {
                 layers.extend(tiles);
             }
-        } else if !tiled {
-            layers.extend(self.fallback_key(page, generation));
+            if tiled {
+                layers.extend(self.cache.keys_of_page(page).iter().copied().filter(|k| {
+                    k.tile.is_some() && self.is_current(k, generation) && tile_visible(k)
+                }));
+            }
+            return (paper, PageLayers::Many(layers));
         }
-        if tiled {
-            layers.extend(
-                self.cache
-                    .keys_of_page(page)
-                    .iter()
-                    .copied()
-                    .filter(|k| k.tile.is_some() && self.is_current(k, generation)),
-            );
-        }
-        (paper, layers)
+        let layers: Vec<PageKey> = self
+            .cache
+            .keys_of_page(page)
+            .iter()
+            .copied()
+            .filter(|k| k.tile.is_some() && self.is_current(k, generation) && tile_visible(k))
+            .collect();
+        (false, PageLayers::Many(layers))
     }
 
     /// True when `key` is of the current generation, scale and mode (what the view requests).
@@ -580,6 +644,34 @@ fn page_rect(layout: &PageLayout, page: u32, zoom: f64, view_width: f64) -> Rect
 
 fn graphene_rect(r: Rect) -> graphene::Rect {
     graphene::Rect::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32)
+}
+
+/// Target scroll offsets to put `rect` (bp) of `page` at a third of the view height,
+/// or `None` when `reveal == Reveal::IfHidden` and `rect` is already wholly inside the view.
+fn reveal_scroll(
+    layout: &PageLayout,
+    zoom: f64,
+    page: u32,
+    rect: PageRect,
+    view_size: (f64, f64),
+    scroll: (f64, f64),
+    reveal: Reveal,
+) -> Option<(f64, f64)> {
+    let (width, height) = view_size;
+    let (sx, sy) = scroll;
+    let (bx, by, bw, bh) = rect;
+    let (x, y) = layout.to_view(page, bx, by, zoom, width);
+    let box_rect = Rect::new(x, y, bw * zoom, bh * zoom);
+    let view = Rect::new(sx, sy, width, height);
+    if reveal == Reveal::IfHidden && view.contains(&box_rect) {
+        return None;
+    }
+    let new_x = if box_rect.x >= sx && box_rect.x + box_rect.width <= sx + width {
+        sx
+    } else {
+        box_rect.x + box_rect.width / 2.0 - width / 2.0
+    };
+    Some((new_x, box_rect.y - height / 3.0))
 }
 
 mod imp {
@@ -876,25 +968,19 @@ mod imp {
                     model.pending_reveal = None;
                     if generation == doc.generation && page < doc.layout.page_count() {
                         let zoom = model.zoom;
-                        let (bx, by, bw, bh) = rect;
-                        let (rx, ry) = doc.layout.to_view(page, bx, by, zoom, width);
-                        let box_rect = Rect::new(rx, ry, bw * zoom, bh * zoom);
-                        let view = Rect::new(target.0, target.1, width, height);
-                        let scroll = match reveal {
-                            Reveal::IfHidden if view.contains(&box_rect) => None,
-                            _ => {
-                                let new_x = if box_rect.x >= target.0
-                                    && box_rect.x + box_rect.width <= target.0 + width
-                                {
-                                    target.0
-                                } else {
-                                    box_rect.x + box_rect.width / 2.0 - width / 2.0
-                                };
-                                Some((new_x, box_rect.y - height / 3.0))
-                            }
-                        };
-                        if let Some(s) = scroll {
+                        if let Some(s) = reveal_scroll(
+                            &doc.layout,
+                            zoom,
+                            page,
+                            rect,
+                            (width, height),
+                            target,
+                            reveal,
+                        ) {
                             target = s;
+                        }
+                        if let Some(flash) = &mut model.flash {
+                            flash.started = Instant::now();
                         }
                         revealed = Some((generation, page, rect, zoom));
                     }
@@ -918,6 +1004,8 @@ mod imp {
                     zoom,
                     scroll,
                 });
+                self.animate_flash();
+                self.obj().queue_draw();
             }
             let pending = self.rerender_timer.borrow().is_some();
             if !first_render && (refit || (stale && !pending)) {
@@ -1102,7 +1190,7 @@ mod imp {
                 if paper_first {
                     snapshot.append_color(&paper, &graphene_rect(rect));
                 }
-                for key in layers {
+                for &key in layers.as_slice() {
                     let Some(texture) = model.cache.get(&key) else {
                         continue;
                     };
@@ -1165,13 +1253,30 @@ mod imp {
             }
 
             if let Some(flash) = &model.flash {
-                let t = flash.started.elapsed().as_secs_f64() / FLASH_DURATION.as_secs_f64();
-                if t < 1.0
+                let elapsed = flash.started.elapsed();
+                if elapsed < FLASH_DURATION
                     && let Some((_, page)) = pages.iter().find(|(p, _)| *p == flash.page)
                 {
-                    let alpha = (1.0 - t * t) as f32;
-                    let fill = gdk::RGBA::new(0.96, 0.83, 0.18, 0.45 * alpha);
-                    let edge = gdk::RGBA::new(0.90, 0.65, 0.04, 0.9 * alpha);
+                    let alpha = if elapsed <= FLASH_HOLD {
+                        1.0_f32
+                    } else {
+                        let fade_t = ((elapsed - FLASH_HOLD).as_secs_f64()
+                            / (FLASH_DURATION - FLASH_HOLD).as_secs_f64())
+                        .clamp(0.0, 1.0);
+                        let u = 1.0 - fade_t;
+                        (u * u) as f32
+                    };
+                    let (fill, edge) = if model.dark {
+                        (
+                            gdk::RGBA::new(1.0, 0.87, 0.28, 0.50 * alpha),
+                            gdk::RGBA::new(1.0, 0.78, 0.16, 0.95 * alpha),
+                        )
+                    } else {
+                        (
+                            gdk::RGBA::new(0.96, 0.83, 0.18, 0.45 * alpha),
+                            gdk::RGBA::new(0.90, 0.65, 0.04, 0.9 * alpha),
+                        )
+                    };
                     for &(x, y, w, h) in &flash.boxes {
                         let z = model.zoom;
                         // Zero-area boxes (SyncTeX reports some) still get a visible mark.
@@ -1261,6 +1366,7 @@ impl PdfView {
             model.doc = None;
             model.pending_reveal = None;
             model.cache.retain(|_| false);
+            model.has_stale_textures = false;
         }
         self.set_document(generation, page_sizes);
     }
@@ -1301,7 +1407,8 @@ impl PdfView {
         let imp = self.imp();
         let size = imp.view_size();
         let (sx, sy) = imp.scroll();
-        let layout = PageLayout::new(page_sizes, PAGE_GAP);
+        let spread = imp.model.borrow().spread;
+        let layout = PageLayout::with_spread(page_sizes, PAGE_GAP, spread);
         let (x, y) = {
             let mut model = imp.model.borrow_mut();
             let model = &mut *model;
@@ -1332,6 +1439,9 @@ impl PdfView {
                 // The PDF thread drops requests of older generations.
                 model.outstanding.clear();
                 model.flash = None;
+                if model.cache.len() > 0 {
+                    model.has_stale_textures = true;
+                }
             }
             position
         };
@@ -1353,33 +1463,23 @@ impl PdfView {
             stride,
             data,
         } = rendered;
-        let expected = usize::try_from(stride)
-            .ok()
-            .zip(usize::try_from(height).ok())
-            .map(|(s, h)| s * h);
-        if width <= 0 || height <= 0 || expected.is_none_or(|n| data.len() < n) {
+        let Some((texture, size)) = super::bgra_texture(width, height, stride, data) else {
             tracing::warn!("dropping a malformed page bitmap for {key:?}");
             return;
-        }
+        };
         let imp = self.imp();
         if !self.is_mapped() {
             imp.model.borrow_mut().outstanding.retain(|r| r.key != key);
+            return;
+        }
+        if imp.model.borrow().doc.as_ref().map(|d| d.generation) != Some(key.generation) {
             return;
         }
         let view = imp.view_size();
         let (width_px, height_px) = view;
         let scroll = imp.scroll();
         let (sx, sy) = scroll;
-        let bytes = glib::Bytes::from_owned(data);
-        let size = bytes.len();
-        let texture = gdk::MemoryTexture::new(
-            width,
-            height,
-            gdk::MemoryFormat::B8g8r8a8Premultiplied,
-            &bytes,
-            stride as usize,
-        );
-        {
+        let needs_draw = {
             let mut model = imp.model.borrow_mut();
             let Some(generation) = model.doc.as_ref().map(|d| d.generation) else {
                 return;
@@ -1390,18 +1490,23 @@ impl PdfView {
             model.outstanding.retain(|r| r.key != key);
             model.received += 1;
             // The bitmaps the view needs now are never evicted for this one.
-            let needed: HashSet<PageKey> = model
-                .working_set(view, scroll, model.extra.clone())
-                .into_iter()
-                .collect();
-            model
-                .cache
-                .insert_keeping(key, texture.upcast(), size, |k| needed.contains(k));
+            let inserted = if model.cache.fits_without_eviction(&key, size) {
+                model.cache.insert_keeping(key, texture, size, |_| false)
+            } else {
+                let needed = model.working_set(view, scroll, model.extra.clone());
+                model
+                    .cache
+                    .insert_keeping(key, texture, size, |k| needed.contains(k))
+            };
+            if inserted && key.dark != model.dark {
+                model.has_stale_textures = true;
+            }
             // Once every visible page of this generation is there in the current mode, older
             // generations and the other mode go.
             let viewport = Rect::new(sx, sy, width_px, height_px);
             let visible = model.visible(sy, height_px);
-            if model.cache.len() > 0
+            if model.has_stale_textures
+                && model.cache.len() > 0
                 && visible
                     .clone()
                     .all(|p| model.page_complete(p, width_px, viewport))
@@ -1410,9 +1515,22 @@ impl PdfView {
                 model
                     .cache
                     .retain(|k| k.generation == generation && k.dark == dark);
+                model.has_stale_textures = false;
             }
+            visible.contains(&key.page)
+                && match key.tile {
+                    None => true,
+                    Some(tile) => model.doc.as_ref().is_some_and(|doc| {
+                        let size_bp = doc.layout.page_size(key.page).unwrap_or((1.0, 1.0));
+                        let rect = page_rect(&doc.layout, key.page, model.zoom, width_px);
+                        geometry::tile_view_rect(size_bp, key.scale_q, tile, rect)
+                            .intersects(&viewport)
+                    }),
+                }
+        };
+        if needs_draw {
+            self.queue_draw();
         }
-        self.queue_draw();
     }
 
     /// The generation shown, if any.
@@ -1514,6 +1632,60 @@ impl PdfView {
         self.imp().model.borrow().fit
     }
 
+    /// How pages are arranged in rows (`Single`, `Facing`, or `FacingCover`).
+    pub fn spread(&self) -> SpreadMode {
+        self.imp().model.borrow().spread
+    }
+
+    /// Switches the spread layout (`Single`, `Facing`, or `FacingCover`), keeping the current
+    /// scroll anchor and refitting the zoom when a fit mode is active.
+    pub fn set_spread(&self, spread: SpreadMode) {
+        let imp = self.imp();
+        let size = imp.view_size();
+        let (sx, sy) = imp.scroll();
+        let change = {
+            let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
+            if model.spread == spread {
+                return;
+            }
+            model.spread = spread;
+            model.held = None;
+            let mut target = (sx, sy);
+            let mut zoom_changed = false;
+            if let Some(doc) = &mut model.doc {
+                let anchor = doc.layout.anchor_at(sy, sx, model.zoom);
+                doc.layout.set_spread(spread);
+                if model.fit != Fit::None {
+                    match fit_zoom(model.fit, &doc.layout, size) {
+                        Some(zoom) => {
+                            zoom_changed = (zoom - model.zoom).abs() > 1e-9;
+                            model.zoom = zoom;
+                            model.fitted = size;
+                        }
+                        None => model.fitted = (0.0, 0.0),
+                    }
+                }
+                let x = if model.fit != Fit::None {
+                    0.0
+                } else {
+                    anchor.x
+                };
+                target = (x, doc.layout.y_for_anchor(anchor, model.zoom));
+            }
+            let stale =
+                model.target_q != 0 && model.target_q != scale_q(model.zoom, model.device_scale);
+            (target.0, target.1, zoom_changed || stale)
+        };
+        imp.configure_adjustments(change.0, change.1);
+        if change.2 {
+            imp.schedule_rerender();
+        }
+        imp.schedule_update();
+        self.queue_draw();
+        imp.emit_changed();
+    }
+
     /// Sets the zoom, keeping the document point at `anchor` (widget coordinates; the view
     /// centre when `None`) in place. Leaves the fit modes ([`Fit::None`]). The textures on
     /// screen are stretched at once and re-rendered after [`RERENDER_DELAY`].
@@ -1600,8 +1772,20 @@ impl PdfView {
     /// the textures of the other mode are drawn recoloured, so the switch shows at once.
     pub fn set_dark(&self, dark: bool) {
         let imp = self.imp();
-        let changed = std::mem::replace(&mut imp.model.borrow_mut().dark, dark) != dark;
+        let changed = {
+            let mut model = imp.model.borrow_mut();
+            let changed = std::mem::replace(&mut model.dark, dark) != dark;
+            if changed && model.cache.len() > 0 {
+                model.has_stale_textures = true;
+            }
+            changed
+        };
         if changed {
+            if dark {
+                self.add_css_class("dark-pages");
+            } else {
+                self.remove_css_class("dark-pages");
+            }
             imp.schedule_update();
             self.queue_draw();
             imp.emit_changed();
@@ -1636,21 +1820,15 @@ impl PdfView {
             let generation = doc.generation;
             let scroll = if allocated {
                 model.pending_reveal = None;
-                let zoom = model.zoom;
-                let (x, y) = doc.layout.to_view(page, bx, by, zoom, width);
-                let target = Rect::new(x, y, bw * zoom, bh * zoom);
-                let view = Rect::new(sx, sy, width, height);
-                match reveal {
-                    Reveal::IfHidden if view.contains(&target) => None,
-                    _ => {
-                        let new_x = if target.x >= sx && target.x + target.width <= sx + width {
-                            sx
-                        } else {
-                            target.x + target.width / 2.0 - width / 2.0
-                        };
-                        Some((new_x, target.y - height / 3.0))
-                    }
-                }
+                reveal_scroll(
+                    &doc.layout,
+                    model.zoom,
+                    page,
+                    (bx, by, bw, bh),
+                    (width, height),
+                    (sx, sy),
+                    reveal,
+                )
             } else {
                 model.pending_reveal = Some((generation, page, (bx, by, bw, bh), reveal));
                 None
@@ -1712,29 +1890,6 @@ impl PdfView {
         true
     }
 
-    /// Inverse search from what the view shows (the Source button): calls the inverse handler
-    /// with [`PdfView::sync_point`]. Returns false when no document is shown.
-    pub fn inverse_search_current(&self) -> bool {
-        let Some((page, x_bp, y_bp)) = self.sync_point() else {
-            return false;
-        };
-        let inverse = self.imp().inverse.borrow().clone();
-        if let Some(inverse) = inverse {
-            inverse(page, x_bp, y_bp);
-        }
-        true
-    }
-
-    /// The point of what the view shows that the Source button searches the source for: the
-    /// middle of [`PdfView::shown_highlight`], else [`PdfView::current_page_middle`]. 0-based
-    /// page and point in bp.
-    pub fn sync_point(&self) -> Option<(u32, f64, f64)> {
-        match self.shown_highlight() {
-            Some((page, (x, y, w, h))) => Some((page, x + w / 2.0, y + h / 2.0)),
-            None => self.current_page_middle(),
-        }
-    }
-
     /// The last SyncTeX highlight's 0-based page and first box (bp), as [`PdfView::flash_boxes`]
     /// got them, while the view has not moved since (also after the highlight faded).
     pub fn shown_highlight(&self) -> Option<(u32, PageRect)> {
@@ -1753,9 +1908,10 @@ impl PdfView {
     }
 
     /// Prioritized candidate points of what the view shows for the Source button (`win.sync-inverse`):
-    /// starts with [`PdfView::sync_point`] (the center of the visible portion of the current page),
-    /// then probes outward vertically and across left/right columns so a Table of Contents, figure,
-    /// bibliography, or two-column gutter at the center still resolves to user source on that page.
+    /// starts with the center of [`PdfView::shown_highlight`] (if unmoved) and the center of the
+    /// visible portion of the current page, then probes outward vertically and across left/right
+    /// columns so a Table of Contents, figure, bibliography, or two-column gutter at the center
+    /// still resolves to user source on that page.
     pub fn sync_points(&self) -> Vec<(u32, f64, f64)> {
         let mut points = Vec::new();
         if let Some((page, (x, y, w, h))) = self.shown_highlight() {
@@ -1795,32 +1951,6 @@ impl PdfView {
             }
         }
         points
-    }
-
-    /// The middle of the part of the current page ([`PdfView::current_page`], the toolbar's
-    /// page number) that the view shows: 0-based page and point in bp.
-    pub fn current_page_middle(&self) -> Option<(u32, f64, f64)> {
-        let imp = self.imp();
-        let page = self.current_page();
-        let (width, height) = imp.view_size();
-        let (sx, sy) = imp.scroll();
-        let model = imp.model.borrow();
-        let rect = page_rect(&model.doc.as_ref()?.layout, page, model.zoom, width);
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return None;
-        }
-        // From the page's start along one axis; the page's own middle when none of it is shown.
-        let middle = |start: f64, len: f64, scroll: f64, extent: f64| {
-            let (a, b) = (start.max(scroll), (start + len).min(scroll + extent));
-            if a < b {
-                (a + b) / 2.0 - start
-            } else {
-                len / 2.0
-            }
-        };
-        let x = middle(rect.x, rect.width, sx, width);
-        let y = middle(rect.y, rect.height, sy, height);
-        Some((page, x / model.zoom, y / model.zoom))
     }
 
     /// The 0-based pages intersecting the view.
@@ -1901,6 +2031,7 @@ impl PdfView {
         model
             .layers(page, generation, width, Rect::new(sx, sy, width, height))
             .1
+            .into_vec()
     }
 
     /// Bytes of bitmap data in the texture cache.
@@ -1933,6 +2064,7 @@ impl PdfView {
                     && k.dark == dark
                     && visible.contains(&k.page)
             });
+            model.has_stale_textures = false;
         }
         imp.cancel_requests();
     }
@@ -1950,7 +2082,9 @@ impl PdfView {
                 model.search.insert(page, matches);
             }
         }
-        self.queue_draw();
+        if self.visible_pages().contains(&page) {
+            self.queue_draw();
+        }
     }
 
     /// Removes every search match and the current one.
@@ -2001,18 +2135,18 @@ impl PdfView {
             if page >= doc.layout.page_count() {
                 return false;
             }
-            let zoom = model.zoom;
-            let (x, y) = doc.layout.to_view(page, rect.0, rect.1, zoom, width);
-            let target = Rect::new(x, y, rect.2 * zoom, rect.3 * zoom);
-            if Rect::new(sx, sy, width, height).contains(&target) {
+            let Some(target) = reveal_scroll(
+                &doc.layout,
+                model.zoom,
+                page,
+                rect,
+                (width, height),
+                (sx, sy),
+                Reveal::IfHidden,
+            ) else {
                 return false;
-            }
-            let new_x = if target.x >= sx && target.x + target.width <= sx + width {
-                sx
-            } else {
-                target.x + target.width / 2.0 - width / 2.0
             };
-            (new_x, target.y - height / 3.0)
+            target
         };
         self.set_scroll_position(target.0, target.1);
         true
@@ -2102,11 +2236,6 @@ impl PdfView {
         model.doc.as_ref()?.layout.page_size(page)
     }
 
-    /// Stops keeping the anchor of [`PdfView::hold_anchor`].
-    pub fn release_anchor(&self) {
-        self.imp().model.borrow_mut().held = None;
-    }
-
     /// The texture of the whole 0-based `page` of the shown generation at the current render
     /// scale, if it is cached (the link preview borrows it), and whether it is the dark page:
     /// the one of the current mode if there is one, else the other.
@@ -2182,7 +2311,7 @@ impl PdfView {
             }
             let factor = match controller.unit() {
                 gdk::ScrollUnit::Wheel => WHEEL_ZOOM_STEP.powf(-dy),
-                _ => (-dy * 0.01).exp(),
+                _ => (-dy * 0.01).clamp(-0.5, 0.5).exp(),
             };
             let pointer = view.imp().model.borrow().pointer;
             view.zoom_by(factor, pointer);
@@ -2268,6 +2397,28 @@ impl PdfView {
     }
 
     fn scroll_pages(&self, pages: f64) {
+        if self.fit() == Fit::Page {
+            let current = self.current_page();
+            let target = {
+                let model = self.imp().model.borrow();
+                model.doc.as_ref().and_then(|doc| {
+                    let count = doc.layout.page_count();
+                    if count == 0 {
+                        return None;
+                    }
+                    let row = doc.layout.spread_pages(current);
+                    Some(if pages > 0.0 {
+                        row.end.min(count - 1)
+                    } else {
+                        row.start.saturating_sub(1)
+                    })
+                })
+            };
+            if let Some(page) = target {
+                self.goto_page(page);
+            }
+            return;
+        }
         let height = f64::from(self.height());
         self.scroll_by(pages * height * 0.9);
     }

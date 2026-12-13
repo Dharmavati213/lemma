@@ -30,19 +30,17 @@ use lemma_build::BuildStatus;
 use lemma_syntax::ProjectIndex;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Styles of the status item and its popover.
 const CSS: &str = "
 .lemma-wordcount { padding: 0 6px; min-height: 0; }
 .lemma-wordcount-popover { min-width: 280px; }
-.lemma-wordcount-popover .lemma-wordcount-total { font-size: 1.25em; font-weight: 700; }
 .lemma-wordcount-popover row { padding: 2px 4px; min-height: 0; }
 ";
 
@@ -193,31 +191,69 @@ fn clean_title(title: &str) -> String {
 /// `large.tex`). The status item then offers to count on a click.
 pub const AUTO_MAX_BYTES: u64 = 1 << 20;
 
-/// Stops a document count from another thread: [`Stop::stop`] kills texcount right away, so a
+/// How long [`Counter::end`] waits for a stopped texcount to be killed and reaped before the
+/// process exits.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// Stops a document count from another thread: [`Stop::stop`] cancels texcount, and
+/// [`Stop::wait`] waits until `run_with_timeout` has killed its process group and reaped it so a
 /// count stopped by the window closing or the application quitting (whose jobs thread ends with
 /// the process) leaves no texcount running.
 #[derive(Debug, Default)]
 pub struct Stop {
     stopped: AtomicBool,
-    /// texcount, while it runs.
-    child: Mutex<Option<Child>>,
+    /// Number of subprocesses currently running under this `Stop`.
+    active: Mutex<usize>,
+    done: Condvar,
+}
+
+struct ActiveGuard<'a>(&'a Stop);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = crate::fsutil::lock(&self.0.active);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.0.done.notify_all();
+        }
+    }
 }
 
 impl Stop {
     /// Stops the count ([`CountError::Cancelled`]).
     pub fn stop(&self) {
+        let _guard = crate::fsutil::lock(&self.active);
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(child) = self.lock().as_mut() {
-            let _ = child.kill();
+    }
+
+    /// Waits up to `timeout` for any subprocess started with this `Stop` to finish stopping.
+    fn wait(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut active = crate::fsutil::lock(&self.active);
+        while *active > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            active = self
+                .done
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
+    }
+
+    fn enter(&self) -> Option<ActiveGuard<'_>> {
+        let mut active = crate::fsutil::lock(&self.active);
+        if self.is_stopped() {
+            return None;
+        }
+        *active += 1;
+        Some(ActiveGuard(self))
     }
 
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
-        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -230,61 +266,35 @@ pub fn count_document(program: &Path, root: &Path, stop: &Stop) -> Result<WordCo
         .ok_or_else(|| CountError::Failed("no file name".into()))?;
     let mut file = std::ffi::OsString::from("./");
     file.push(name);
-    if stop.is_stopped() {
-        return Err(CountError::Cancelled);
-    }
-    let mut child = lemma_core::process::command(program)
-        .args(["-merge", "-sum", "-sub=section"])
+    let mut cmd = lemma_core::process::command(program);
+    cmd.args(["-merge", "-sum", "-sub=section"])
         .arg(&file)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(spawn_error)?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let status = wait_for(child, stop);
-    let out = reader.join().unwrap_or_default();
-    let status = status?;
-    let out = String::from_utf8_lossy(&out);
+        .current_dir(dir);
+    let output = run_texcount(&mut cmd, None, stop)?;
+    let status = output
+        .status
+        .ok_or_else(|| CountError::Failed("texcount did not exit".into()))?;
+    let out = String::from_utf8_lossy(&output.stdout);
     parse(&out).ok_or_else(|| CountError::Failed(format!("unexpected output ({status})")))
 }
 
-/// Waits for texcount, held in `stop` while it runs: [`Stop::stop`] kills it
-/// ([`CountError::Cancelled`]).
-fn wait_for(child: Child, stop: &Stop) -> Result<ExitStatus, CountError> {
-    stop.lock().replace(child);
-    loop {
-        let mut guard = stop.lock();
-        if stop.is_stopped() {
-            // Out of the lock first: `Stop::stop` on the main thread must not wait for this.
-            let mut child = guard.take().expect("the running texcount");
-            drop(guard);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CountError::Cancelled);
-        }
-        let waited = guard.as_mut().expect("the running texcount").try_wait();
-        match waited {
-            Ok(Some(status)) => {
-                guard.take();
-                return Ok(status);
-            }
-            Ok(None) => {
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                guard.take();
-                return Err(CountError::Failed(e.to_string()));
-            }
-        }
+/// Runs `cmd` (optionally feeding `stdin`) until it exits or `stop` cancels it, killing its
+/// process group / job and reaping it before returning.
+fn run_texcount(
+    cmd: &mut std::process::Command,
+    stdin: Option<&[u8]>,
+    stop: &Stop,
+) -> Result<lemma_core::process::RunOutput, CountError> {
+    let Some(_active) = stop.enter() else {
+        return Err(CountError::Cancelled);
+    };
+    let output =
+        lemma_core::process::run_with_timeout(cmd, stdin, Duration::MAX, Some(&stop.stopped))
+            .map_err(spawn_error)?;
+    if output.cancelled {
+        return Err(CountError::Cancelled);
     }
+    Ok(output)
 }
 
 /// The size in bytes of `root` and the files it includes (`\input`, `\include`, `\subfile`,
@@ -326,46 +336,184 @@ pub fn project_size(root: &Path, limit: u64) -> u64 {
 /// Latin-1 chapter includes its files as a UTF-8 one does); empty for anything else. Opening a
 /// FIFO does not wait for a writer, and a device such as `/dev/zero` is not read.
 fn read_source(path: &Path, cap: u64) -> String {
-    let Ok(file) = crate::fsutil::open_nonblocking(path) else {
-        return String::new();
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return String::new();
-    }
-    let mut bytes = Vec::new();
-    let _ = file.take(cap).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    crate::fsutil::read_regular_prefix(path, cap).unwrap_or_default()
 }
 
 /// Counts the words of `text` (a selection; blocking). [`Stop::stop`] on `stop` kills texcount
 /// ([`CountError::Cancelled`]): a few MB of selection keep it busy for tens of seconds.
 pub fn count_text(program: &Path, text: &str, stop: &Stop) -> Result<u64, CountError> {
-    if stop.is_stopped() {
-        return Err(CountError::Cancelled);
-    }
-    let mut child = lemma_core::process::command(program)
-        .args(["-1", "-sum", "-utf8", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(spawn_error)?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let input = text.as_bytes().to_vec();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        stdout.read_to_string(&mut out).map(|_| out)
-    });
-    let status = wait_for(child, stop);
-    let _ = writer.join();
-    let read = reader.join().unwrap_or_else(|_| Ok(String::new()));
-    status?;
-    let out = read.map_err(|e| CountError::Failed(e.to_string()))?;
+    let mut cmd = lemma_core::process::command(program);
+    cmd.args(["-1", "-sum", "-utf8", "-"]);
+    let output = run_texcount(&mut cmd, Some(text.as_bytes()), stop)?;
+    let out = String::from_utf8(output.stdout).map_err(|e| CountError::Failed(e.to_string()))?;
     parse_single(&out).ok_or_else(|| CountError::Failed(format!("unexpected output {out:?}")))
+}
+
+/// Files in `index` reachable from `root`, matching `root` even if the index keyed it by its
+/// normalized or canonical path.
+fn project_files_in_index(index: &ProjectIndex, root: &Path) -> Vec<PathBuf> {
+    if index.files.contains_key(root) {
+        return index.project_files(root);
+    }
+    let clean = crate::fsutil::clean_path(root);
+    if index.files.contains_key(&clean) {
+        return index.project_files(&clean);
+    }
+    if let Ok(canon) = lemma_core::canonicalize(root)
+        && index.files.contains_key(&canon)
+    {
+        return index.project_files(&canon);
+    }
+    index.project_files(root)
+}
+
+/// Counts theorem-like environments (level-7 [`lemma_syntax::OutlineItem`]s) across all indexed
+/// project files reachable from `root`.
+fn project_theorem_count(index: &ProjectIndex, root: &Path) -> u64 {
+    project_files_in_index(index, root)
+        .iter()
+        .filter_map(|path| index.files.get(path))
+        .flat_map(|file| &file.outline)
+        .filter(|item| item.level == 7)
+        .count() as u64
+}
+
+/// Maps a texcount subcount kind (`"Section"`, `"Chapter"`, …) to an `OutlineItem::level`.
+fn section_kind_level(kind: &str) -> Option<u8> {
+    if kind.eq_ignore_ascii_case("part") {
+        Some(0)
+    } else if kind.eq_ignore_ascii_case("chapter") {
+        Some(1)
+    } else if kind.eq_ignore_ascii_case("section") {
+        Some(2)
+    } else if kind.eq_ignore_ascii_case("subsection") {
+        Some(3)
+    } else if kind.eq_ignore_ascii_case("subsubsection") {
+        Some(4)
+    } else if kind.eq_ignore_ascii_case("paragraph") {
+        Some(5)
+    } else if kind.eq_ignore_ascii_case("subparagraph") {
+        Some(6)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a section title for matching texcount output against `ProjectIndex` headings
+/// (strips grouping braces and collapses whitespace).
+fn normalize_heading(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut prev_space = true;
+    for c in title.chars() {
+        if c == '{' || c == '}' {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Resolves each texcount section row to its `(file, 0-based line)` in `index` for click-to-jump.
+fn resolve_section_targets(
+    index: &ProjectIndex,
+    root: &Path,
+    sections: &[&SectionCount],
+) -> Vec<Option<(PathBuf, u32)>> {
+    struct Candidate {
+        path: PathBuf,
+        line: u32,
+        level: u8,
+        title: String,
+    }
+    let candidates: Vec<Candidate> = project_files_in_index(index, root)
+        .into_iter()
+        .flat_map(|path| {
+            let items: Vec<Candidate> = index
+                .files
+                .get(&path)
+                .into_iter()
+                .flat_map(|file| &file.outline)
+                .filter(|item| item.level <= 6)
+                .map(|item| Candidate {
+                    path: path.clone(),
+                    line: item.line,
+                    level: item.level,
+                    title: normalize_heading(&item.title),
+                })
+                .collect();
+            items
+        })
+        .collect();
+    let mut used = vec![false; candidates.len()];
+    sections
+        .iter()
+        .map(|section| {
+            if section.kind.is_empty() {
+                return Some((root.to_path_buf(), 0));
+            }
+            let wanted_level = section_kind_level(&section.kind);
+            let wanted_title = normalize_heading(&section.title);
+            let pick =
+                wanted_level
+                    .and_then(|lvl| {
+                        candidates.iter().enumerate().position(|(i, c)| {
+                            !used[i] && c.level == lvl && c.title == wanted_title
+                        })
+                    })
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .enumerate()
+                            .position(|(i, c)| !used[i] && c.title == wanted_title)
+                    })
+                    .or_else(|| {
+                        candidates.iter().enumerate().position(|(i, c)| {
+                            !used[i] && c.title.eq_ignore_ascii_case(&wanted_title)
+                        })
+                    });
+            pick.map(|i| {
+                used[i] = true;
+                (candidates[i].path.clone(), candidates[i].line)
+            })
+        })
+        .collect()
+}
+
+/// Subtitle line under the total word count: file name, optional PDF page count, and reading time.
+fn format_subtitle(root: &Path, total: u64, pdf_pages: Option<u32>) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let name = root
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    if !name.is_empty() {
+        parts.push(name);
+    }
+    if let Some(pages) = pdf_pages.filter(|&n| n > 0) {
+        parts.push(format!(
+            "{} {}",
+            format_count(u64::from(pages)),
+            if pages == 1 { "page" } else { "pages" }
+        ));
+    }
+    let read_time = if total == 0 {
+        "0 min read".to_owned()
+    } else {
+        let mins = ((total + 100) / 200).max(1);
+        format!("~{} min read", format_count(mins))
+    };
+    parts.push(read_time);
+    parts.join(" · ")
 }
 
 /// The number `texcount -1` prints (maybe followed by `(errors:1)`).
@@ -711,6 +859,12 @@ impl Counter {
         for stop in self.asked.borrow().iter() {
             stop.stop();
         }
+        if let Some(stop) = self.running.borrow().as_ref() {
+            stop.wait(STOP_WAIT);
+        }
+        for stop in self.asked.borrow().iter() {
+            stop.wait(STOP_WAIT);
+        }
     }
 
     fn refresh_visibility(&self, state: &WindowState) {
@@ -867,7 +1021,7 @@ impl Counter {
     }
 
     /// The popover's content: the total, its parts, the sections and the selection.
-    fn fill_popover(&self) {
+    fn fill_popover(self: &Rc<Self>) {
         while let Some(child) = self.content.first_child() {
             self.content.remove(&child);
         }
@@ -891,43 +1045,57 @@ impl Counter {
             );
             return;
         };
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        header.append(
+        let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let title_col = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        title_col.append(
             &gtk::Label::builder()
                 .label(words_label(count.total))
                 .xalign(0.0)
-                .css_classes(["lemma-wordcount-total", "numeric"])
+                .css_classes(["title-2", "numeric"])
                 .build(),
         );
-        let name = root
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let mut parts = vec![
-            format!("{} in text", format_count(count.text)),
-            format!("{} in headings", format_count(count.headers)),
-        ];
-        if count.captions > 0 {
-            parts.push(format!("{} in captions", format_count(count.captions)));
-        }
-        let formulas = count.inline_formulas + count.displayed_formulas;
-        if formulas > 0 {
-            parts.push(format!(
-                "{} {}",
-                format_count(formulas),
-                if formulas == 1 { "formula" } else { "formulas" }
-            ));
-        }
-        header.append(
+        let state = self.state.upgrade();
+        let pdf_pages = state
+            .as_ref()
+            .and_then(|s| s.pdf.get())
+            .filter(|pdf| pdf.pdf().is_some())
+            .map(|pdf| pdf.view().page_count())
+            .filter(|&n| n > 0);
+        let subtitle = format_subtitle(root, count.total, pdf_pages);
+        title_col.append(
             &gtk::Label::builder()
-                .label(format!("{name} · {}", parts.join(" · ")))
+                .label(subtitle)
                 .xalign(0.0)
                 .wrap(true)
-                .max_width_chars(40)
+                .max_width_chars(36)
                 .css_classes(["caption", "dim-label"])
                 .build(),
         );
+        let recount = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Recount Words")
+            .valign(gtk::Align::Start)
+            .css_classes(["flat"])
+            .sensitive(self.running.borrow().is_none())
+            .build();
+        recount.update_property(&[gtk::accessible::Property::Label("Recount Words")]);
+        let weak = Rc::downgrade(self);
+        let recount_root = root.clone();
+        recount.connect_clicked(move |btn| {
+            if let Some(counter) = weak.upgrade() {
+                btn.set_sensitive(false);
+                counter.count(recount_root.clone(), false);
+            }
+        });
+        header_row.append(&title_col);
+        header_row.append(&recount);
+        self.content.append(&header_row);
         if count.errors {
-            header.append(
+            self.content.append(
                 &gtk::Label::builder()
                     .label("texcount could not read every included file")
                     .xalign(0.0)
@@ -935,18 +1103,87 @@ impl Counter {
                     .build(),
             );
         }
-        self.content.append(&header);
+        let prose = count.text + count.headers + count.captions;
         let sections: Vec<&SectionCount> = count
             .sections
             .iter()
             .filter(|s| s.words > 0 || !s.title.is_empty())
             .collect();
+        let (theorems, targets) = match state.as_ref() {
+            Some(state) => {
+                let index = state.workspace.index.borrow();
+                (
+                    project_theorem_count(&index, root),
+                    resolve_section_targets(&index, root, &sections),
+                )
+            }
+            None => (0, vec![None; sections.len()]),
+        };
+        let grid = gtk::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(16)
+            .column_homogeneous(true)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(10)
+            .margin_end(10)
+            .build();
+        let stat_cell = |label: &str, value: u64, tooltip: Option<String>| {
+            let cell = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            if let Some(tip) = tooltip {
+                cell.set_tooltip_text(Some(&tip));
+            }
+            cell.append(
+                &gtk::Label::builder()
+                    .label(label)
+                    .xalign(0.0)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            cell.append(
+                &gtk::Label::builder()
+                    .label(format_count(value))
+                    .xalign(0.0)
+                    .css_classes(["heading", "numeric"])
+                    .build(),
+            );
+            cell
+        };
+        let prose_tip = format!(
+            "{} text · {} headings · {} captions",
+            format_count(count.text),
+            format_count(count.headers),
+            format_count(count.captions)
+        );
+        grid.attach(&stat_cell("Prose", prose, Some(prose_tip)), 0, 0, 1, 1);
+        grid.attach(
+            &stat_cell("Inline Math", count.inline_formulas, None),
+            1,
+            0,
+            1,
+            1,
+        );
+        grid.attach(
+            &stat_cell("Displayed Eqs", count.displayed_formulas, None),
+            0,
+            1,
+            1,
+            1,
+        );
+        grid.attach(&stat_cell("Theorems / Results", theorems, None), 1, 1, 1, 1);
+        let stats_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        stats_card.append(&grid);
+        self.content.append(&stats_card);
         if !sections.is_empty() {
             let list = gtk::ListBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
+                .activate_on_single_click(true)
                 .css_classes(["boxed-list"])
                 .build();
-            for section in sections {
+            for (section, target) in sections.iter().zip(&targets) {
                 let title = if section.kind.is_empty() {
                     "Before the first heading".to_owned()
                 } else {
@@ -957,17 +1194,21 @@ impl Counter {
                 row.set_margin_bottom(4);
                 row.set_margin_start(8);
                 row.set_margin_end(8);
+                let tooltip = match (section.kind.is_empty(), target) {
+                    (true, Some(_)) => "Jump to start of document".to_owned(),
+                    (true, None) => title.clone(),
+                    (false, Some((_, line))) => {
+                        format!("{}: {} (line {})", section.kind, section.title, line + 1)
+                    }
+                    (false, None) => format!("{}: {}", section.kind, section.title),
+                };
                 let name = gtk::Label::builder()
                     .label(&title)
                     .xalign(0.0)
                     .hexpand(true)
                     .ellipsize(pango::EllipsizeMode::End)
                     .max_width_chars(36)
-                    .tooltip_text(if section.kind.is_empty() {
-                        title.clone()
-                    } else {
-                        format!("{}: {}", section.kind, section.title)
-                    })
+                    .tooltip_text(&tooltip)
                     .build();
                 if section.kind == "Part" || section.kind == "Chapter" {
                     name.add_css_class("heading");
@@ -982,8 +1223,37 @@ impl Counter {
                         .css_classes(["numeric", "dim-label"])
                         .build(),
                 );
-                list.append(&row);
+                let list_row = gtk::ListBoxRow::builder()
+                    .activatable(target.is_some())
+                    .selectable(false)
+                    .child(&row)
+                    .build();
+                list.append(&list_row);
             }
+            let weak_state = self.state.clone();
+            let popover = self.popover.clone();
+            list.connect_row_activated(move |_, row| {
+                let Ok(idx) = usize::try_from(row.index()) else {
+                    return;
+                };
+                let Some(Some((path, line))) = targets.get(idx).cloned() else {
+                    return;
+                };
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                popover.popdown();
+                let target = crate::editor::goto::GotoTarget::Line {
+                    path,
+                    line,
+                    find: None,
+                };
+                glib::spawn_future_local(async move {
+                    if let Err(e) = crate::editor::goto::navigate(&state, target).await {
+                        state.toast(&e);
+                    }
+                });
+            });
             let scroller = gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
@@ -1141,11 +1411,96 @@ mod tests {
         thread.join().unwrap();
         assert!(matches!(result, Err(CountError::Cancelled)), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(stop.lock().is_none(), "texcount is not held after the stop");
+        assert_eq!(
+            *crate::fsutil::lock(&stop.active),
+            0,
+            "texcount is not active after the stop"
+        );
         assert!(matches!(
             count_text(&program, "word", &stop),
             Err(CountError::Cancelled)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_includes_pdf_pages_when_loaded() {
+        let root = Path::new("/proj/main.tex");
+        assert_eq!(format_subtitle(root, 0, None), "main.tex · 0 min read");
+        assert_eq!(format_subtitle(root, 1200, None), "main.tex · ~6 min read");
+        assert_eq!(
+            format_subtitle(root, 1200, Some(1)),
+            "main.tex · 1 page · ~6 min read"
+        );
+        assert_eq!(
+            format_subtitle(root, 1200, Some(12)),
+            "main.tex · 12 pages · ~6 min read"
+        );
+        assert_eq!(
+            format_subtitle(root, 1200, Some(0)),
+            "main.tex · ~6 min read"
+        );
+    }
+
+    #[test]
+    fn theorem_count_and_section_targets_span_project_files() {
+        let mut index = ProjectIndex::default();
+        let main = PathBuf::from("/proj/main.tex");
+        let ch = PathBuf::from("/proj/chapters/yoneda.tex");
+        let main_text = "\\documentclass{article}\n\
+            \\newtheorem{theorem}{Theorem}\n\
+            \\newtheorem{lemma}{Lemma}\n\
+            \\begin{document}\n\
+            \\section{Introduction}\n\
+            \\begin{theorem}A\\end{theorem}\n\
+            \\input{chapters/yoneda}\n\
+            \\section{Introduction}\n\
+            \\end{document}\n";
+        let ch_text = "\\section{The {Yoneda} lemma}\\label{sec:yoneda}\n\
+            \\begin{lemma}B\\end{lemma}\n\
+            \\begin{theorem}C\\end{theorem}\n";
+        index.update_file(main.clone(), Arc::new(lemma_syntax::index_file(main_text)));
+        index.update_file(ch.clone(), Arc::new(lemma_syntax::index_file(ch_text)));
+        assert_eq!(project_theorem_count(&index, &main), 3);
+
+        let rows = [
+            SectionCount {
+                kind: String::new(),
+                title: String::new(),
+                words: 10,
+            },
+            SectionCount {
+                kind: "Section".into(),
+                title: "Introduction".into(),
+                words: 20,
+            },
+            SectionCount {
+                kind: "Section".into(),
+                title: "The {Yoneda} lemma".into(),
+                words: 30,
+            },
+            SectionCount {
+                kind: "Section".into(),
+                title: "Introduction".into(),
+                words: 15,
+            },
+            SectionCount {
+                kind: "Section".into(),
+                title: "Missing".into(),
+                words: 5,
+            },
+        ];
+        let refs: Vec<&SectionCount> = rows.iter().collect();
+        let targets = resolve_section_targets(&index, &main, &refs);
+        assert_eq!(
+            targets,
+            vec![
+                Some((main.clone(), 0)),
+                Some((main.clone(), 4)),
+                Some((ch.clone(), 0)),
+                Some((main.clone(), 7)),
+                None,
+            ]
+        );
     }
 }

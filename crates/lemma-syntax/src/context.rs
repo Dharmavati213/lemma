@@ -278,8 +278,8 @@ pub(crate) static COMMANDS: &[(&str, Shape)] = &[
     // References.
     (
         "ref pageref eqref autoref Autoref nameref Nameref vref Vref fref Fref cref Cref \
-         cpageref Cpageref labelcref labelcpageref namecref nameCref lcnamecref zref zpageref \
-         subref",
+         cpageref Cpageref labelcref labelcpageref namecref nameCref lcnamecref namecrefs \
+         nameCrefs lcnamecrefs zref zpageref subref",
         Shape::new(None, &[REF]),
     ),
     ("vpageref Vpageref", Shape::new(PLAIN_OPT, &[REF])),
@@ -287,8 +287,12 @@ pub(crate) static COMMANDS: &[(&str, Shape)] = &[
     // `\hyperref[label]{text}`.
     ("hyperref", Shape::new(REF_OPT, &[PLAIN])),
     (
-        "crefrange Crefrange cpagerefrange Cpagerefrange vrefrange",
+        "crefrange Crefrange cpagerefrange Cpagerefrange vrefrange Vrefrange",
         Shape::new(None, &[REF, REF]),
+    ),
+    (
+        "vpagerefrange Vpagerefrange",
+        Shape::new(PLAIN_OPT, &[REF, REF]),
     ),
     // Citations: base LaTeX, natbib and biblatex.
     (
@@ -304,7 +308,7 @@ pub(crate) static COMMANDS: &[(&str, Shape)] = &[
          textcites Textcites supercites autocites Autocites",
         Shape::multicite(),
     ),
-    ("label zlabel", Shape::new(None, &[LABEL])),
+    ("label zlabel", Shape::new(KEY_OPT, &[LABEL])),
     // Files.
     (
         "input include subfile subfileinclude verbatiminput includeonly bibliography \
@@ -478,6 +482,33 @@ A \\arrow[rr, \"f\"] & B \\ar[d] \\draw[thick] (0,0); \\node[above] {top};\n";
                 idx: 0,
                 kind: ArgKind::Ref,
                 start: 10,
+            }
+        );
+
+        // cleveref `\label[lemma]{lem:main}`: `[lemma]` is a Key arg and `{lem:main}` is a Label arg.
+        let label_line = "\\label[lemma]{lem:main}";
+        let label_index = LineIndex::new(label_line);
+        let mut label_states = LineStates::new(std::sync::Arc::new(ScanConfig::default()));
+        label_states.rebuild(&StrLines {
+            text: label_line,
+            index: &label_index,
+        });
+        assert_eq!(
+            label_states.context_at(0, label_line, 9),
+            Context::Arg {
+                cmd: "label".into(),
+                idx: 0,
+                kind: ArgKind::Key,
+                start: 7,
+            }
+        );
+        assert_eq!(
+            label_states.context_at(0, label_line, 18),
+            Context::Arg {
+                cmd: "label".into(),
+                idx: 0,
+                kind: ArgKind::Label,
+                start: 14,
             }
         );
     }

@@ -414,9 +414,7 @@ const GENERATED_EXTS: &[&str] = &[
 /// (`texmf-dist`, `texlive`, `miktex`).
 fn is_generated_or_system(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
-        && GENERATED_EXTS
-            .iter()
-            .any(|g| ext.eq_ignore_ascii_case(g))
+        && GENERATED_EXTS.iter().any(|g| ext.eq_ignore_ascii_case(g))
     {
         return true;
     }

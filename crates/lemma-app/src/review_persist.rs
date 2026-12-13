@@ -131,8 +131,7 @@ pub fn parse(bytes: &[u8]) -> Result<StateFile, String> {
 
 /// The review file of the project at `root`: `review_dir/<fnv1a64(root) as 16 hex>.json`.
 pub fn file_for_root(review_dir: &Path, root: &Path) -> PathBuf {
-    let hash = fnv1a64(&[root.as_os_str().as_encoded_bytes()]);
-    review_dir.join(format!("{hash:016x}.json"))
+    review_dir.join(format!("{}.json", crate::fsutil::path_hash(root)))
 }
 
 /// Where a window stands with its project's file.
@@ -171,6 +170,8 @@ struct Persister {
     /// told once the restore is over.
     lost: RefCell<Vec<(String, &'static str)>>,
     timer: RefCell<Option<glib::SourceId>>,
+    debounce: Cell<Duration>,
+    max_delay: Cell<Duration>,
     /// When the first change the timer waits to write came (see [`MAX_DELAY`]).
     first_change: Cell<Option<std::time::Instant>>,
     /// Per document (absolute path), its entry as of the text last written to its file: what is
@@ -255,6 +256,8 @@ pub fn install(state: &Rc<WindowState>) {
         restored: Cell::new(0),
         lost: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
+        debounce: Cell::new(DEBOUNCE),
+        max_delay: Cell::new(MAX_DELAY),
         first_change: Cell::new(None),
         last: RefCell::new(HashMap::new()),
         last_changes: Cell::new(0),
@@ -391,6 +394,14 @@ pub fn state_file(state: &WindowState) -> Option<PathBuf> {
     Some(file_for_root(&p.review_dir, state.workspace.root().path()))
 }
 
+/// Changes [`DEBOUNCE`] and [`MAX_DELAY`] for the window (tests).
+pub fn set_delays(state: &WindowState, debounce: Duration, max_delay: Duration) {
+    if let Some(p) = persister(state) {
+        p.debounce.set(debounce);
+        p.max_delay.set(max_delay);
+    }
+}
+
 /// True once the saved reviews of the current root were restored (always false while
 /// persistence is off).
 pub fn is_restored(state: &WindowState) -> bool {
@@ -463,7 +474,10 @@ impl Persister {
             .get()
             .unwrap_or_else(std::time::Instant::now);
         self.first_change.set(Some(first));
-        let delay = DEBOUNCE.min(MAX_DELAY.saturating_sub(first.elapsed()));
+        let delay = self
+            .debounce
+            .get()
+            .min(self.max_delay.get().saturating_sub(first.elapsed()));
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local_once(delay, move || {
             if let Some(p) = weak.upgrade() {
@@ -742,7 +756,6 @@ fn write_state(
     seq: u64,
     committed: &Mutex<Committed>,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let mut last = committed
         .lock()
         .map_err(|_| "a writer panicked".to_owned())?;
@@ -766,29 +779,10 @@ fn write_state(
             Err(e) => return Err(shown(e)),
         },
         Some(contents) => {
-            if let Some(dir) = file.parent() {
-                crate::fsutil::private_dir_builder()
-                    .create(dir)
-                    .map_err(shown)?;
-            }
-            let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
             // On the disk before the rename: after a crash of the machine the file holds this
             // state or the one before, never an empty file (it keeps the only copy of the text
             // the agent's changes replaced).
-            let written = crate::fsutil::private_file_options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .and_then(|mut f| {
-                    f.write_all(contents)?;
-                    f.sync_data()
-                })
-                .and_then(|()| std::fs::rename(&tmp, file));
-            if let Err(e) = written {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(shown(e));
-            }
+            crate::fsutil::write_atomic_private(file, contents).map_err(shown)?;
         }
     }
     last.seq = seq;

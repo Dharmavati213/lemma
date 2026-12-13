@@ -44,11 +44,16 @@
 //! [`walk_files`], [`rank_files`], [`parse_query`], [`line_key`] and the picker functions of
 //! `palette.rs` ([`crate::palette::visible`], …).
 
+use crate::app::{self, ShortcutGroup};
+use crate::cli::parse_positive_u32;
 use crate::document::DocRef;
 use crate::editor::goto::{self, GotoTarget};
+use crate::labels::scan::{LabelNamer, detex};
 use crate::palette::{Picker, PickerRow, PickerSpec, Ranked, char_positions, matcher};
 use crate::window::WindowState;
 use adw::prelude::*;
+use lemma_config::ConfigValue;
+use lemma_syntax::{FileIndex, Label, ProjectIndex};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -94,21 +99,20 @@ fn display_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
     if let Ok(rel) = path.strip_prefix(root) {
         return rel.to_string_lossy().into_owned();
     }
-    if let Some(home) = home
-        && let Ok(rel) = path.strip_prefix(home)
-    {
-        return format!("~/{}", rel.to_string_lossy());
+    match home {
+        Some(home) => match path.strip_prefix(home) {
+            Ok(rel) if rel.as_os_str().is_empty() => "~".into(),
+            Ok(rel) => format!("~/{}", rel.to_string_lossy()),
+            Err(_) => path.to_string_lossy().into_owned(),
+        },
+        None => crate::fsutil::tilde_path(path),
     }
-    path.to_string_lossy().into_owned()
 }
 
-/// The user's home directory (for `~/…` paths).
+/// The user's home directory from `state.paths` (when configured; otherwise [`display_path`]
+/// delegates to [`crate::fsutil::tilde_path`]).
 fn home_dir(state: &WindowState) -> Option<PathBuf> {
-    state
-        .paths
-        .as_ref()
-        .map(|p| p.home.clone())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    state.paths.as_ref().map(|p| p.home.clone())
 }
 
 /// True for the files the walk lists: project sources and `latexmkrc`.
@@ -126,13 +130,14 @@ pub fn candidates(state: &WindowState) -> Vec<FileCandidate> {
     let active = state
         .active_editor()
         .map(|e| e.document().path().to_path_buf());
+    let editors = state.editors();
     let mut tabs: Vec<(PathBuf, bool)> = Vec::new();
     for i in 0..state.tab_view.n_pages() {
         let page = state.tab_view.nth_page(i);
-        if let Some(editor) = state
-            .editors()
-            .into_iter()
-            .find(|e| e.widget().upcast_ref::<gtk::Widget>() == &page.child())
+        let child = page.child();
+        if let Some(editor) = editors
+            .iter()
+            .find(|e| e.widget().upcast_ref::<gtk::Widget>() == &child)
         {
             let doc = editor.document();
             tabs.push((doc.path().to_path_buf(), doc.is_dirty()));
@@ -171,16 +176,14 @@ fn index_order(index: &lemma_syntax::ProjectIndex) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |path: &Path, out: &mut Vec<PathBuf>| {
-        let path = crate::workspace::normalize(path);
-        if seen.insert(path.clone()) {
-            out.push(path);
+        if seen.insert(path.to_path_buf()) {
+            out.push(path.to_path_buf());
         }
     };
     for (root, file) in &index.files {
         if file.has_documentclass {
             for path in index.project_files(root) {
-                // Included files not indexed yet may not exist.
-                if index.files.contains_key(&path) || path.is_file() {
+                if index.files.contains_key(&path) {
                     push(&path, &mut out);
                 }
             }
@@ -334,32 +337,37 @@ pub enum Query<'a> {
     },
     /// `:` without a line number (yet).
     LineHint,
-}
-
-/// A run of ASCII digits as a 1-based number: 0 is 1, and a number too large for `u32` is its
-/// largest value (both are clamped to the document later).
-fn number(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(s.parse::<u32>().unwrap_or(u32::MAX).max(1))
+    /// `@<query>`: project headings, theorems, floats and labelled equations.
+    Symbol(&'a str),
+    /// `#<query>`: all project `\label` targets (matching key, number or title).
+    Label(&'a str),
 }
 
 /// `N` or `N:C`, with an optional trailing `:`.
 fn line_and_column(s: &str) -> Option<(u32, Option<u32>)> {
     let s = s.strip_suffix(':').unwrap_or(s);
     match s.split_once(':') {
-        Some((line, column)) => Some((number(line)?, Some(number(column)?))),
-        None => Some((number(s)?, None)),
+        Some((line, column)) => {
+            Some((parse_positive_u32(line)?, Some(parse_positive_u32(column)?)))
+        }
+        None => Some((parse_positive_u32(s)?, None)),
     }
 }
 
-/// Reads a query of quick open (see the module docs): `:N` and `:N:C` are a line of the active
-/// document, `path:N` and `path:N:C` (a trailing `:` and a leading `./` allowed) a line of the
-/// files matching `path`, `:` with anything else asks for a line number, and the rest are file
-/// queries (`main.tex:`, while the number is still to come, is `main.tex`).
+/// Reads a query of quick open (see the module docs): `@query` searches project symbols
+/// (headings, theorems, floats, labelled equations), `#query` searches project `\label`s,
+/// `:N` and `:N:C` are a line of the active document, `path:N` and `path:N:C` (a trailing `:`
+/// and a leading `./` allowed) a line of the files matching `path`, `:` with anything else asks
+/// for a line number, and the rest are file queries (`main.tex:`, while the number is still to
+/// come, is `main.tex`).
 pub fn parse_query(query: &str) -> Query<'_> {
     let query = query.trim();
+    if let Some(rest) = query.strip_prefix('@') {
+        return Query::Symbol(rest.trim_start());
+    }
+    if let Some(rest) = query.strip_prefix('#') {
+        return Query::Label(rest.trim_start());
+    }
     if let Some(rest) = query.strip_prefix(':') {
         return match line_and_column(rest.trim_start()) {
             Some((line, column)) => Query::Line {
@@ -372,12 +380,12 @@ pub fn parse_query(query: &str) -> Query<'_> {
     }
     let body = query.strip_suffix(':').unwrap_or(query);
     if let Some((head, last)) = body.rsplit_once(':')
-        && let Some(last) = number(last)
+        && let Some(last) = parse_positive_u32(last)
     {
         // `path:N:C`, else `path:N` (a Windows path's drive is no line number: `C:\a.tex:3`).
         let path_and_line = head
             .rsplit_once(':')
-            .and_then(|(file, line)| Some((file, number(line)?)));
+            .and_then(|(file, line)| Some((file, parse_positive_u32(line)?)));
         let (file, line, column) = match path_and_line {
             Some((file, line)) if !file.is_empty() => (file, line, Some(last)),
             _ => (head, last, None),
@@ -539,8 +547,420 @@ fn file_line_rows(
         .collect()
 }
 
-/// The picker rows of `query` (see the module docs): files, or lines.
-fn rows(state: &WindowState, files: &[FileCandidate], query: &str) -> Vec<PickerRow> {
+// ───────────── Symbols (@) and Labels (#) ─────────────
+
+/// A heading, theorem, float, or labelled equation in the project (`@<query>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolCandidate {
+    /// Absolute, normalized path.
+    pub path: PathBuf,
+    /// Displayed path relative to the project root (e.g. `chapters/yoneda.tex`).
+    pub display: String,
+    /// 0-based line number of the item.
+    pub line: u32,
+    /// Formatted title, e.g. `Lemma 2.1 (Yoneda)`, `2.1 Preliminaries`, `Equation (3.2)`.
+    pub title: String,
+    /// Associated `\label` key, if any.
+    pub label: Option<String>,
+    /// Fallback kind badge when unlabelled (`Section`, `Chapter`, `Theorem`, …).
+    pub kind: String,
+}
+
+/// A `\label{name}` in the project (`#<query>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelCandidate {
+    /// Absolute, normalized path.
+    pub path: PathBuf,
+    /// Displayed path relative to the project root.
+    pub display: String,
+    /// 0-based line number of the `\label`.
+    pub line: u32,
+    /// Label key (`lem:yoneda`).
+    pub name: String,
+    /// Formatted description with `.aux` number and title (e.g. `Lemma 2.1 (Yoneda)`).
+    pub detail: String,
+    /// Short badge (`.aux` annotation such as `2.1` or `(3.2)`, else kind).
+    pub badge: String,
+}
+
+fn heading_kind(level: u8) -> &'static str {
+    match level {
+        0 => "Part",
+        1 => "Chapter",
+        2 => "Section",
+        3 => "Subsection",
+        4 => "Subsubsection",
+        5 => "Paragraph",
+        _ => "Subparagraph",
+    }
+}
+
+fn format_titled_symbol(kind: &str, number: Option<&str>, title: &str) -> String {
+    match (number, title.is_empty()) {
+        (Some(num), false) => format!("{kind} {num} ({title})"),
+        (Some(num), true) => format!("{kind} {num}"),
+        (None, false) => format!("{kind} ({title})"),
+        (None, true) => kind.to_owned(),
+    }
+}
+
+fn aux_number(index: &ProjectIndex, label: Option<&Label>) -> Option<String> {
+    let name = &label?.name;
+    let (raw, _) = index.aux.labels.get(name)?;
+    let clean = detex(raw).trim().to_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn float_kind(env: &str) -> Option<&'static str> {
+    let base = env.strip_suffix('*').unwrap_or(env);
+    match base {
+        "figure" | "wrapfigure" | "SCfigure" => Some("Figure"),
+        "table" | "wraptable" | "longtable" => Some("Table"),
+        "algorithm" => Some("Algorithm"),
+        "listing" | "lstlisting" => Some("Listing"),
+        _ => None,
+    }
+}
+
+fn file_symbols(
+    index: &ProjectIndex,
+    namer: &LabelNamer<'_>,
+    path: &Path,
+    display: &str,
+    file: &FileIndex,
+) -> Vec<SymbolCandidate> {
+    let mut out = Vec::new();
+    // 1. Headings (`level < 7`) and theorems (`level == 7`).
+    for (idx, item) in file.outline.iter().enumerate() {
+        if item.level < 7 {
+            let next_heading = file.outline[idx + 1..]
+                .iter()
+                .find(|o| o.level < 7)
+                .map_or(u32::MAX, |o| o.line);
+            let label = file
+                .labels
+                .iter()
+                .find(|l| l.env.is_none() && l.line >= item.line && l.line < next_heading);
+            let num = aux_number(index, label);
+            let clean = detex(&item.title).trim().to_owned();
+            let kind = heading_kind(item.level);
+            let title = match (num.as_deref(), clean.is_empty()) {
+                (Some(n), false) => format!("{n} {clean}"),
+                (Some(n), true) => format!("{kind} {n}"),
+                (None, false) => clean,
+                (None, true) => kind.to_owned(),
+            };
+            out.push(SymbolCandidate {
+                path: path.to_path_buf(),
+                display: display.to_owned(),
+                line: item.line,
+                title,
+                label: label.map(|l| l.name.clone()),
+                kind: kind.to_owned(),
+            });
+        } else {
+            let env_name = item.env.as_deref().unwrap_or("theorem");
+            let end_line = file
+                .envs
+                .iter()
+                .find(|e| e.begin_line == item.line && e.name == env_name)
+                .and_then(|e| e.end_line)
+                .unwrap_or(u32::MAX);
+            let label = file.labels.iter().find(|l| {
+                l.line >= item.line && l.line <= end_line && l.env.as_deref() == Some(env_name)
+            });
+            let kind = match label {
+                Some(l) => namer.kind(file, l).0,
+                None => {
+                    let probe = Label {
+                        name: String::new(),
+                        line: item.line,
+                        env: Some(env_name.to_owned()),
+                        title: None,
+                    };
+                    namer.kind(file, &probe).0
+                }
+            };
+            let num = aux_number(index, label);
+            let clean = detex(&item.title).trim().to_owned();
+            let title = format_titled_symbol(&kind, num.as_deref(), &clean);
+            out.push(SymbolCandidate {
+                path: path.to_path_buf(),
+                display: display.to_owned(),
+                line: item.line,
+                title,
+                label: label.map(|l| l.name.clone()),
+                kind,
+            });
+        }
+    }
+    // 2. Floats (figures, tables, algorithms, listings).
+    for env in &file.envs {
+        let Some(kind) = float_kind(&env.name) else {
+            continue;
+        };
+        let end_line = env.end_line.unwrap_or(u32::MAX);
+        let label = file.labels.iter().find(|l| {
+            l.line >= env.begin_line
+                && l.line <= end_line
+                && l.env.as_deref() == Some(env.name.as_str())
+        });
+        let num = aux_number(index, label);
+        let clean = env
+            .caption
+            .as_deref()
+            .map(|c| detex(c).trim().to_owned())
+            .unwrap_or_default();
+        let title = format_titled_symbol(kind, num.as_deref(), &clean);
+        out.push(SymbolCandidate {
+            path: path.to_path_buf(),
+            display: display.to_owned(),
+            line: env.begin_line,
+            title,
+            label: label.map(|l| l.name.clone()),
+            kind: kind.to_owned(),
+        });
+    }
+    // 3. Labelled equations.
+    for label in &file.labels {
+        let info = namer.info(file, label);
+        if !info.equation {
+            continue;
+        }
+        out.push(SymbolCandidate {
+            path: path.to_path_buf(),
+            display: display.to_owned(),
+            line: label.line,
+            title: info.title(),
+            label: Some(label.name.clone()),
+            kind: info.kind,
+        });
+    }
+    out.sort_by_key(|s| s.line);
+    out
+}
+
+/// Every heading, theorem, float and labelled equation in `index`, in project document order.
+pub fn project_symbols(
+    index: &ProjectIndex,
+    root: &Path,
+    home: Option<&Path>,
+) -> Vec<SymbolCandidate> {
+    let namer = LabelNamer::new(index);
+    let mut out = Vec::new();
+    for path in index_order(index) {
+        let Some(file) = index.files.get(&path) else {
+            continue;
+        };
+        let display = display_path(&path, root, home);
+        out.extend(file_symbols(index, &namer, &path, &display, file));
+    }
+    out
+}
+
+/// Every `\label` in `index`, in project document order.
+pub fn project_labels(
+    index: &ProjectIndex,
+    root: &Path,
+    home: Option<&Path>,
+) -> Vec<LabelCandidate> {
+    let namer = LabelNamer::new(index);
+    let mut out = Vec::new();
+    for path in index_order(index) {
+        let Some(file) = index.files.get(&path) else {
+            continue;
+        };
+        let display = display_path(&path, root, home);
+        for label in &file.labels {
+            let info = namer.info(file, label);
+            let clean = label
+                .title
+                .as_deref()
+                .map(|t| detex(t).trim().to_owned())
+                .unwrap_or_default();
+            let detail = if !clean.is_empty() && !info.equation {
+                format!("{} ({clean})", info.title())
+            } else {
+                info.title()
+            };
+            let badge = info.annotation().unwrap_or_else(|| info.kind.clone());
+            out.push(LabelCandidate {
+                path: path.clone(),
+                display: display.clone(),
+                line: label.line,
+                name: label.name.clone(),
+                detail,
+                badge,
+            });
+        }
+    }
+    out
+}
+
+/// Metadata match penalty so direct title / label-key matches rank above metadata-only matches.
+const META_PENALTY: i32 = 4;
+
+/// Ranks `symbols` for `@<query>` (title first, then label key & file path).
+pub fn rank_symbols(symbols: &[SymbolCandidate], query: &str) -> Vec<Ranked> {
+    let Some(mut matcher) = matcher(query) else {
+        return (0..symbols.len())
+            .map(|index| Ranked {
+                index,
+                score: 0,
+                positions: Vec::new(),
+            })
+            .collect();
+    };
+    let titles: Vec<&str> = symbols.iter().map(|s| s.title.as_str()).collect();
+    let haystacks: Vec<String> = symbols
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {} {} {}",
+                s.title,
+                s.label.as_deref().unwrap_or(""),
+                s.kind,
+                s.display
+            )
+        })
+        .collect();
+    let mut best: Vec<Option<Ranked>> = vec![None; symbols.len()];
+    for m in matcher.match_list_indices(&titles) {
+        let index = m.index as usize;
+        best[index] = Some(Ranked {
+            index,
+            score: i32::from(m.score),
+            positions: char_positions(titles[index], &m.indices),
+        });
+    }
+    for m in matcher.match_list(&haystacks) {
+        let index = m.index as usize;
+        let score = i32::from(m.score) - META_PENALTY;
+        match &mut best[index] {
+            Some(b) => b.score = b.score.max(score),
+            None => {
+                best[index] = Some(Ranked {
+                    index,
+                    score,
+                    positions: Vec::new(),
+                });
+            }
+        }
+    }
+    let mut out: Vec<Ranked> = best.into_iter().flatten().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(
+                symbols[a.index]
+                    .title
+                    .len()
+                    .cmp(&symbols[b.index].title.len()),
+            )
+            .then(a.index.cmp(&b.index))
+    });
+    out
+}
+
+/// Ranks `labels` for `#<query>` (label key first, then description/number/title & path).
+pub fn rank_labels(labels: &[LabelCandidate], query: &str) -> Vec<Ranked> {
+    let Some(mut matcher) = matcher(query) else {
+        return (0..labels.len())
+            .map(|index| Ranked {
+                index,
+                score: 0,
+                positions: Vec::new(),
+            })
+            .collect();
+    };
+    let names: Vec<&str> = labels.iter().map(|l| l.name.as_str()).collect();
+    let haystacks: Vec<String> = labels
+        .iter()
+        .map(|l| format!("{} {} {}", l.name, l.detail, l.display))
+        .collect();
+    let mut best: Vec<Option<Ranked>> = vec![None; labels.len()];
+    for m in matcher.match_list_indices(&names) {
+        let index = m.index as usize;
+        best[index] = Some(Ranked {
+            index,
+            score: i32::from(m.score),
+            positions: char_positions(names[index], &m.indices),
+        });
+    }
+    for m in matcher.match_list(&haystacks) {
+        let index = m.index as usize;
+        let score = i32::from(m.score) - META_PENALTY;
+        match &mut best[index] {
+            Some(b) => b.score = b.score.max(score),
+            None => {
+                best[index] = Some(Ranked {
+                    index,
+                    score,
+                    positions: Vec::new(),
+                });
+            }
+        }
+    }
+    let mut out: Vec<Ranked> = best.into_iter().flatten().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(labels[a.index].name.len().cmp(&labels[b.index].name.len()))
+            .then(a.index.cmp(&b.index))
+    });
+    out
+}
+
+fn symbol_rows(symbols: &[SymbolCandidate], query: &str) -> Vec<PickerRow> {
+    rank_symbols(symbols, query)
+        .into_iter()
+        .take(MAX_ROWS)
+        .map(|r| {
+            let sym = &symbols[r.index];
+            PickerRow {
+                key: line_key(&sym.path, sym.line + 1, None),
+                title: sym.title.clone(),
+                title_positions: r.positions,
+                subtitle: format!("{}:{}", sym.display, sym.line + 1),
+                subtitle_positions: Vec::new(),
+                accel: String::new(),
+                badge: sym.label.clone().or_else(|| Some(sym.kind.clone())),
+                checked: false,
+                enabled: true,
+            }
+        })
+        .collect()
+}
+
+fn label_rows(labels: &[LabelCandidate], query: &str) -> Vec<PickerRow> {
+    rank_labels(labels, query)
+        .into_iter()
+        .take(MAX_ROWS)
+        .map(|r| {
+            let lbl = &labels[r.index];
+            PickerRow {
+                key: line_key(&lbl.path, lbl.line + 1, None),
+                title: lbl.name.clone(),
+                title_positions: r.positions,
+                subtitle: format!("{} · {}:{}", lbl.detail, lbl.display, lbl.line + 1),
+                subtitle_positions: Vec::new(),
+                accel: String::new(),
+                badge: Some(lbl.badge.clone()),
+                checked: false,
+                enabled: true,
+            }
+        })
+        .collect()
+}
+
+/// The picker rows of `query` (see the module docs): files, lines, `@` symbols, or `#` labels.
+fn rows(
+    state: &WindowState,
+    files: &[FileCandidate],
+    symbols_cache: &RefCell<Option<Vec<SymbolCandidate>>>,
+    labels_cache: &RefCell<Option<Vec<LabelCandidate>>>,
+    query: &str,
+) -> Vec<PickerRow> {
     match parse_query(query) {
         Query::Files(text) => file_rows(files, text),
         Query::LineHint => active_line_rows(state, None),
@@ -554,6 +974,24 @@ fn rows(state: &WindowState, files: &[FileCandidate], query: &str) -> Vec<Picker
             line,
             column,
         } => file_line_rows(state, files, file, line, column),
+        Query::Symbol(text) => {
+            let mut cache = symbols_cache.borrow_mut();
+            let symbols = cache.get_or_insert_with(|| {
+                let root = state.workspace.root().path().to_path_buf();
+                let home = home_dir(state);
+                project_symbols(&state.workspace.index.borrow(), &root, home.as_deref())
+            });
+            symbol_rows(symbols, text)
+        }
+        Query::Label(text) => {
+            let mut cache = labels_cache.borrow_mut();
+            let labels = cache.get_or_insert_with(|| {
+                let root = state.workspace.root().path().to_path_buf();
+                let home = home_dir(state);
+                project_labels(&state.workspace.index.borrow(), &root, home.as_deref())
+            });
+            label_rows(labels, text)
+        }
     }
 }
 
@@ -569,17 +1007,25 @@ pub fn show(state: &Rc<WindowState>) {
     } else {
         candidates(state)
     }));
+    let symbols_cache: Rc<RefCell<Option<Vec<SymbolCandidate>>>> = Rc::default();
+    let labels_cache: Rc<RefCell<Option<Vec<LabelCandidate>>>> = Rc::default();
     let (shown, listed) = (files.clone(), files.clone());
     let window: Weak<WindowState> = Rc::downgrade(state);
     let picker = Picker::open(
         state,
         PickerSpec {
             kind: KIND,
-            placeholder: "Go to file, or :line",
-            empty_title: "No Matching Files",
+            placeholder: "Go to file, @symbol, #label, or :line",
+            empty_title: "No Matching Results",
             accessible_label: "Files",
             filter: Box::new(move |query| match window.upgrade() {
-                Some(state) => rows(&state, &shown.borrow(), query),
+                Some(state) => rows(
+                    &state,
+                    &shown.borrow(),
+                    &symbols_cache,
+                    &labels_cache,
+                    query,
+                ),
                 None => Vec::new(),
             }),
             choose: Box::new(move |state, row| {
@@ -657,6 +1103,90 @@ pub fn show_goto_line(state: &Rc<WindowState>) {
     if let Some(picker) = Picker::current(state).filter(|p| p.kind == KIND) {
         picker.type_query(":");
     }
+}
+
+/// `win.goto-symbol` (Ctrl+Shift+R): quick open with `@` typed, the cursor after it, for
+/// jumping to any heading, theorem, float, or labelled equation across the project.
+pub fn show_goto_symbol(state: &Rc<WindowState>) {
+    show(state);
+    if let Some(picker) = Picker::current(state).filter(|p| p.kind == KIND) {
+        picker.type_query("@");
+    }
+}
+
+/// Installs `win.goto-symbol` and stateful `win.toggle-equation-numbers` on `state`'s window.
+pub fn install(state: &Rc<WindowState>) {
+    let goto_symbol = gio::SimpleAction::new("goto-symbol", None);
+    let weak = Rc::downgrade(state);
+    goto_symbol.connect_activate(move |_, _| {
+        if let Some(state) = weak.upgrade() {
+            show_goto_symbol(&state);
+        }
+    });
+    state.window.add_action(&goto_symbol);
+    app::describe_action(
+        "win.goto-symbol",
+        "Go to Symbol…",
+        ShortcutGroup::Navigation,
+        None,
+    );
+    // `<Control><Shift>o` belongs to `win.open-folder` (`projects.rs`); `<Control><Shift>r`
+    // is the standard collision-free Goto Symbol in Project binding.
+    app::set_default_accels(state, &[("win.goto-symbol", &["<Control><Shift>r"])]);
+
+    let eq_numbers = gio::SimpleAction::new_stateful(
+        "toggle-equation-numbers",
+        None,
+        &state.config.editor.equation_numbers.into(),
+    );
+    let weak = Rc::downgrade(state);
+    eq_numbers.connect_activate(move |action, _| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let wanted = !action
+            .state()
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(state.config.editor.equation_numbers);
+        if state
+            .edit_config_file(|text| {
+                crate::prefs::set_keeping_comments(
+                    text,
+                    "editor",
+                    "equation_numbers",
+                    ConfigValue::Bool(wanted),
+                )
+            })
+            .is_err()
+        {
+            let mut cfg = (*state.config.get()).clone();
+            cfg.editor.equation_numbers = wanted;
+            state.set_config(Rc::new(cfg));
+        }
+        action.set_state(&wanted.into());
+    });
+    state.window.add_action(&eq_numbers);
+    app::describe_action(
+        "win.toggle-equation-numbers",
+        "Inline Equation Numbers",
+        ShortcutGroup::Editing,
+        None,
+    );
+    let action_weak = eq_numbers.downgrade();
+    let hook = state.connect_config_changed(move |state, _| {
+        if let Some(action) = action_weak.upgrade() {
+            let on = state.config.editor.equation_numbers;
+            if action.state().and_then(|v| v.get::<bool>()) != Some(on) {
+                action.set_state(&on.into());
+            }
+        }
+    });
+    let state_weak = Rc::downgrade(state);
+    state.window.connect_destroy(move |_| {
+        if let Some(state) = state_weak.upgrade() {
+            state.disconnect(hook);
+        }
+    });
 }
 
 /// True while quick open is the open picker of `state`'s window.
@@ -808,5 +1338,100 @@ mod tests {
         assert_eq!(line_target("/p/line:1:2.tex"), None);
         assert_eq!(line_label(3, Some(4)), "Line 3, column 4");
         assert_eq!(lines_subtitle("a.tex", 1), "a.tex, 1 line");
+    }
+
+    #[test]
+    fn symbol_and_label_queries() {
+        use std::sync::Arc;
+        assert_eq!(parse_query("@"), Query::Symbol(""));
+        assert_eq!(parse_query(" @ yoneda "), Query::Symbol("yoneda"));
+        assert_eq!(parse_query("#"), Query::Label(""));
+        assert_eq!(parse_query("#lem:yoneda"), Query::Label("lem:yoneda"));
+
+        let main_tex = "\
+\\documentclass{amsart}
+\\newtheorem{lem}{Lemma}
+\\begin{document}
+\\section{Preliminaries}\\label{sec:pre}
+\\input{chapters/yoneda}
+\\end{document}
+";
+        let yoneda_tex = "\
+\\begin{lem}[Yoneda]\\label{lem:yoneda}
+Every functor is representable.
+\\end{lem}
+\\begin{equation}\\label{eq:euler}
+e^{i\\pi} + 1 = 0
+\\end{equation}
+\\begin{figure}
+\\caption{Commutative diagram}\\label{fig:comm}
+\\end{figure}
+";
+        let mut index = ProjectIndex::default();
+        let root = PathBuf::from("/p");
+        let main_path = root.join("main.tex");
+        let yoneda_path = root.join("chapters/yoneda.tex");
+        index.update_file(
+            main_path.clone(),
+            Arc::new(lemma_syntax::index_file(main_tex)),
+        );
+        let theorems = index.theorem_names();
+        index.update_file(
+            yoneda_path.clone(),
+            Arc::new(lemma_syntax::index_file_with_theorems(
+                yoneda_tex, &theorems,
+            )),
+        );
+        let mut aux = lemma_syntax::AuxInfo::default();
+        aux.labels
+            .insert("sec:pre".into(), ("1".into(), "1".into()));
+        aux.labels
+            .insert("lem:yoneda".into(), ("2.1".into(), "2".into()));
+        aux.labels
+            .insert("eq:euler".into(), ("3.2".into(), "2".into()));
+        aux.labels
+            .insert("fig:comm".into(), ("1".into(), "3".into()));
+        index.aux = Arc::new(aux);
+
+        let symbols = project_symbols(&index, &root, None);
+        let titles: Vec<&str> = symbols.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "1 Preliminaries",
+                "Lemma 2.1 (Yoneda)",
+                "Equation (3.2)",
+                "Figure 1 (Commutative diagram)",
+            ]
+        );
+        let rows = symbol_rows(&symbols, "yoneda");
+        assert_eq!(rows[0].title, "Lemma 2.1 (Yoneda)");
+        assert_eq!(rows[0].subtitle, "chapters/yoneda.tex:1");
+        assert_eq!(rows[0].badge.as_deref(), Some("lem:yoneda"));
+        assert_eq!(
+            line_target(&rows[0].key),
+            Some(GotoTarget::LineColumn {
+                path: yoneda_path.clone(),
+                line: 0,
+                column: None
+            })
+        );
+        // Searching by equation label key also finds the equation in `@` mode.
+        let eq_rows = symbol_rows(&symbols, "euler");
+        assert_eq!(eq_rows[0].title, "Equation (3.2)");
+
+        let labels = project_labels(&index, &root, None);
+        let lbl_rows = label_rows(&labels, "yoneda");
+        assert_eq!(lbl_rows[0].title, "lem:yoneda");
+        assert_eq!(
+            lbl_rows[0].subtitle,
+            "Lemma 2.1 (Yoneda) · chapters/yoneda.tex:1"
+        );
+        assert_eq!(lbl_rows[0].badge.as_deref(), Some("2.1"));
+        // Searching `#` by number or caption/title works too.
+        let num_rows = label_rows(&labels, "3.2");
+        assert_eq!(num_rows[0].title, "eq:euler");
+        let cap_rows = label_rows(&labels, "commutative");
+        assert_eq!(cap_rows[0].title, "fig:comm");
     }
 }

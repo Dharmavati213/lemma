@@ -1,12 +1,12 @@
-//! Giving freed heap memory back to the system from the PDF thread, after [`PdfCmd::Trim`]
-//! freed the SyncTeX scanner there (the app's own trim runs on the main thread before that).
-//! The same calls as the app's `heap::trim` for each platform's allocator.
+//! Returning freed heap pages to the operating system.
 //!
-//! [`PdfCmd::Trim`]: crate::PdfCmd::Trim
+//! - glibc (Linux): `malloc_trim(0)`.
+//! - macOS: `malloc_zone_pressure_relief(NULL, 0)` on every malloc zone.
+//! - Other platforms/allocators: no-op.
 
 /// Returns the allocator's free pages to the system.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) fn trim() {
+pub fn trim() {
     // SAFETY: malloc_trim only returns free heap pages to the system.
     unsafe {
         libc::malloc_trim(0);
@@ -15,7 +15,7 @@ pub(crate) fn trim() {
 
 /// Returns the allocator's free pages to the system.
 #[cfg(target_os = "macos")]
-pub(crate) fn trim() {
+pub fn trim() {
     // SAFETY: with a null zone and a goal of 0, malloc_zone_pressure_relief only returns the free
     // pages of every malloc zone to the system.
     unsafe {
@@ -25,7 +25,7 @@ pub(crate) fn trim() {
 
 /// Nothing to trim for this allocator.
 #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
-pub(crate) fn trim() {}
+pub fn trim() {}
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {

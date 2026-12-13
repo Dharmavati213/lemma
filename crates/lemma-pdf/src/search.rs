@@ -33,56 +33,91 @@ use crate::{SearchMatch, SearchOptions};
 /// A character box `(x1, y1, x2, y2)` in bp, top-left origin.
 type CharBox = (f64, f64, f64, f64);
 
-/// The matches of `query` on `page` in reading order, each as one rectangle per line it covers,
-/// in bp from the page's top-left corner, and last the match that starts at the end of `page`
-/// and goes on at the start of `next` (the page after it), if any. A query of white space only
-/// matches nothing.
-pub(crate) fn find(
-    page: &poppler::Page,
-    next: Option<&poppler::Page>,
-    query: &str,
+/// A prepared search query with its folding configuration and folded needle precomputed once
+/// per search job rather than per page.
+pub(crate) struct Query {
+    raw: String,
     options: SearchOptions,
-) -> Vec<SearchMatch> {
-    if query.trim().is_empty() {
-        return Vec::new();
-    }
-    let chars: Vec<char> = page.text().map(|t| t.chars().collect()).unwrap_or_default();
-    let boxes = text_layout(page);
-    if boxes.len() != chars.len() {
-        tracing::warn!("the text layout does not match the page text; searching with poppler");
-        return poppler_find(page, query, options);
-    }
-    let fold = Fold::new(query, options);
-    let needle = fold.query(query);
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let hay = fold.text(&chars);
-    let mut matches: Vec<SearchMatch> = occurrences(&hay.chars, &needle)
-        .map(|(start, end)| (hay.from[start], hay.from[end - 1]))
-        .filter(|&(first, last)| !options.whole_words || whole_word(&chars, first, last))
-        .map(|(first, last)| rects(&chars, &boxes, first, last))
-        .filter(|m| !m.is_empty())
-        .collect();
-    if let Some(next) = next
-        && let Some(m) = find_across(&chars, &boxes, next, &fold, &needle, options)
-    {
-        matches.push(m);
-    }
-    matches
+    fold: Fold,
+    needle: Vec<char>,
 }
 
-/// The match of `needle` that starts in the last line of a page (`chars`, `boxes`) that ends
-/// with a hyphenated word and goes on in the first line of `next`, or in the line after it (a
-/// running head), drawn on the first page.
+impl Query {
+    pub(crate) fn new(raw: String, options: SearchOptions) -> Self {
+        let fold = Fold::new(&raw, options);
+        let needle = if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            fold.query(&raw)
+        };
+        Self {
+            raw,
+            options,
+            fold,
+            needle,
+        }
+    }
+
+    /// True when the query is empty (or white space only) and can match nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.needle.is_empty()
+    }
+
+    /// The matches of this query on `page` in reading order, each as one rectangle per line it
+    /// covers, in bp from the page's top-left corner, and last the match that starts at the end of
+    /// `page` and goes on at the start of `next` (the page after it), if any.
+    ///
+    /// Character boxes (`poppler_page_get_text_layout`) are requested lazily only when `page` has
+    /// at least one match (including a cross-page hyphenated match), skipping glyph-box extraction
+    /// on non-matching pages.
+    pub(crate) fn find(
+        &self,
+        page: &poppler::Page,
+        next: Option<&poppler::Page>,
+    ) -> Vec<SearchMatch> {
+        if self.needle.is_empty() {
+            return Vec::new();
+        }
+        let chars: Vec<char> = page.text().map(|t| t.chars().collect()).unwrap_or_default();
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        let hay = self.fold.text(&chars);
+        let mut spans: Vec<(usize, usize)> = occurrences(&hay.chars, &self.needle)
+            .map(|(start, end)| (hay.from[start], hay.from[end - 1]))
+            .filter(|&(first, last)| !self.options.whole_words || whole_word(&chars, first, last))
+            .collect();
+        if let Some(next) = next
+            && let Some(span) = find_across(&chars, next, &self.fold, &self.needle, self.options)
+        {
+            spans.push(span);
+        }
+        if spans.is_empty() {
+            return Vec::new();
+        }
+        let boxes = text_layout(page);
+        if boxes.len() != chars.len() {
+            tracing::warn!("the text layout does not match the page text; searching with poppler");
+            return poppler_find(page, &self.raw, self.options);
+        }
+        spans
+            .into_iter()
+            .map(|(first, last)| rects(&chars, &boxes, first, last))
+            .filter(|m| !m.is_empty())
+            .collect()
+    }
+}
+
+/// The `(first, last)` character span in `chars` of a match of `needle` that starts in the last
+/// line of a page that ends with a hyphenated word and goes on in the first line of `next`, or in
+/// the line after it (a running head).
 fn find_across(
     chars: &[char],
-    boxes: &[CharBox],
     next: &poppler::Page,
     fold: &Fold,
     needle: &[char],
     options: SearchOptions,
-) -> Option<SearchMatch> {
+) -> Option<(usize, usize)> {
     // Below the last line of the text only the page number and the like.
     let last = lines(chars)
         .into_iter()
@@ -112,8 +147,7 @@ fn find_across(
                 return None;
             }
             // Up to the letter before the hyphen, as for a match across lines.
-            let m = rects(chars, boxes, last.start + first, hyphen - 1);
-            return (!m.is_empty()).then_some(m);
+            return Some((last.start + first, hyphen - 1));
         }
     }
     None
@@ -222,12 +256,10 @@ struct Folded {
 impl Fold {
     fn new(query: &str, options: SearchOptions) -> Self {
         // As poppler does: diacritics count only when the query has some.
-        let marked = query.chars().any(|c| {
-            !c.is_ascii()
-                && glib::normalize(c.to_string(), glib::NormalizeMode::All)
-                    .chars()
-                    .any(is_mark)
-        });
+        let marked = !query.is_ascii()
+            && glib::normalize(query, glib::NormalizeMode::All)
+                .chars()
+                .any(is_mark);
         Fold {
             case_sensitive: options.case_sensitive,
             ignore_diacritics: !marked,
@@ -235,13 +267,13 @@ impl Fold {
     }
 
     fn query(&self, query: &str) -> Vec<char> {
-        let chars: Vec<char> = query.chars().collect();
         let mut out = Folded {
-            chars: Vec::new(),
-            from: Vec::new(),
+            chars: Vec::with_capacity(query.len()),
+            from: Vec::with_capacity(query.len()),
         };
-        for (i, &c) in chars.iter().enumerate() {
-            self.push(c, i, &mut out);
+        let mut scratch = String::new();
+        for (i, c) in query.chars().enumerate() {
+            self.push(c, i, &mut out, &mut scratch);
         }
         out.chars
     }
@@ -253,6 +285,7 @@ impl Fold {
             chars: Vec::with_capacity(chars.len()),
             from: Vec::with_capacity(chars.len()),
         };
+        let mut scratch = String::new();
         let mut i = 0;
         while i < chars.len() {
             if joins_lines(chars, i) {
@@ -260,13 +293,13 @@ impl Fold {
                 continue;
             }
             let c = if chars[i] == '\n' { ' ' } else { chars[i] };
-            self.push(c, i, &mut out);
+            self.push(c, i, &mut out, &mut scratch);
             i += 1;
         }
         out
     }
 
-    fn push(&self, c: char, from: usize, out: &mut Folded) {
+    fn push(&self, c: char, from: usize, out: &mut Folded, scratch: &mut String) {
         if c.is_ascii() {
             out.chars.push(if self.case_sensitive {
                 c
@@ -276,19 +309,108 @@ impl Fold {
             out.from.push(from);
             return;
         }
-        let decomposed = glib::normalize(c.to_string(), glib::NormalizeMode::All);
-        let kept: String = decomposed
-            .chars()
-            .filter(|&d| !(self.ignore_diacritics && is_mark(d)))
-            .collect();
-        let folded = if self.case_sensitive {
-            kept
-        } else {
-            glib::casefold(&kept).to_string()
+        // Fast path: decompose a single code point onto the stack with zero heap allocations.
+        // GLib's maximum decomposition length (G_UNICHAR_MAX_DECOMPOSITION_LENGTH) is 18.
+        let mut decomp = [0u32; 18];
+        // SAFETY: `decomp` is valid for `decomp.len()` writes of `u32`.
+        let n = unsafe {
+            glib::ffi::g_unichar_fully_decompose(
+                u32::from(c),
+                glib::ffi::GTRUE,
+                decomp.as_mut_ptr(),
+                decomp.len(),
+            )
         };
-        for d in folded.chars() {
-            out.chars.push(d);
-            out.from.push(from);
+        if n <= decomp.len() {
+            let slice = &decomp[..n];
+            // Canonical ordering (which `glib::normalize` also runs) can only reorder two or more
+            // non-ASCII combining marks. When at most one non-ASCII code point is present (or zero
+            // survive after mark stripping), the stack decomposition matches `NormalizeMode::All`.
+            let non_ascii_total = slice
+                .iter()
+                .filter_map(|&u| char::from_u32(u))
+                .filter(|d| !d.is_ascii())
+                .count();
+            let non_ascii_kept = if non_ascii_total == 0 {
+                0
+            } else {
+                slice
+                    .iter()
+                    .filter_map(|&u| char::from_u32(u))
+                    .filter(|&d| !(self.ignore_diacritics && is_mark(d)))
+                    .filter(|d| !d.is_ascii())
+                    .count()
+            };
+            if non_ascii_kept == 0 {
+                for &u in slice {
+                    if let Some(d) = char::from_u32(u)
+                        && !(self.ignore_diacritics && is_mark(d))
+                    {
+                        out.chars.push(if self.case_sensitive {
+                            d
+                        } else {
+                            d.to_ascii_lowercase()
+                        });
+                        out.from.push(from);
+                    }
+                }
+                return;
+            }
+            if non_ascii_total <= 1 {
+                let mut utf8 = [0u8; 4];
+                for &u in slice {
+                    let Some(d) = char::from_u32(u) else {
+                        continue;
+                    };
+                    if self.ignore_diacritics && is_mark(d) {
+                        continue;
+                    }
+                    if self.case_sensitive {
+                        out.chars.push(d);
+                        out.from.push(from);
+                    } else if d.is_ascii() {
+                        out.chars.push(d.to_ascii_lowercase());
+                        out.from.push(from);
+                    } else {
+                        for f in glib::casefold(d.encode_utf8(&mut utf8)).chars() {
+                            out.chars.push(f);
+                            out.from.push(from);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // Fallback for characters whose NFKD decomposition contains multiple non-ASCII code
+        // points (where canonical ordering may reorder marks).
+        let mut utf8 = [0u8; 4];
+        let decomposed = glib::normalize(c.encode_utf8(&mut utf8), glib::NormalizeMode::All);
+        let kept: &str = if self.ignore_diacritics && decomposed.chars().any(is_mark) {
+            scratch.clear();
+            for d in decomposed.chars() {
+                if !is_mark(d) {
+                    scratch.push(d);
+                }
+            }
+            scratch.as_str()
+        } else {
+            decomposed.as_str()
+        };
+        if self.case_sensitive {
+            for d in kept.chars() {
+                out.chars.push(d);
+                out.from.push(from);
+            }
+        } else if kept.is_ascii() {
+            for d in kept.chars() {
+                out.chars.push(d.to_ascii_lowercase());
+                out.from.push(from);
+            }
+        } else {
+            for d in glib::casefold(kept).chars() {
+                out.chars.push(d);
+                out.from.push(from);
+            }
         }
     }
 }
@@ -448,5 +570,63 @@ mod tests {
             rects(&chars, &boxes, 1, 4),
             [(5.0, 0.0, 5.0, 10.0), (0.0, 12.0, 5.0, 10.0)]
         );
+    }
+
+    #[test]
+    fn fast_fold_matches_reference_normalization_and_casefold() {
+        let reference = |c: char, case_sensitive: bool, ignore_diacritics: bool| -> Vec<char> {
+            if c.is_ascii() {
+                return vec![if case_sensitive {
+                    c
+                } else {
+                    c.to_ascii_lowercase()
+                }];
+            }
+            let decomposed = glib::normalize(c.to_string(), glib::NormalizeMode::All);
+            let kept: String = decomposed
+                .chars()
+                .filter(|&d| !(ignore_diacritics && is_mark(d)))
+                .collect();
+            if case_sensitive {
+                kept.chars().collect()
+            } else {
+                glib::casefold(&kept).chars().collect()
+            }
+        };
+        // Cover Latin-1, Latin Extended, Greek, Cyrillic, combining marks, punctuation, math,
+        // ligatures, Vietnamese multi-diacritics, and Arabic presentation forms.
+        let ranges = [
+            0x0000u32..=0x052F,
+            0x1E00..=0x22FF,
+            0xFB00..=0xFDFF,
+            0xFE20..=0xFE2F,
+        ];
+        for case_sensitive in [false, true] {
+            for ignore_diacritics in [false, true] {
+                let fold = Fold {
+                    case_sensitive,
+                    ignore_diacritics,
+                };
+                let mut scratch = String::new();
+                for range in &ranges {
+                    for cp in range.clone() {
+                        let Some(c) = char::from_u32(cp) else {
+                            continue;
+                        };
+                        let mut out = Folded {
+                            chars: Vec::new(),
+                            from: Vec::new(),
+                        };
+                        fold.push(c, 0, &mut out, &mut scratch);
+                        let expected = reference(c, case_sensitive, ignore_diacritics);
+                        assert_eq!(
+                            out.chars, expected,
+                            "U+{cp:04X} ({c:?}) case_sensitive={case_sensitive} ignore_diacritics={ignore_diacritics}"
+                        );
+                        assert_eq!(out.from.len(), out.chars.len());
+                    }
+                }
+            }
+        }
     }
 }

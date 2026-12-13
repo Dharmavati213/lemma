@@ -1,13 +1,13 @@
 //! The "pdf" thread: owns the poppler document (which is !Send) and the SyncTeX scanner, renders pages
 //! on demand and answers sync and link queries, searches and outline requests.
 //!
-//! Queries (links, outline, page labels) are answered as soon as they are read, and sync queries
+//! Queries (links, outline) are answered as soon as they are read, and sync queries
 //! as soon as the SyncTeX file is parsed (below). The longer work comes in units of one page each
-//! (of a few pages for their sizes), taken in turn from the render queue ([`PdfCmd::Want`]), the
-//! search in progress ([`PdfCmd::Search`]), the thumbnail queue ([`PdfCmd::WantThumbnails`]) and,
-//! once the render queue is empty, the pages whose sizes a [`PdfCmd::Reload`] took from the
-//! previous generation, so none of them waits for the others to finish; new commands are read
-//! between units.
+//! (of a few pages for their sizes or labels), taken in turn from the render queue
+//! ([`PdfCmd::Want`]), the search in progress ([`PdfCmd::Search`]), the thumbnail queue
+//! ([`PdfCmd::WantThumbnails`]) and, once the render queue is empty, the pages whose sizes a
+//! [`PdfCmd::Reload`] took from the previous generation and any pending [`PdfCmd::PageLabels`]
+//! scan, so none of them waits for the others to finish; new commands are read between units.
 //!
 //! **SyncTeX.** Parsing a SyncTeX file takes about 0.25 ms per page (130 ms for 500 pages, more
 //! under load), so it runs on a helper thread and pages are rendered meanwhile. A Forward or
@@ -27,7 +27,7 @@ use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,7 +36,7 @@ use lemma_synctex::{Scanner, SyncBox};
 use crate::render::{self, RenderError, tile_grid};
 use crate::rotation::{self, Rotation};
 use crate::{
-    PageKey, PdfCmd, PdfEvent, RenderReq, SearchOptions, ThumbReq, heap, links, outline, search,
+    PageKey, PdfCmd, PdfEvent, RenderReq, SearchOptions, ThumbReq, links, outline, search,
 };
 
 /// An untiled request for a page that must be tiled is split into its tiles only when the grid has at
@@ -73,6 +73,7 @@ pub struct PdfHandle {
 #[derive(Debug)]
 struct Shared {
     tx: mpsc::Sender<Msg>,
+    sync_mailbox: Arc<SyncMailbox>,
     /// The thread until it has been joined (`None` also when it could not be spawned).
     thread: Mutex<Option<Thread>>,
 }
@@ -103,12 +104,14 @@ enum Msg {
 pub fn spawn(events: async_channel::Sender<PdfEvent>) -> PdfHandle {
     let (tx, rx) = mpsc::channel();
     let (done_tx, done) = mpsc::sync_channel::<()>(0);
-    // The helper threads that parse SyncTeX files hand their scanners back on the same channel.
+    let sync_mailbox = Arc::new(SyncMailbox::default());
+    // The dedicated "synctex" thread hands its scanners back on the same channel.
     let parsed = tx.clone();
+    let worker_sync_mailbox = Arc::clone(&sync_mailbox);
     let thread = std::thread::Builder::new()
         .name("pdf".into())
         .spawn(move || {
-            run(rx, parsed, events);
+            run(rx, parsed, events, worker_sync_mailbox);
             drop(done_tx);
         });
     let thread = match thread {
@@ -121,6 +124,7 @@ pub fn spawn(events: async_channel::Sender<PdfEvent>) -> PdfHandle {
     PdfHandle {
         shared: Arc::new(Shared {
             tx,
+            sync_mailbox,
             thread: Mutex::new(thread),
         }),
     }
@@ -133,11 +137,13 @@ impl PdfHandle {
         let _ = self.shared.tx.send(Msg::Cmd(cmd));
     }
 
-    /// Sends [`PdfCmd::Shutdown`] and waits up to `timeout` for the thread to finish (the page being
-    /// rendered completes first; pending requests are dropped). Returns true once the thread has
-    /// ended, so its document is freed; false if it is still running after `timeout`. Every handle
+    /// Sends [`PdfCmd::Shutdown`] and waits up to `timeout` for the thread (and its dedicated
+    /// `"synctex"` thread, if started) to finish (the page being rendered completes first;
+    /// pending requests are dropped). Returns true once the threads have ended, so the document
+    /// and SyncTeX scanner are freed; false if still running after `timeout`. Every handle
     /// ignores commands afterwards.
     pub fn shutdown_and_join(&self, timeout: Duration) -> bool {
+        self.shared.sync_mailbox.signal_shutdown();
         self.send(PdfCmd::Shutdown);
         self.shared.join(timeout)
     }
@@ -164,6 +170,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        self.sync_mailbox.signal_shutdown();
         let _ = self.tx.send(Msg::Cmd(PdfCmd::Shutdown));
         if !self.join(DROP_JOIN_TIMEOUT) {
             tracing::warn!("the pdf thread did not stop within {DROP_JOIN_TIMEOUT:?}");
@@ -183,6 +190,8 @@ struct Persistent {
     /// The search in progress. Its next page is advanced before the page is searched, so a
     /// page that panics is skipped after the restart.
     search: Option<SearchJob>,
+    /// The page-label scan in progress, run in chunks once no page waits to be rendered.
+    page_labels: Option<PageLabelsJob>,
     /// The kind of work unit done last (see [`Unit`]).
     last_unit: Option<Unit>,
     /// Forward and Inverse queries waiting for the SyncTeX file to be parsed, oldest first.
@@ -194,9 +203,20 @@ struct Persistent {
     /// The number of the last SyncTeX parse started (see [`Parsing::ticket`]). It survives
     /// restarts, so a parse that a panic left running is never taken for a newer one.
     parses: u64,
+    /// Single dedicated `"synctex"` worker thread per `PdfHandle` (spawned lazily on first use).
+    synctex: SyncWorker,
 }
 
-/// The kinds of work done one page (or a few pages' sizes) at a time, in turn.
+impl Persistent {
+    fn with_sync_mailbox(mailbox: Arc<SyncMailbox>) -> Self {
+        Self {
+            synctex: SyncWorker::with_mailbox(mailbox),
+            ..Self::default()
+        }
+    }
+}
+
+/// The kinds of work done one page (or a few pages' sizes/labels) at a time, in turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit {
     Render,
@@ -204,14 +224,22 @@ enum Unit {
     Thumbnail,
     /// The sizes of the pages a Reload has not read yet, when no page waits to be rendered.
     Sizes,
+    /// The page labels of the current document, when no page waits to be rendered.
+    PageLabels,
 }
 
 impl Unit {
     /// Every kind, in the order they take turns.
-    const ALL: [Unit; 4] = [Unit::Render, Unit::Search, Unit::Thumbnail, Unit::Sizes];
+    const ALL: [Unit; 5] = [
+        Unit::Render,
+        Unit::Search,
+        Unit::Thumbnail,
+        Unit::Sizes,
+        Unit::PageLabels,
+    ];
 
     /// The kinds in the order they take turns, starting after `last`.
-    fn order_after(last: Option<Unit>) -> [Unit; 4] {
+    fn order_after(last: Option<Unit>) -> [Unit; 5] {
         let start = last
             .and_then(|last| Self::ALL.iter().position(|&unit| unit == last))
             .map_or(0, |i| i + 1);
@@ -223,13 +251,19 @@ impl Unit {
 struct SearchJob {
     id: u64,
     generation: u64,
-    query: String,
-    options: SearchOptions,
+    query: search::Query,
     /// The page searched first.
     start: u32,
     /// How many pages have been searched (or are being searched).
     searched: u32,
     pages: u32,
+}
+
+/// A chunked page-label scan in progress over the document of `generation`.
+struct PageLabelsJob {
+    generation: u64,
+    pages: u32,
+    labels: Vec<String>,
 }
 
 struct OpenedBytes {
@@ -242,14 +276,22 @@ struct OpenedBytes {
 }
 
 /// The thread body: serves commands, restarting the worker after a panic.
-fn run(rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, events: async_channel::Sender<PdfEvent>) {
-    let mut state = Persistent::default();
+fn run(
+    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Msg>,
+    events: async_channel::Sender<PdfEvent>,
+    sync_mailbox: Arc<SyncMailbox>,
+) {
+    let mut state = Persistent::with_sync_mailbox(sync_mailbox);
     loop {
         let served = panic::catch_unwind(AssertUnwindSafe(|| {
             Worker::restore(&events, &tx, &mut state).serve(&rx)
         }));
         match served {
-            Ok(()) => return,
+            Ok(()) => {
+                state.synctex.shutdown_and_join();
+                return;
+            }
             Err(payload) => tracing::error!(
                 "pdf worker panicked ({}); restarting",
                 panic_message(payload.as_ref())
@@ -487,18 +529,181 @@ enum SyncQuery {
     InversePoints { points: Vec<(u32, f64, f64)> },
 }
 
-/// Frees a scanner nothing wants any more on a thread of its own: freeing takes libsynctex's
-/// lock, which a parse on another thread may hold for a while.
-fn free_elsewhere(scanner: Option<Scanner>) {
-    let Some(scanner) = scanner else {
-        return;
-    };
-    let spawned = std::thread::Builder::new()
-        .name("synctex".into())
-        .spawn(move || drop(scanner));
-    // The scanner went with the closure, freed here.
-    if let Err(e) = spawned {
-        tracing::warn!("cannot start a thread to free a SyncTeX scanner: {e}");
+/// A SyncTeX parse request queued for the dedicated `"synctex"` thread.
+struct ParseReq {
+    ticket: u64,
+    pdf: PathBuf,
+    stamp: Option<FileStamp>,
+}
+
+/// Shared state between the PDF thread (and [`PdfHandle`]) and the dedicated `"synctex"` thread.
+#[derive(Default)]
+struct SyncMailbox {
+    state: Mutex<SyncMailboxState>,
+    wake: Condvar,
+}
+
+impl std::fmt::Debug for SyncMailbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncMailbox").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct SyncMailboxState {
+    /// Latest parse request; a newer request overwrites (supersedes) an unstarted older one.
+    pending_parse: Option<ParseReq>,
+    /// Discarded scanners to drop on the `"synctex"` thread so the PDF thread never waits on
+    /// libsynctex's lock.
+    to_free: Vec<Scanner>,
+    /// True once the `"synctex"` thread should exit after finishing any in-progress parse.
+    shutdown: bool,
+}
+
+impl SyncMailbox {
+    fn signal_shutdown(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.shutdown = true;
+        st.pending_parse = None;
+        drop(st);
+        self.wake.notify_one();
+    }
+}
+
+/// Owns the single dedicated `"synctex"` worker thread for one [`PdfHandle`].
+#[derive(Default)]
+struct SyncWorker {
+    mailbox: Arc<SyncMailbox>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SyncWorker {
+    fn with_mailbox(mailbox: Arc<SyncMailbox>) -> Self {
+        Self {
+            mailbox,
+            thread: None,
+        }
+    }
+
+    /// Schedules `req` on the `"synctex"` thread (superseding any unstarted older parse), freeing
+    /// `old` before the parse begins. Spawns the thread lazily on first use.
+    fn schedule_parse(
+        &mut self,
+        req: ParseReq,
+        old: Option<Scanner>,
+        tx: &mpsc::Sender<Msg>,
+    ) -> std::io::Result<()> {
+        if self.thread.is_none() {
+            let mailbox = Arc::clone(&self.mailbox);
+            let tx = tx.clone();
+            match std::thread::Builder::new()
+                .name("synctex".into())
+                .spawn(move || run_synctex(&mailbox, &tx))
+            {
+                Ok(handle) => self.thread = Some(handle),
+                Err(e) => {
+                    drop(old);
+                    return Err(e);
+                }
+            }
+        }
+        let mut st = self
+            .mailbox
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(scanner) = old {
+            st.to_free.push(scanner);
+        }
+        st.pending_parse = Some(req);
+        drop(st);
+        self.mailbox.wake.notify_one();
+        Ok(())
+    }
+
+    /// Frees a scanner nothing wants any more on the `"synctex"` thread so the PDF thread never
+    /// waits on libsynctex's lock.
+    fn free(&mut self, scanner: Option<Scanner>) {
+        let Some(scanner) = scanner else {
+            return;
+        };
+        if self.thread.is_none() {
+            drop(scanner);
+            return;
+        }
+        let mut st = self
+            .mailbox
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.to_free.push(scanner);
+        drop(st);
+        self.mailbox.wake.notify_one();
+    }
+
+    /// Cancels any unstarted parse request queued in the mailbox.
+    fn cancel_pending(&self) {
+        let mut st = self
+            .mailbox
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.pending_parse = None;
+    }
+
+    /// Stops the `"synctex"` thread (if started) and joins it.
+    fn shutdown_and_join(&mut self) {
+        self.mailbox.signal_shutdown();
+        if let Some(handle) = self.thread.take()
+            && handle.join().is_err()
+        {
+            tracing::error!("the synctex thread panicked while stopping");
+        }
+    }
+}
+
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
+/// Body of the dedicated `"synctex"` worker thread.
+fn run_synctex(mailbox: &SyncMailbox, tx: &mpsc::Sender<Msg>) {
+    loop {
+        let (to_free, req) = {
+            let mut st = mailbox.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if !st.to_free.is_empty() || st.pending_parse.is_some() || st.shutdown {
+                    break;
+                }
+                st = mailbox
+                    .wake
+                    .wait(st)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            let to_free = std::mem::take(&mut st.to_free);
+            if st.shutdown {
+                st.pending_parse = None;
+                drop(st);
+                drop(to_free);
+                return;
+            }
+            let req = st.pending_parse.take();
+            (to_free, req)
+        };
+        // Free replaced scanners before parsing so memory never holds two.
+        drop(to_free);
+        if let Some(req) = req {
+            let scanner = Scanner::open(&req.pdf);
+            // Fails only once the PDF thread has stopped; the scanner is freed here then.
+            let _ = tx.send(Msg::Parsed(Parsed {
+                ticket: req.ticket,
+                pdf: req.pdf,
+                stamp: req.stamp,
+                scanner,
+            }));
+        }
     }
 }
 
@@ -569,6 +774,7 @@ impl<'a> Worker<'a> {
         !self.state.queue.is_empty()
             || !self.state.thumbs.is_empty()
             || self.state.search.is_some()
+            || self.state.page_labels.is_some()
             || self.doc.as_ref().is_some_and(Doc::has_unread)
     }
 
@@ -618,6 +824,8 @@ impl<'a> Worker<'a> {
                 Unit::Sizes => {
                     self.state.queue.is_empty() && self.doc.as_ref().is_some_and(Doc::has_unread)
                 }
+                // After the pages asked for, so reading labels never delays renders or Reload.
+                Unit::PageLabels => self.state.queue.is_empty() && self.state.page_labels.is_some(),
             };
             if !pending {
                 continue;
@@ -628,6 +836,7 @@ impl<'a> Worker<'a> {
                 Unit::Search => self.search_next(),
                 Unit::Thumbnail => self.thumbnail_next(),
                 Unit::Sizes => self.read_sizes_next(),
+                Unit::PageLabels => self.page_labels_next(),
             };
         }
         ControlFlow::Continue(())
@@ -685,12 +894,7 @@ impl<'a> Worker<'a> {
                 });
                 self.emit(PdfEvent::Outline { generation, items })
             }
-            PdfCmd::PageLabels => {
-                let (generation, labels) = self.doc.as_ref().map_or((0, Vec::new()), |d| {
-                    (d.generation, outline::page_labels(&d.doc))
-                });
-                self.emit(PdfEvent::PageLabels { generation, labels })
-            }
+            PdfCmd::PageLabels => self.start_page_labels(),
             PdfCmd::Trim => self.trim(),
             PdfCmd::Shutdown => ControlFlow::Break(()),
         }
@@ -712,8 +916,7 @@ impl<'a> Worker<'a> {
         self.state.search = Some(SearchJob {
             id,
             generation: doc.generation,
-            query,
-            options,
+            query: search::Query::new(query, options),
             start: if pages == 0 { 0 } else { start.min(pages - 1) },
             searched: 0,
             pages,
@@ -739,15 +942,14 @@ impl<'a> Worker<'a> {
         let page_index = (job.start + job.searched) % job.pages;
         job.searched += 1;
         let (id, generation) = (job.id, job.generation);
-        let matches = if job.query.trim().is_empty() {
+        let matches = if job.query.is_empty() {
             Vec::new()
         } else {
-            let (query, options) = (job.query.clone(), job.options);
             // The next page too, for a word hyphenated across the page break.
             self.doc
                 .as_ref()
                 .and_then(|d| Some((d.page(page_index)?, d.page(page_index + 1))))
-                .map(|(page, next)| search::find(&page, next.as_ref(), &query, options))
+                .map(|(page, next)| job.query.find(&page, next.as_ref()))
                 .unwrap_or_default()
         };
         if !matches.is_empty() {
@@ -768,7 +970,7 @@ impl<'a> Worker<'a> {
             .state
             .search
             .as_ref()
-            .is_some_and(|j| j.searched >= j.pages || j.query.trim().is_empty());
+            .is_some_and(|j| j.searched >= j.pages || j.query.is_empty());
         if !done {
             return ControlFlow::Continue(());
         }
@@ -778,6 +980,68 @@ impl<'a> Worker<'a> {
         self.emit(PdfEvent::SearchDone {
             id: job.id,
             generation: job.generation,
+        })
+    }
+
+    /// Starts (or replaces) a chunked page-label scan for the current document.
+    fn start_page_labels(&mut self) -> ControlFlow<()> {
+        let Some(doc) = &self.doc else {
+            self.state.page_labels = None;
+            return self.emit(PdfEvent::PageLabels {
+                generation: 0,
+                labels: Vec::new(),
+            });
+        };
+        let pages = doc.sizes.len() as u32;
+        if pages == 0 {
+            self.state.page_labels = None;
+            return self.emit(PdfEvent::PageLabels {
+                generation: doc.generation,
+                labels: Vec::new(),
+            });
+        }
+        self.state.page_labels = Some(PageLabelsJob {
+            generation: doc.generation,
+            pages,
+            labels: Vec::with_capacity(pages as usize),
+        });
+        ControlFlow::Continue(())
+    }
+
+    /// Reads the next chunk of page labels for the current document and emits
+    /// [`PdfEvent::PageLabels`] once every page has been read.
+    fn page_labels_next(&mut self) -> ControlFlow<()> {
+        let Some(job) = &mut self.state.page_labels else {
+            return ControlFlow::Continue(());
+        };
+        let Some(doc) = &self.doc else {
+            self.state.page_labels = None;
+            return ControlFlow::Continue(());
+        };
+        if doc.generation != job.generation {
+            self.state.page_labels = None;
+            return ControlFlow::Continue(());
+        }
+        let start = job.labels.len();
+        let end = (start + SIZES_PER_UNIT).min(job.pages as usize);
+        for i in start..end {
+            // Advance before calling poppler so a page that panics falls back to its page number
+            // after restart instead of looping on the same page.
+            job.labels.push((i + 1).to_string());
+            let label = outline::page_label(&doc.doc, i as i32);
+            if let Some(slot) = job.labels.last_mut() {
+                *slot = label;
+            }
+        }
+        if job.labels.len() < job.pages as usize {
+            return ControlFlow::Continue(());
+        }
+        let Some(job) = self.state.page_labels.take() else {
+            return ControlFlow::Continue(());
+        };
+        self.emit(PdfEvent::PageLabels {
+            generation: job.generation,
+            labels: job.labels,
         })
     }
 
@@ -832,6 +1096,8 @@ impl<'a> Worker<'a> {
                 let page_sizes = doc.sizes.clone();
                 let reused_sizes = doc.has_unread();
                 self.doc = Some(doc);
+                // Cancel any page-label scan from the previous generation.
+                self.state.page_labels = None;
                 self.state.last_open = Some(OpenedBytes {
                     generation,
                     pdf,
@@ -903,12 +1169,13 @@ impl<'a> Worker<'a> {
         if stamp.is_none() {
             // No SyncTeX file: nothing to parse, and no query finds anything.
             self.parsing = None;
+            self.state.synctex.cancel_pending();
             let old = self.sync.replace(SyncState {
                 pdf,
                 stamp,
                 scanner: None,
             });
-            free_elsewhere(old.and_then(|s| s.scanner));
+            self.state.synctex.free(old.and_then(|s| s.scanner));
             return self.answer_waiting();
         }
         if self
@@ -922,35 +1189,24 @@ impl<'a> Worker<'a> {
         self.start_parse(pdf, stamp)
     }
 
-    /// Parses the SyncTeX file of `pdf` (as of `stamp`) on a helper thread, which frees the
-    /// current scanner first; [`Worker::parsed`] takes the result.
+    /// Parses the SyncTeX file of `pdf` (as of `stamp`) on the dedicated `"synctex"` thread,
+    /// which frees the current scanner first; [`Worker::parsed`] takes the result.
     fn start_parse(&mut self, pdf: PathBuf, stamp: Option<FileStamp>) -> ControlFlow<()> {
         self.state.parses += 1;
         let ticket = self.state.parses;
-        let old = self.sync.take();
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("synctex".into()).spawn({
-            let pdf = pdf.clone();
-            move || {
-                drop(old);
-                let scanner = Scanner::open(&pdf);
-                // Fails only once the PDF thread has stopped; the scanner is freed here then.
-                let _ = tx.send(Msg::Parsed(Parsed {
-                    ticket,
-                    pdf,
-                    stamp,
-                    scanner,
-                }));
-            }
-        });
-        match spawned {
-            Ok(_) => {
+        let old = self.sync.take().and_then(|s| s.scanner);
+        let req = ParseReq {
+            ticket,
+            pdf: pdf.clone(),
+            stamp,
+        };
+        match self.state.synctex.schedule_parse(req, old, self.tx) {
+            Ok(()) => {
                 self.parsing = Some(Parsing { ticket, pdf, stamp });
                 ControlFlow::Continue(())
             }
             Err(e) => {
-                // The old scanner went with the closure; the file is parsed here instead.
-                tracing::warn!("cannot start a thread to parse the SyncTeX file: {e}");
+                tracing::warn!("cannot start the synctex thread: {e}");
                 self.parsing = None;
                 self.sync = Some(SyncState {
                     scanner: Scanner::open(&pdf),
@@ -962,9 +1218,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// A parse ended on a helper thread. Its scanner becomes the current one when it is still
-    /// wanted and the file has not changed again meanwhile; the waiting queries are answered with
-    /// it, or get a parse of the file as it is now.
+    /// A parse ended on the `"synctex"` thread. Its scanner becomes the current one when it is
+    /// still wanted and the file has not changed again meanwhile; the waiting queries are answered
+    /// with it, or get a parse of the file as it is now.
     fn parsed(&mut self, parsed: Parsed) -> ControlFlow<()> {
         let Parsed {
             ticket,
@@ -973,14 +1229,14 @@ impl<'a> Worker<'a> {
             scanner,
         } = parsed;
         if self.parsing.as_ref().is_none_or(|p| p.ticket != ticket) {
-            free_elsewhere(scanner);
+            self.state.synctex.free(scanner);
             return ControlFlow::Continue(());
         }
         self.parsing = None;
         let current =
             self.doc.as_ref().is_some_and(|d| d.pdf == pdf) && synctex_stamp(&pdf) == stamp;
         if !current {
-            free_elsewhere(scanner);
+            self.state.synctex.free(scanner);
             if self.state.sync_waiting.is_empty() {
                 return ControlFlow::Continue(());
             }
@@ -1020,7 +1276,10 @@ impl<'a> Worker<'a> {
         if recent || !self.state.sync_waiting.is_empty() {
             return self.ensure_parse();
         }
-        free_elsewhere(self.sync.take().and_then(|s| s.scanner));
+        self.state.synctex.cancel_pending();
+        self.state
+            .synctex
+            .free(self.sync.take().and_then(|s| s.scanner));
         ControlFlow::Continue(())
     }
 
@@ -1078,9 +1337,7 @@ impl<'a> Worker<'a> {
                         Some((page.checked_add(1)?, x_bp as f32, y_bp as f32))
                     })
                     .collect();
-                let target = self
-                    .scanner()
-                    .and_then(|s| s.inverse_first_of(&mapped));
+                let target = self.scanner().and_then(|s| s.inverse_first_of(&mapped));
                 self.report_sizes()?;
                 self.emit(PdfEvent::Inverse { target })
             }
@@ -1104,10 +1361,11 @@ impl<'a> Worker<'a> {
         self.sync = None;
         if self.state.sync_waiting.is_empty() {
             self.parsing = None;
+            self.state.synctex.cancel_pending();
         }
         self.state.last_sync = None;
         self.state.synced_since_open = false;
-        heap::trim();
+        lemma_core::heap::trim();
         ControlFlow::Continue(())
     }
 
@@ -1283,9 +1541,15 @@ mod tests {
         assert_eq!(Unit::order_after(None), Unit::ALL);
         assert_eq!(
             Unit::order_after(Some(Unit::Thumbnail)),
-            [Unit::Sizes, Unit::Render, Unit::Search, Unit::Thumbnail]
+            [
+                Unit::Sizes,
+                Unit::PageLabels,
+                Unit::Render,
+                Unit::Search,
+                Unit::Thumbnail,
+            ]
         );
-        assert_eq!(Unit::order_after(Some(Unit::Sizes)), Unit::ALL);
+        assert_eq!(Unit::order_after(Some(Unit::PageLabels)), Unit::ALL);
     }
 
     /// A directory of one test, removed when the test ends (passed or failed). Unit tests have
@@ -1514,9 +1778,11 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| Some(p.ticket) != first)
         );
-        // Both parses end, in either order; the query is answered once, by the new one.
-        take_parse(&mut worker, &rx);
-        take_parse(&mut worker, &rx);
+        // The dedicated synctex thread either superseded the first parse or runs both; drain
+        // until the current parse completes. Either way the query is answered once, by the new one.
+        while worker.parsing.is_some() {
+            take_parse(&mut worker, &rx);
+        }
         match &drain(&received)[..] {
             [
                 PdfEvent::Opened { generation: 1, .. },
@@ -1566,7 +1832,11 @@ mod tests {
         assert!(worker.parsing.is_some());
         let _ = worker.handle(PdfCmd::Trim);
         assert!(worker.parsing.is_none());
-        take_parse(&mut worker, &rx);
+        // Whether Trim cancelled the pending parse before it started or the parse was already in
+        // flight, no scanner is retained.
+        if let Ok(Msg::Parsed(parsed)) = rx.recv_timeout(Duration::from_millis(50)) {
+            assert!(worker.parsed(parsed).is_continue());
+        }
         assert!(worker.sync.is_none());
     }
 
@@ -1585,9 +1855,10 @@ mod tests {
         let mut worker = Worker::restore(&events, &tx, &mut state);
         assert!(worker.resume().is_continue());
         assert!(worker.parsing.as_ref().is_some_and(|p| p.ticket == 2));
-        // The parse started before the restart is not taken for the new one.
-        take_parse(&mut worker, &rx);
-        take_parse(&mut worker, &rx);
+        // The parse started before the restart is either superseded or ignored as stale.
+        while worker.parsing.is_some() {
+            take_parse(&mut worker, &rx);
+        }
         match &drain(&received)[..] {
             [
                 PdfEvent::Opened { generation: 1, .. },
@@ -1599,6 +1870,51 @@ mod tests {
             ] => assert!(!boxes.is_empty()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn synctex_worker_reuses_one_thread_and_supersedes_pending_parses() {
+        let (_dir, pdf) = proj_copy("supersede");
+        let (events, received) = async_channel::unbounded();
+        let (tx, rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+        open(&mut worker, 1, &pdf);
+        let _ = worker.handle(forward(&pdf));
+        let thread_id = worker
+            .state
+            .synctex
+            .thread
+            .as_ref()
+            .expect("synctex thread spawned")
+            .thread()
+            .id();
+        take_parse(&mut worker, &rx);
+        assert!(matches!(
+            &drain(&received)[..],
+            [PdfEvent::Opened { .. }, PdfEvent::Forward { .. }]
+        ));
+        // Queue several updates back-to-back: the same thread serves them and supersedes older
+        // unstarted parses.
+        for n in 1..=5 {
+            touch_synctex(&pdf, n);
+            open(&mut worker, 1 + n, &pdf);
+        }
+        assert_eq!(
+            worker
+                .state
+                .synctex
+                .thread
+                .as_ref()
+                .expect("still running")
+                .thread()
+                .id(),
+            thread_id
+        );
+        while worker.parsing.is_some() {
+            take_parse(&mut worker, &rx);
+        }
+        assert!(worker.sync.as_ref().is_some_and(|s| s.scanner.is_some()));
     }
 
     /// Writes a PDF of blank pages of `sizes` (bp).
@@ -1806,5 +2122,70 @@ mod tests {
         let mut worker = Worker::restore(&events, &tx, &mut state);
         assert!(worker.resume().is_continue());
         assert!(drain(&received).is_empty());
+    }
+
+    #[test]
+    fn page_labels_run_chunked_after_renders_and_cancel_on_reload() {
+        let dir = temp_dir("page-labels-chunked");
+        let pdf = dir.join("doc.pdf");
+        let pages = SIZES_PER_UNIT + 8;
+        write_pages(&pdf, &vec![LETTER; pages]);
+        let (events, received) = async_channel::unbounded();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+        open(&mut worker, 1, &pdf);
+        let _ = drain(&received);
+
+        // Request both page labels and a page render; the render must run first.
+        assert!(worker.handle(PdfCmd::PageLabels).is_continue());
+        assert!(
+            worker
+                .handle(PdfCmd::Want(vec![req(1, 0, SCALE_STEPS)]))
+                .is_continue()
+        );
+        assert!(worker.work_next().is_continue());
+        assert!(matches!(drain(&received)[..], [PdfEvent::Rendered(_)]));
+        assert_eq!(
+            worker.state.page_labels.as_ref().map(|j| j.labels.len()),
+            Some(0),
+            "page labels did not block the render"
+        );
+
+        // First chunk reads SIZES_PER_UNIT pages without emitting yet.
+        assert!(worker.work_next().is_continue());
+        assert!(drain(&received).is_empty());
+        assert_eq!(
+            worker.state.page_labels.as_ref().map(|j| j.labels.len()),
+            Some(SIZES_PER_UNIT)
+        );
+
+        // Second chunk finishes and emits all labels.
+        assert!(worker.work_next().is_continue());
+        match &drain(&received)[..] {
+            [
+                PdfEvent::PageLabels {
+                    generation: 1,
+                    labels,
+                },
+            ] => {
+                assert_eq!(labels.len(), pages);
+                assert_eq!(labels[0], "1");
+                assert_eq!(labels[pages - 1], pages.to_string());
+            }
+            other => panic!("expected PageLabels, got {other:?}"),
+        }
+        assert!(worker.state.page_labels.is_none());
+
+        // A Reload cancels an in-progress page-label scan cleanly.
+        assert!(worker.handle(PdfCmd::PageLabels).is_continue());
+        assert!(worker.work_next().is_continue());
+        assert!(worker.state.page_labels.is_some());
+        reload(&mut worker, 2, &pdf);
+        assert!(worker.state.page_labels.is_none());
+        assert!(matches!(
+            drain(&received)[..],
+            [PdfEvent::Opened { generation: 2, .. }]
+        ));
     }
 }

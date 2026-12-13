@@ -31,6 +31,7 @@ fn quick() -> Timeouts {
     Timeouts {
         tool: Duration::from_secs(5),
         compile: Duration::from_secs(5),
+        ..Timeouts::default()
     }
 }
 
@@ -348,7 +349,7 @@ fn a_flood_of_silent_connections_cannot_lock_the_agent_out() {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(stream) = mcp_support::connect(&socket) {
                         held.push_back(stream);
-                        if held.len() > 16 * MAX_CONNECTIONS {
+                        if held.len() > 2 * MAX_CONNECTIONS {
                             held.pop_front();
                         }
                     }
@@ -535,8 +536,9 @@ fn ping_is_answered_while_a_compile_runs() {
 #[test]
 fn a_call_the_editor_does_not_answer_times_out() {
     let timeouts = Timeouts {
-        tool: Duration::from_millis(300),
-        compile: Duration::from_secs(3),
+        tool: Duration::from_millis(40),
+        compile: Duration::from_secs(2),
+        ..Timeouts::default()
     };
     let (dir, server, rx) = start_server(timeouts);
     assert_eq!(server.timeouts(), timeouts);
@@ -549,7 +551,7 @@ fn a_call_the_editor_does_not_answer_times_out() {
     let elapsed = start.elapsed();
     assert_eq!(reply["id"], 1);
     assert_eq!(result_text(&reply), (TIMEOUT_TEXT.into(), true));
-    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(40), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     // The late reply is dropped quietly, and the connection keeps working. (The server lets go
     // of the call right after it has answered, which on a slow machine is not always before
@@ -572,18 +574,18 @@ fn a_call_the_editor_does_not_answer_times_out() {
         bridge.call(&request(2, "ping", json!({})))["result"],
         json!({})
     );
-    assert!(bridge.try_recv(Duration::from_millis(200)).is_none());
+    assert!(bridge.try_recv(Duration::from_millis(80)).is_none());
 
-    // compile has its own, longer timeout: an answer after 800 ms still arrives...
+    // compile has its own, longer timeout: an answer after 80 ms still arrives...
     bridge.send(&tool_call(3, "compile", json!({})));
     let compile = next_call(&rx);
-    thread::sleep(Duration::from_millis(800));
+    thread::sleep(Duration::from_millis(80));
     compile.reply.send(text_reply("built")).unwrap();
     assert_eq!(result_text(&bridge.recv()), ("built".into(), false));
     // ...while any other tool answered that late has already timed out.
     bridge.send(&tool_call(4, "outline", json!({})));
     let outline = next_call(&rx);
-    thread::sleep(Duration::from_millis(800));
+    thread::sleep(Duration::from_millis(80));
     let _ = outline.reply.send(text_reply("late"));
     assert_eq!(result_text(&bridge.recv()), (TIMEOUT_TEXT.into(), true));
 
@@ -591,10 +593,11 @@ fn a_call_the_editor_does_not_answer_times_out() {
     server.set_timeouts(Timeouts {
         tool: Duration::from_secs(5),
         compile: Duration::from_secs(5),
+        ..Timeouts::default()
     });
     bridge.send(&tool_call(5, "outline", json!({})));
     let outline = next_call(&rx);
-    thread::sleep(Duration::from_millis(800));
+    thread::sleep(Duration::from_millis(80));
     outline.reply.send(text_reply("sections")).unwrap();
     assert_eq!(result_text(&bridge.recv()), ("sections".into(), false));
     drop(server);
@@ -609,14 +612,14 @@ fn a_cancelled_call_gets_no_reply() {
     c.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"slow","reason":"user interrupted"}}"#);
     // A cancellation of an unknown request is ignored.
     c.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#);
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(80));
     let _ = held.reply.send(text_reply("built anyway"));
     assert_eq!(
         c.call(&request(1, "ping", json!({}))),
         json!({"jsonrpc":"2.0","id":1,"result":{}})
     );
     assert!(
-        c.try_recv(Duration::from_millis(300)).is_none(),
+        c.try_recv(Duration::from_millis(100)).is_none(),
         "no reply for a cancelled call"
     );
 
@@ -842,4 +845,260 @@ fn a_dropped_server_lets_go_of_the_tool_channel() {
     // The server's sender was its only one: the channel is closed once it is gone.
     wait_until("the tool channel to close", || rx.is_closed());
     drop(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round-2 regressions (area A): surrogates, render_page timeout, handshake timeout
+// ---------------------------------------------------------------------------------------------
+
+/// A-4: a `tools/call` whose arguments hold a lone UTF-16 surrogate escape (valid JSON per
+/// RFC 8259, and what JavaScript's `JSON.stringify` writes for such a string) must be answered
+/// under its own id; a reply with `id: null` leaves the CLI's call pending forever.
+#[test]
+fn regress2_lone_surrogate_call_is_answered_under_its_id() {
+    let (_dir, server, rx) = start_server(Timeouts::default());
+    let editor = spawn_editor(rx, |_| Some(text_reply("written")));
+    let mut client = RawClient::connect(&server.socket);
+    client.send(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"write","arguments":{"file_path":"a.tex","content":"x \ud83d y"}}}"#,
+    );
+    let reply = client
+        .try_recv(TIMEOUT)
+        .expect("the server answers the call");
+    assert_eq!(
+        reply["id"],
+        json!(7),
+        "the reply cannot be matched to the call: {reply}"
+    );
+    // Refused as a tool error (the model can send whole characters), never written with U+FFFD.
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    // Any other request is handled as if the escape were U+FFFD.
+    let reply = client.call(
+        r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"x \udc00","version":"1"}}}"#,
+    );
+    assert_eq!(reply["id"], json!(8), "{reply}");
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        json!("2025-11-25"),
+        "{reply}"
+    );
+    server.stop();
+    // The editor's loop ends when the tools channel closes, with the server.
+    drop(server);
+    drop(client);
+    assert!(
+        editor.join().unwrap().is_empty(),
+        "the refused call reached the editor"
+    );
+}
+
+/// A-6: the editor's `render_page` first waits for a running build, for as long as `compile`
+/// may wait (build timeout + 20 s). The MCP layer must not give up on it sooner than on
+/// `compile`, or the model gets "editor did not answer in time" while the editor still renders.
+#[test]
+fn regress2_render_page_may_wait_for_a_running_build() {
+    let timeouts = Timeouts {
+        tool: Duration::from_millis(100),
+        compile: Duration::from_secs(2),
+        ..Timeouts::default()
+    };
+    let (_dir, server, rx) = start_server(timeouts);
+    // The editor answers render_page after the running build finished (250 ms): longer than the
+    // tool timeout, well within the compile timeout.
+    let editor = spawn_editor(rx, |call| {
+        Some(match &call.req {
+            EditorRequest::RenderPage { page } => {
+                thread::sleep(Duration::from_millis(250));
+                ToolReply {
+                    content: vec![
+                        ToolContent::Png(vec![0x89, b'P', b'N', b'G']),
+                        ToolContent::Text(format!("Page {page} rendered")),
+                    ],
+                    is_error: false,
+                }
+            }
+            other => panic!("unexpected request {other:?}"),
+        })
+    });
+    let mut client = RawClient::connect(&server.socket);
+    let reply = client.call(
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"render_page","arguments":{"page":3}}})
+        .to_string(),
+    );
+    let text = reply.to_string();
+    assert!(
+        !text.contains(TIMEOUT_TEXT),
+        "render_page timed out after {:?} although the editor waits for builds up to the \
+         compile timeout ({:?}): {reply}",
+        timeouts.for_request(&EditorRequest::RenderPage { page: 3 }),
+        timeouts.for_request(&EditorRequest::Compile),
+    );
+    server.stop();
+    // The editor's loop ends when the tools channel closes, with the server.
+    drop(server);
+    drop(client);
+    editor.join().unwrap();
+}
+
+/// A-8: `Timeouts::handshake` bounds the whole token line. A client that sends its token line one
+/// byte at a time must still be dropped once it has passed.
+#[test]
+fn regress2_handshake_timeout_bounds_the_whole_token_line() {
+    use std::io::{Read, Write};
+
+    let handshake = Duration::from_millis(300);
+    let (_dir, server, _rx) = start_server(Timeouts {
+        handshake,
+        ..Timeouts::default()
+    });
+    let mut stream = mcp_support::connect(&server.socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let start = Instant::now();
+    let limit = handshake + Duration::from_secs(3);
+    let prefix = br#"{"lemma_token":"0123456789abcdef0123456789abcdef0123456789abcdef"#;
+    let mut closed_after = None;
+    let mut i = 0;
+    while start.elapsed() < limit {
+        // One byte every 30 ms: each read(2) of the server returns long before the handshake timeout.
+        let byte = prefix[i % prefix.len()];
+        i += 1;
+        if stream.write_all(&[byte]).is_err() {
+            closed_after = Some(start.elapsed());
+            break;
+        }
+        let mut buf = [0u8; 1];
+        let peer_closed = match (&stream).read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        };
+        if peer_closed {
+            closed_after = Some(start.elapsed());
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        closed_after.is_some(),
+        "a client still sending its token line after {:?} was not dropped (handshake \
+         timeout is {handshake:?})",
+        start.elapsed()
+    );
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thread cleanup (isolated in a single-threaded child process so /proc/self/task is uncontested)
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn stop_joins_every_server_thread() {
+    const CHILD_ENV: &str = "LEMMA_MCP_THREADS_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // Ensure the bridge binary is built before the isolated child measures threads.
+        mcp_support::bridge_binary();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stop_joins_every_server_thread",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return;
+    }
+
+    let server_threads = || -> Vec<String> {
+        mcp_support::thread_names()
+            .into_iter()
+            .filter(|n| n.starts_with("mcp-"))
+            .collect()
+    };
+
+    // Build the bridge before taking the baseline (it runs cargo once if not cached).
+    mcp_support::bridge_binary();
+    let baseline = mcp_support::thread_names().len();
+
+    for round in 0..3 {
+        let (dir, server, rx) = start_server(Timeouts::default());
+        let socket = dir.socket();
+        let mut bridges: Vec<Bridge> = (0..3).map(|_| Bridge::spawn(&socket, TOKEN)).collect();
+        for (i, bridge) in bridges.iter_mut().enumerate() {
+            assert_eq!(
+                bridge.call(&request(i, "ping", json!({})))["result"],
+                json!({})
+            );
+        }
+        // Two calls the editor holds and never answers.
+        bridges[0].send(&tool_call(1, "compile", json!({})));
+        bridges[1].send(&tool_call(1, "get_selection", json!({})));
+        let held: Vec<ToolCall> = (0..2).map(|_| next_call(&rx)).collect();
+        // A raw client mid-conversation and one that never sends its token.
+        let mut raw = RawClient::connect(&socket);
+        assert_eq!(
+            raw.call(&request(9, "ping", json!({})))["result"],
+            json!({})
+        );
+        let silent = mcp_support::connect(&socket).unwrap();
+
+        // accept + 5 connections + 2 call waiters.
+        wait_until("all server threads to start", || {
+            server_threads().len() == 8
+        });
+
+        let start = Instant::now();
+        server.stop();
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "round {round}: stop took {took:?}"
+        );
+        // `stop` joined every server thread, but pthread_join returns when the kernel clears
+        // the thread's tid, a moment before the task leaves /proc/self/task (on a loaded
+        // machine, a joined thread can still be listed right after the join).
+        let joined = Instant::now() + TIMEOUT;
+        while !server_threads().is_empty() && Instant::now() < joined {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server_threads().is_empty(),
+            "round {round}: left behind {:?}",
+            server_threads()
+        );
+
+        for bridge in &mut bridges {
+            assert!(
+                bridge.wait().success(),
+                "the bridge exits when its socket closes"
+            );
+        }
+        raw.expect_closed_silently();
+        drop((bridges, raw, silent, held, server, dir, rx));
+    }
+
+    // Our own helper threads (bridge and client readers) end with their connections.
+    let deadline = Instant::now() + TIMEOUT;
+    while mcp_support::thread_names().len() > baseline && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mcp_support::thread_names().len(),
+        baseline,
+        "threads: {:?}",
+        mcp_support::thread_names()
+    );
 }

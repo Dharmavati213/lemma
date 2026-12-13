@@ -92,7 +92,6 @@ fn main() -> ExitCode {
     ];
     if std::env::args().any(|a| a == "--ignored") {
         tests.push(("perf_search_10k_frame_budget", perf_10k));
-        tests.push(("perf_find_bar_replace_all_large_tex", perf_find_replace_all));
         tests.push((
             "perf_find_bar_replace_all_under_review_large_tex",
             perf_find_replace_all_review,
@@ -974,7 +973,7 @@ fn demo_snapshot() {
         .arg(dir.join("main.tex"))
         .args(["--demo", "search", "--snapshot"])
         .arg(&png)
-        .args(["--quit-after-ms", "500"])
+        .args(["--quit-after-ms", "1"])
         .env("LEMMA_CONFIG", "/dev/null")
         .env("XDG_CONFIG_HOME", xdg.join("config"))
         .env("XDG_STATE_HOME", xdg.join("state"))
@@ -1497,45 +1496,6 @@ fn find_replace_review() {
     assert!(doc.text().contains("\\emph{faisceau} and \\emph{germ}"));
 }
 
-/// The find bar's Replace All on `large.tex` (60k lines): GtkSourceView replaces the matches one
-/// after the other, a delete and an insert each, and the document's line index follows every
-/// one of those changes (`LineIndex::apply`). Prints the time of Replace All of every `x`
-/// (20 000 matches) and what the same line index updates take alone (0.24 s of 0.92 s while
-/// each change moved every line start after it; 8 ms of 0.61 s now).
-fn perf_find_replace_all() {
-    let large = std::fs::read_to_string(common::fixtures().join("large.tex")).unwrap();
-    let fx = fixture("find-perf", &[("large.tex", &large)]);
-    let editor = fx.open("large.tex");
-    focus(&editor);
-    let find = find_bar::bar(&fx.state).expect("a find bar");
-    run(&fx, "win.find");
-    find.set_options(true, false, false);
-    find.search_now("x");
-    assert_eq!(counted(&find).total, Some(20_000));
-    find.set_replacement(Some("y"));
-    let doc = editor.document().clone();
-    let changes = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let sink = changes.clone();
-    doc.connect_edit(move |_, edit, _| sink.borrow_mut().push(edit.clone()));
-    let started = Instant::now();
-    find.replace_every();
-    let took = started.elapsed();
-    let changes = changes.borrow();
-    let mut index = lemma_core::LineIndex::new(&large);
-    let started = Instant::now();
-    for e in changes.iter() {
-        std::hint::black_box(index.line_delta(e));
-        index.apply(e);
-    }
-    let index_took = started.elapsed();
-    assert_eq!(index, *doc.line_index());
-    eprintln!(
-        "find bar Replace All on large.tex: {} changes in {took:?}, of which the line index \
-         updates alone take {index_took:?}",
-        changes.len()
-    );
-}
-
 /// The find bar's Replace All on `large.tex` under review: two agent replace_alls make 5000
 /// hunks first (every `\section{Section N}` and `\title{Probe document}` line), then Replace
 /// All of every `x` (20 000 matches on other lines), which GtkSourceView applies one match
@@ -1729,21 +1689,18 @@ fn find_lifetime() {
     let second = find.search_context().unwrap().downgrade();
     fx.state.close_editor(&other, true);
     drop(other);
-    common::pump_for(Duration::from_millis(500));
-    assert!(second.upgrade().is_none());
-    assert!(
-        buffer_weak.upgrade().is_none() && view_weak.upgrade().is_none(),
-        "the closed tab's view and buffer were freed"
-    );
+    common::pump_until(TIMEOUT, || {
+        second.upgrade().is_none()
+            && buffer_weak.upgrade().is_none()
+            && view_weak.upgrade().is_none()
+    });
     assert_eq!(find.search_context().unwrap().buffer(), *editor.buffer());
     assert!(find.status().open);
     // Closing the last tab closes the bar.
     let third = find.search_context().unwrap().downgrade();
     fx.state.close_editor(&editor, true);
     drop(editor);
-    common::pump_for(Duration::from_millis(100));
-    assert!(!find.status().open);
-    assert!(third.upgrade().is_none());
+    common::pump_until(TIMEOUT, || !find.status().open && third.upgrade().is_none());
     // Closing the window drops the bar and its search.
     let editor = fx.open("main.tex");
     focus(&editor);

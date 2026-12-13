@@ -41,13 +41,10 @@
 //! starts. It runs before the next frame, so libspelling's recheck of a range never makes such
 //! an underline flicker.
 //!
-//! The dictionary is asked on a jobs thread, and the pass waits [`EDGE_WAIT`] for the answers,
-//! which is long enough whenever the dictionary is free. It is not while libspelling checks a
-//! long text: its job holds the dictionary's lock for a whole stretch of text, and a question
-//! from the main loop then waited as long as the job took: about a second on a text of 60,000
-//! lines, and half a minute where every word costs enchant a slow look at the personal word
-//! list's file (as a Windows program under Wine), with the window not answering. Answers that
-//! come later are applied when they come, to the words that are still what was asked about.
+//! The dictionary is asked purely asynchronously on a jobs thread (deduplicating words per pass),
+//! so the main loop never stalls waiting on enchant's lock while libspelling checks a long text.
+//! When the answers return, they are applied to the words that still match their marks if the
+//! pass's generation is still current and spell checking is still enabled.
 //!
 //! # Text that is not prose
 //!
@@ -98,6 +95,7 @@
 
 use super::highlight::{self, NO_SPELL_TAG};
 use super::{Editor, TexView};
+use crate::app::{self, ShortcutGroup};
 use crate::document::{Document, ObserverId};
 use crate::hooks::HookId;
 use crate::settings::ConfigFile;
@@ -112,14 +110,6 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, SystemTime};
 
-/// How long a pass of [`EdgeWords`] waits, on the main loop, for the dictionary's answers.
-const EDGE_WAIT: Duration = Duration::from_millis(4);
-
-thread_local! {
-    /// [`EDGE_WAIT`], or what a test put in its place ([`set_edge_wait`]).
-    static EDGE_WAIT_NOW: Cell<Duration> = const { Cell::new(EDGE_WAIT) };
-}
-
 /// A word [`EdgeWords`] asks the dictionary about.
 struct Asked {
     start: gtk::TextIter,
@@ -127,8 +117,9 @@ struct Asked {
     word: String,
 }
 
-/// Words whose answers did not come within [`EDGE_WAIT`]: their places and what was asked.
-type Late = Vec<(gtk::TextMark, gtk::TextMark, String)>;
+/// Words whose answers are in flight on a jobs thread: their places and index into the pass's
+/// deduplicated word list.
+type Late = Vec<(gtk::TextMark, gtk::TextMark, usize)>;
 
 /// A checker's dictionary, for a jobs thread that asks it about words or gives it words to
 /// ignore: neither then waits on the main loop for libspelling's own check, which holds the
@@ -166,6 +157,10 @@ fn shared_dictionary(checker: &libspelling::Checker) -> Option<libspelling::Dict
 
 /// The window action that switches spell checking.
 pub const TOGGLE_ACTION: &str = "toggle-spell";
+/// The window action that jumps to the next misspelled word.
+pub const NEXT_ACTION: &str = "spell-next";
+/// The window action that jumps to the previous misspelled word.
+pub const PREV_ACTION: &str = "spell-prev";
 /// Its label in the main menu.
 const TOGGLE_LABEL: &str = "Check Spelling";
 /// Word lists larger than this are not read.
@@ -350,7 +345,7 @@ fn word_char(c: char) -> bool {
 }
 
 /// The `spell.word_lists` of `state`'s configuration, `~` expanded.
-fn configured_lists(state: &WindowState) -> Vec<PathBuf> {
+pub(crate) fn configured_lists(state: &WindowState) -> Vec<PathBuf> {
     let home = state
         .paths
         .as_ref()
@@ -405,6 +400,8 @@ struct EdgeWords {
     /// The words whose answers are still to come, by the number of their pass.
     late: RefCell<HashMap<u64, Late>>,
     passes: Cell<u64>,
+    /// Bumped on shutdown, language change, and enabled change so stale async passes are dropped.
+    generation: Cell<u64>,
     handlers: RefCell<Vec<glib::SignalHandlerId>>,
 }
 
@@ -427,6 +424,7 @@ impl EdgeWords {
             dictionary: RefCell::new(None),
             late: RefCell::default(),
             passes: Cell::new(0),
+            generation: Cell::new(0),
             handlers: RefCell::default(),
         });
         let mut handlers = Vec::new();
@@ -589,83 +587,103 @@ impl EdgeWords {
         self.busy.set(false);
     }
 
-    /// Asks the dictionary about the words `asked` and underlines the misspelled ones: at once
-    /// when the answers come within [`EDGE_WAIT`], else when they come ([`EdgeWords::late`]).
+    /// Bumps the generation counter so any in-flight async pass is discarded when it completes.
+    fn bump_generation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    /// Asks the dictionary about the words `asked` and underlines the misspelled ones
+    /// asynchronously on a jobs thread (never blocking the main thread).
     fn decide(self: &Rc<Self>, asked: Vec<Asked>, checker: &libspelling::Checker) {
         if asked.is_empty() {
             return;
         }
+        let mut unique: Vec<String> = Vec::new();
+        let mut index_by_word: HashMap<String, usize> = HashMap::new();
         let Some(dictionary) = self.shared_dictionary(checker) else {
-            // Only the checker reaches its dictionary: asked here, as long as that takes.
-            for word in &asked {
-                self.flag(&word.start, &word.end, !checker.check_word(&word.word));
+            // Only the checker reaches its dictionary: deduplicate checks on the main thread.
+            let mut results: Vec<bool> = Vec::new();
+            for item in &asked {
+                let idx = match index_by_word.get(item.word.as_str()) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = unique.len();
+                        results.push(!checker.check_word(&item.word));
+                        index_by_word.insert(item.word.clone(), idx);
+                        unique.push(item.word.clone());
+                        idx
+                    }
+                };
+                self.flag(&item.start, &item.end, results[idx]);
             }
             return;
         };
+        let mut late: Late = Vec::with_capacity(asked.len());
+        for item in asked {
+            let idx = match index_by_word.get(item.word.as_str()) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = unique.len();
+                    index_by_word.insert(item.word.clone(), idx);
+                    unique.push(item.word);
+                    idx
+                }
+            };
+            late.push((
+                self.buffer.create_mark(None, &item.start, true),
+                self.buffer.create_mark(None, &item.end, false),
+                idx,
+            ));
+        }
+        drop(index_by_word);
+
         let dictionary = SharedDictionary(dictionary);
-        let words: Vec<String> = asked.iter().map(|word| word.word.clone()).collect();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let pass = self.passes.get() + 1;
+        self.passes.set(pass);
+        let generation = self.generation.get();
+        self.late.borrow_mut().insert(pass, late);
         let answers = gio::spawn_blocking(move || {
-            let misspelled: Vec<bool> = words
+            let misspelled: Vec<bool> = unique
                 .iter()
                 .map(|word| dictionary.misspelled(word))
                 .collect();
-            // (Nobody waits any more: the future below has the answers.)
-            let _ = sender.send(misspelled.clone());
-            misspelled
+            (unique, misspelled)
         });
-        if let Ok(misspelled) = receiver.recv_timeout(EDGE_WAIT_NOW.get()) {
-            for (word, misspelled) in asked.iter().zip(misspelled) {
-                self.flag(&word.start, &word.end, misspelled);
-            }
-            return;
-        }
-        let pass = self.passes.get() + 1;
-        self.passes.set(pass);
-        let late = asked
-            .into_iter()
-            .map(|word| {
-                (
-                    self.buffer.create_mark(None, &word.start, true),
-                    self.buffer.create_mark(None, &word.end, false),
-                    word.word,
-                )
-            })
-            .collect();
-        self.late.borrow_mut().insert(pass, late);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let misspelled = answers.await.unwrap_or_default();
+            let (unique, misspelled) = answers.await.unwrap_or_default();
             if let Some(edges) = weak.upgrade() {
-                edges.decide_late(pass, &misspelled);
+                edges.decide_late(pass, generation, &unique, &misspelled);
             }
         });
     }
 
-    /// The answers of pass `pass` came after its wait: underlines the words that are still
-    /// what was asked about (an edit to one of them had its own pass).
-    fn decide_late(&self, pass: u64, misspelled: &[bool]) {
+    /// Applies the asynchronous answers of pass `pass` when `generation` still matches and spell
+    /// checking is still enabled, always deleting the pass's marks.
+    fn decide_late(&self, pass: u64, generation: u64, unique: &[String], misspelled: &[bool]) {
         let Some(late) = self.late.borrow_mut().remove(&pass) else {
             return;
         };
-        let checking = self.adapter.upgrade().is_some_and(|a| a.is_enabled());
+        let apply = self.generation.get() == generation
+            && self.adapter.upgrade().is_some_and(|a| a.is_enabled());
         let cursor = self.buffer.cursor_position();
         let busy = self.busy.replace(true);
-        for (at, (start, end, word)) in late.into_iter().enumerate() {
-            if checking
+        for (start, end, word_idx) in late {
+            if apply
                 && !start.is_deleted()
                 && !end.is_deleted()
-                && let Some(misspelled) = misspelled.get(at)
+                && let (Some(word), Some(&is_misspelled)) =
+                    (unique.get(word_idx), misspelled.get(word_idx))
             {
                 let (from, to) = (
                     self.buffer.iter_at_mark(&start),
                     self.buffer.iter_at_mark(&end),
                 );
-                if self.buffer.text(&from, &to, false) == word {
+                if self.buffer.text(&from, &to, false) == *word {
                     if (from.offset()..=to.offset()).contains(&cursor) {
                         self.skip(&to);
                     } else {
-                        self.flag(&from, &to, *misspelled);
+                        self.flag(&from, &to, is_misspelled);
                     }
                 }
             }
@@ -829,6 +847,7 @@ impl EdgeWords {
     }
 
     fn shutdown(&self) {
+        self.bump_generation();
         for id in self.handlers.take() {
             self.buffer.disconnect(id);
         }
@@ -930,10 +949,10 @@ impl ProseFilter {
         let Some(states) = states.as_ref() else {
             return true;
         };
-        let count = doc.line_index().line_count();
-        if u32::try_from(self.buffer.line_count()).ok() != Some(count) {
+        if !doc.gtk_lines_match() {
             return true;
         }
+        let count = doc.line_index().line_count();
         let (first, last) = (start.line().max(0) as u32, end.line().max(0) as u32);
         for line in first..=last.min(count.saturating_sub(1)) {
             let from = if line == first {
@@ -1026,10 +1045,10 @@ impl ProseFilter {
         let Some(no_spell) = self.buffer.tag_table().lookup(NO_SPELL_TAG) else {
             return;
         };
-        let count = doc.line_index().line_count();
-        if u32::try_from(self.buffer.line_count()).ok() != Some(count) {
+        if !doc.gtk_lines_match() {
             return;
         }
+        let count = doc.line_index().line_count();
         let window = highlighter.window().map_or(0..0, |w| w.tagged);
         let end = end.min(count);
         let mut line = start.min(end);
@@ -1078,6 +1097,8 @@ struct EditorSpell {
     editor: Weak<Editor>,
     view: glib::WeakRef<TexView>,
     checking: RefCell<Option<Checking>>,
+    /// One-shot `connect_retag` observer waiting for initial scanner states before enabling.
+    wait_retag: RefCell<Option<(Weak<Document>, ObserverId)>>,
     /// Bumped whenever checking is (re)created or removed, so a word-list load that finishes
     /// late does not switch on an adapter that was replaced meanwhile.
     generation: Cell<u64>,
@@ -1140,6 +1161,27 @@ fn window_spell_for(state: &Rc<WindowState>) -> Rc<WindowSpell> {
         }
     });
     state.window.add_action(&action);
+    for &(name, label, forward) in &[
+        (NEXT_ACTION, "Next Misspelling", true),
+        (PREV_ACTION, "Previous Misspelling", false),
+    ] {
+        let nav = gio::SimpleAction::new(name, None);
+        let weak_state = Rc::downgrade(state);
+        nav.connect_activate(move |_, _| {
+            if let Some(state) = weak_state.upgrade() {
+                jump_misspelling(&state, forward);
+            }
+        });
+        state.window.add_action(&nav);
+        app::describe_action(&format!("win.{name}"), label, ShortcutGroup::Editing, None);
+    }
+    app::set_default_accels(
+        state,
+        &[
+            ("win.spell-next", &["F7"]),
+            ("win.spell-prev", &["<Shift>F7"]),
+        ],
+    );
     state
         .header
         .menu_view
@@ -1175,6 +1217,7 @@ pub fn attach_after_first_frame(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         editor: Rc::downgrade(editor),
         view: editor.view().downgrade(),
         checking: RefCell::new(None),
+        wait_retag: RefCell::new(None),
         generation: Cell::new(0),
     });
     ws.editors.borrow_mut().push(entry.clone());
@@ -1353,11 +1396,18 @@ impl WindowSpell {
             glib::Propagation::Proceed
         });
         view.add_controller(menu_key.clone());
+        // Before EdgeWords and libspelling apply anything.
+        let filter = adapter.tag().and_then(|tag| ProseFilter::new(&editor, tag));
+        let edges = EdgeWords::new(buffer, &adapter);
         // Another language from the menu: load the word lists (as configured now) for it too.
         let lists = configured_lists(state);
         let language_handler = {
             let window = Rc::downgrade(state);
+            let edges_weak = edges.as_ref().map(Rc::downgrade);
             adapter.connect_language_notify(move |adapter| {
+                if let Some(edges) = edges_weak.as_ref().and_then(Weak::upgrade) {
+                    edges.bump_generation();
+                }
                 let (Some(checker), Some(language), Some(state)) =
                     (adapter.checker(), adapter.language(), window.upgrade())
                 else {
@@ -1370,17 +1420,15 @@ impl WindowSpell {
                 ));
             })
         };
-        // Before EdgeWords and libspelling apply anything.
-        let filter = adapter.tag().and_then(|tag| ProseFilter::new(&editor, tag));
-        let edges = EdgeWords::new(buffer, &adapter);
         // Checking switched on (also from the menu's own Check Spelling): look at everything.
         let enabled_handler = edges.as_ref().map(|edges| {
             let weak = Rc::downgrade(edges);
             adapter.connect_enabled_notify(move |adapter| {
-                if let Some(edges) = weak.upgrade()
-                    && adapter.is_enabled()
-                {
-                    edges.mark_all();
+                if let Some(edges) = weak.upgrade() {
+                    edges.bump_generation();
+                    if adapter.is_enabled() {
+                        edges.mark_all();
+                    }
                 }
             })
         });
@@ -1412,20 +1460,57 @@ impl WindowSpell {
                     entry.generation.get() == generation && entry.checking.borrow().is_some()
                 })
             };
+            if !current() {
+                return;
+            }
+            let Some(doc_rc) = doc.upgrade() else {
+                return;
+            };
             // The scanner states first (a large file builds them on the jobs thread): without
             // them, text that is not prose cannot be told.
-            while current()
-                && doc
-                    .upgrade()
-                    .is_some_and(|d| d.is_open() && !d.has_line_states())
-            {
-                glib::timeout_future(Duration::from_millis(50)).await;
+            if !doc_rc.is_open() || doc_rc.has_line_states() {
+                if let Some(adapter) = adapter.upgrade() {
+                    adapter.set_enabled(true);
+                }
+                return;
             }
-            // Still the same adapter, and checking still on.
-            if current()
-                && let Some(adapter) = adapter.upgrade()
-            {
-                adapter.set_enabled(true);
+            let slot: Rc<Cell<Option<ObserverId>>> = Rc::new(Cell::new(None));
+            let slot_cb = slot.clone();
+            let doc_weak = doc.clone();
+            let weak_cb = weak.clone();
+            let adapter_cb = adapter.clone();
+            let id = doc_rc.connect_retag(move |_| {
+                let Some(d) = doc_weak.upgrade() else {
+                    return;
+                };
+                let still_current = weak_cb.upgrade().is_some_and(|entry| {
+                    entry.generation.get() == generation && entry.checking.borrow().is_some()
+                });
+                if !still_current || !d.is_open() || d.has_line_states() {
+                    if let Some(id) = slot_cb.take() {
+                        d.disconnect(id);
+                    }
+                    if let Some(entry) = weak_cb.upgrade() {
+                        entry.wait_retag.replace(None);
+                    }
+                    if still_current && d.has_line_states() {
+                        let weak_idle = weak_cb.clone();
+                        let adapter_idle = adapter_cb.clone();
+                        glib::idle_add_local_once(move || {
+                            if weak_idle.upgrade().is_some_and(|entry| {
+                                entry.generation.get() == generation
+                                    && entry.checking.borrow().is_some()
+                            }) && let Some(adapter) = adapter_idle.upgrade()
+                            {
+                                adapter.set_enabled(true);
+                            }
+                        });
+                    }
+                }
+            });
+            slot.set(Some(id));
+            if let Some(entry) = weak.upgrade() {
+                entry.wait_retag.replace(Some((doc, id)));
             }
         });
     }
@@ -1444,6 +1529,11 @@ impl WindowSpell {
 /// Removes `entry`'s adapter, its underlines, menu section, actions and controllers.
 fn stop(entry: &EditorSpell, editor: Option<&Rc<Editor>>) {
     entry.generation.set(entry.generation.get() + 1);
+    if let Some((doc, id)) = entry.wait_retag.take()
+        && let Some(doc) = doc.upgrade()
+    {
+        doc.disconnect(id);
+    }
     let Some(checking) = entry.checking.take() else {
         return;
     };
@@ -1551,12 +1641,105 @@ pub fn edge_words_pending(editor: &Editor) -> bool {
     checking_of(editor, |c| c.edges.as_ref().is_some_and(|e| e.pending())).unwrap_or(false)
 }
 
-/// Makes the passes over the words libspelling skips wait `wait` for the dictionary's answers
-/// on this thread, in place of [`EDGE_WAIT`]; `None` for that again. Tests: without a wait
-/// every answer comes late, as it does while libspelling's own check holds the dictionary.
-pub fn set_edge_wait(wait: Option<Duration>) {
-    EDGE_WAIT_NOW.set(wait.unwrap_or(EDGE_WAIT));
+/// Jumps to the next (`forward == true`) or previous (`forward == false`) misspelled word in
+/// `state`'s active editor, wrapping around with a toast when needed. Never instantiates
+/// `libspelling::Provider` when spell checking is off.
+pub fn jump_misspelling(state: &WindowState, forward: bool) -> bool {
+    let Some(editor) = state.active_editor() else {
+        return false;
+    };
+    let Some(adapter) = adapter(&editor) else {
+        state.toast("Spell checking is off");
+        return false;
+    };
+    if !adapter.is_enabled() {
+        state.toast("Spell checking is off");
+        return false;
+    }
+    let Some(tag) = adapter.tag() else {
+        state.toast("No misspellings found");
+        return false;
+    };
+    let buffer = editor.buffer();
+    let mut iter = match buffer.selection_bounds() {
+        Some((start, end)) => {
+            if forward {
+                end
+            } else {
+                start
+            }
+        }
+        None => buffer.iter_at_mark(&buffer.get_insert()),
+    };
+
+    let found = if forward {
+        if iter.has_tag(&tag) {
+            let _ = iter.forward_to_tag_toggle(Some(&tag));
+        }
+        let mut target = None;
+        loop {
+            if iter.starts_tag(Some(&tag)) {
+                target = Some((iter, false));
+                break;
+            }
+            if !iter.forward_to_tag_toggle(Some(&tag)) {
+                break;
+            }
+        }
+        target.or_else(|| {
+            let mut wrap = buffer.start_iter();
+            loop {
+                if wrap.starts_tag(Some(&tag)) {
+                    return Some((wrap, true));
+                }
+                if !wrap.forward_to_tag_toggle(Some(&tag)) {
+                    return None;
+                }
+            }
+        })
+    } else {
+        if iter.has_tag(&tag) && !iter.starts_tag(Some(&tag)) {
+            let _ = iter.backward_to_tag_toggle(Some(&tag));
+        }
+        let mut target = None;
+        while iter.backward_to_tag_toggle(Some(&tag)) {
+            if iter.starts_tag(Some(&tag)) {
+                target = Some((iter, false));
+                break;
+            }
+        }
+        target.or_else(|| {
+            let mut wrap = buffer.end_iter();
+            while wrap.backward_to_tag_toggle(Some(&tag)) {
+                if wrap.starts_tag(Some(&tag)) {
+                    return Some((wrap, true));
+                }
+            }
+            None
+        })
+    };
+
+    let Some((mut target, wrapped)) = found else {
+        state.toast("No misspellings found");
+        return false;
+    };
+    buffer.place_cursor(&target);
+    editor
+        .view()
+        .scroll_to_iter(&mut target, 0.15, false, 0.0, 0.5);
+    if wrapped {
+        state.toast(if forward {
+            "Wrapped to first misspelling"
+        } else {
+            "Wrapped to last misspelling"
+        });
+    }
+    true
 }
+
+/// No-op retained for test compatibility: [`EdgeWords`] now checks words purely asynchronously
+/// on a jobs thread and never stalls the main loop waiting for answers.
+pub fn set_edge_wait(_wait: Option<Duration>) {}
 
 /// The language `editor` is checked in.
 pub fn language(editor: &Editor) -> Option<String> {

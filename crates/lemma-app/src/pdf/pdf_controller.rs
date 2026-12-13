@@ -37,13 +37,14 @@
 
 use super::pdf_view::{PageRect, PdfView, Reveal};
 use super::{detach, links, search, sidebar};
-use crate::build_ui::{install_css_once, set_default_accels};
+use crate::app::set_default_accels;
+use crate::build_ui::install_css_once;
 use crate::diagnostics_panel;
 use crate::window::WindowState;
 use adw::prelude::*;
 use gtk::gdk;
 use lemma_build::PdfStamp;
-use lemma_pdf::{PdfCmd, PdfEvent, PdfHandle, SyncBox, ThumbReq, Thumbnail};
+use lemma_pdf::{PdfCmd, PdfEvent, PdfHandle, SpreadMode, SyncBox, ThumbReq, Thumbnail};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -53,6 +54,12 @@ use std::time::Duration;
 
 /// Follow-cursor mode searches this long after the cursor stops moving.
 const FOLLOW_DELAY: Duration = Duration::from_millis(200);
+/// Transient `TextTag` applied on the editor line when SyncTeX inverse search lands there.
+const SOURCE_FLASH_TAG: &str = "lemma-synctex-flash";
+/// How long the inverse-search landing tint stays at peak before fading out.
+const SOURCE_FLASH_HOLD: Duration = Duration::from_millis(150);
+/// Total duration of the inverse-search landing tint (~700 ms fade).
+const SOURCE_FLASH_DURATION: Duration = Duration::from_millis(700);
 /// At most this many forward searches wait for their answers (more mean the PDF thread is
 /// gone; the oldest are forgotten).
 const MAX_PENDING_FORWARDS: usize = 64;
@@ -71,15 +78,25 @@ pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-co
 @media (prefers-color-scheme: dark) {
   pdfview.lemma-pdf-view { background-color: color-mix(in srgb, var(--window-bg-color) 62%, black); }
 }
-.lemma-pdf-toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.1);
+pdfview.lemma-pdf-view.dark-pages { background-color: #161618; }
+.lemma-pdf-toolbar { padding: 3px 6px; border-bottom: 1px solid var(--border-color);
                      background-color: var(--window-bg-color); }
-.lemma-pdf-toolbar entry { min-height: 26px; padding: 0 6px; }
+.lemma-pdf-toolbar entry { min-height: 26px; min-width: 0; padding: 0 4px; }
 .lemma-pdf-toolbar button { min-height: 26px; min-width: 26px; padding: 2px; }
-.lemma-pdf-toolbar .zoom-label { min-width: 3.4em; }
-.lemma-pdf-sync { margin: 6px; opacity: 0.75; }
-.lemma-pdf-sync:hover { opacity: 1; }
-.lemma-pdf-sync button { min-height: 20px; min-width: 0; padding: 0 7px; font-size: 0.8em; }
-.lemma-pdf-sync button image { -gtk-icon-size: 10px; }
+.lemma-pdf-toolbar .zoom-label { min-width: 3.2em; }
+.lemma-pdf-toolbar menubutton.lemma-pdf-zoom-menu > button { min-width: 0; padding: 2px 3px; }
+.lemma-pdf-sync { margin: 10px; opacity: 0.60; transition: opacity 150ms ease; }
+.lemma-pdf-sync:hover, .lemma-pdf-sync:focus-within { opacity: 0.96; }
+.lemma-pdf-sync button { min-height: 24px; min-width: 0; padding: 2px 9px; font-size: 0.82em;
+                         font-weight: 500; }
+.lemma-pdf-sync button image { -gtk-icon-size: 12px; }
+progressbar.lemma-pdf-build-progress { min-height: 2px; }
+progressbar.lemma-pdf-build-progress > trough {
+  min-height: 2px; border-radius: 0; background: transparent;
+}
+progressbar.lemma-pdf-build-progress > trough > progress {
+  min-height: 2px; border-radius: 0;
+}
 .lemma-pdf-content searchbar > revealer > box { padding: 4px 6px; }
 .lemma-pdf-content searchbar entry { min-height: 26px; }
 .lemma-pdf-content searchbar button { min-height: 26px; min-width: 26px; padding: 2px; }
@@ -129,12 +146,16 @@ pub struct PdfController {
 struct Inner {
     state: Weak<WindowState>,
     view: PdfView,
-    /// "empty" (the placeholder) or "pdf".
+    /// "empty" (the placeholder), "loading" (spinner), or "pdf".
     stack: gtk::Stack,
     placeholder: adw::StatusPage,
     toolbar: Toolbar,
     /// [`build_sync_buttons`], over the view.
     sync_buttons: gtk::Box,
+    /// Sleek 2px top-edge build progress bar over the view (travels into detached windows).
+    build_progress: gtk::ProgressBar,
+    building: Cell<bool>,
+    build_pulse_timer: RefCell<Option<glib::SourceId>>,
     /// Given to the PDF thread when it starts; `None` once the controller shuts down.
     events: RefCell<Option<async_channel::Sender<PdfEvent>>>,
     worker: RefCell<Option<PdfHandle>>,
@@ -149,6 +170,8 @@ struct Inner {
     shown: RefCell<Option<(u64, PathBuf)>>,
     /// Per-document dark-mode choices (Ctrl+Shift+I), overriding the system style.
     dark_overrides: RefCell<HashMap<PathBuf, bool>>,
+    /// Dark-mode choice toggled before any PDF has opened yet.
+    dark_default_override: Cell<Option<bool>>,
     /// The forward searches sent and not answered yet, oldest first: the PDF thread answers
     /// each, in order, saying which file and line it answers (see [`Inner::forward_answer`]).
     forwards: RefCell<VecDeque<PendingForward>>,
@@ -156,8 +179,17 @@ struct Inner {
     /// view highlighted for it (see [`Inner::inverse_from_view`]).
     highlighted: RefCell<Option<(PathBuf, u32, u32, PageRect)>>,
     follow_timer: RefCell<Option<glib::SourceId>>,
+    /// Active inverse-search landing flash in an editor buffer (buffer + fade timer).
+    source_flash: RefCell<Option<(glib::WeakRef<sourceview5::Buffer>, glib::SourceId)>>,
+    /// Logical page labels `(generation, labels)` for page-jump fallback when the strip is unbuilt.
+    page_labels: RefCell<(u64, Vec<String>)>,
     /// The "pdf" page of `stack`: toolbar, search bar, strip and view.
     content: gtk::Box,
+    zoom_in_action: OnceCell<gio::SimpleAction>,
+    zoom_out_action: OnceCell<gio::SimpleAction>,
+    follow_cursor_action: OnceCell<gio::SimpleAction>,
+    two_page_action: OnceCell<gio::SimpleAction>,
+    cover_page_action: OnceCell<gio::SimpleAction>,
     // M3 modules (WP3.4), registered by their `install`.
     search: OnceCell<Rc<search::Search>>,
     links: OnceCell<Rc<links::Links>>,
@@ -186,6 +218,9 @@ struct Toolbar {
     pages: gtk::Label,
     zoom: gtk::Label,
     search: gtk::ToggleButton,
+    cached_page: Cell<Option<u32>>,
+    cached_count: Cell<Option<u32>>,
+    cached_zoom_pct: Cell<Option<i32>>,
 }
 
 impl PdfController {
@@ -262,6 +297,14 @@ impl PdfController {
     /// the thread has started. ARCHITECTURE §7: a window in the background, a hidden pane.
     pub fn trim(&self) {
         self.inner.trim_worker();
+        if let Some(strip) = self.inner.strip.get() {
+            strip.trim_cache();
+        }
+    }
+
+    /// Shows or hides the 2px top-edge build progress bar over the PDF view.
+    pub fn set_building(&self, building: bool) {
+        self.inner.set_building(building);
     }
 
     // ----- M3 (WP3.4) -----
@@ -357,24 +400,11 @@ fn thumbnail_texture(thumbnail: Thumbnail) -> Option<(ThumbReq, gdk::Texture, us
         stride,
         data,
     } = thumbnail;
-    let expected = usize::try_from(stride)
-        .ok()
-        .zip(usize::try_from(height).ok())
-        .map(|(s, h)| s * h);
-    if width <= 0 || height <= 0 || expected.is_none_or(|n| data.len() < n) {
+    let Some((texture, size)) = super::bgra_texture(width, height, stride, data) else {
         tracing::warn!("dropping a malformed thumbnail for {req:?}");
         return None;
-    }
-    let bytes = glib::Bytes::from_owned(data);
-    let size = bytes.len();
-    let texture = gdk::MemoryTexture::new(
-        width,
-        height,
-        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &bytes,
-        stride as usize,
-    );
-    Some((req, texture.upcast(), size))
+    };
+    Some((req, texture, size))
 }
 
 impl Inner {
@@ -418,8 +448,7 @@ impl Inner {
             .borrow_mut()
             .push((generation, pdf.to_path_buf()));
         if self.shown.borrow().is_none() {
-            self.placeholder.set_title("Loading PDF…");
-            self.placeholder.set_description(None);
+            self.stack.set_visible_child_name("loading");
         }
         let pdf = pdf.to_path_buf();
         self.send(if rebuild {
@@ -480,7 +509,7 @@ impl Inner {
     /// Inverse search from what the view shows (`win.sync-inverse`). While it still shows the
     /// highlight of a forward search, that search's line: SyncTeX is per line, and the
     /// highlighted line of the PDF may begin with the source line before.
-    fn inverse_from_view(&self) {
+    fn inverse_from_view(self: &Rc<Self>) {
         if self.shown.borrow().is_none() {
             if let Some(state) = self.state.upgrade() {
                 state.toast("There is no PDF to search yet; build with F5");
@@ -511,7 +540,7 @@ impl Inner {
     /// Opens `file` at the 1-based `line`. From a PDF in its own window, the editor's window
     /// comes forward. Reuses an already-open tab (including across symlinks) and never creates
     /// a blank tab for a missing source file.
-    fn show_source(&self, file: PathBuf, line: u32) {
+    fn show_source(self: &Rc<Self>, file: PathBuf, line: u32) {
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -532,18 +561,105 @@ impl Inner {
         if let Some(editor) = existing {
             state.select_editor(&editor);
             diagnostics_panel::goto_line(&editor, line);
+            self.flash_source_line(&editor, line);
             return;
         }
         if !file.is_file() {
             state.toast(&format!("Source file not found: {}", file.display()));
             return;
         }
+        let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let opened = diagnostics_panel::open_at_line(&state, &file, Some(line)).await;
-            if let Err(e) = opened {
-                state.toast(&e);
+            match diagnostics_panel::open_at_line(&state, &file, Some(line)).await {
+                Ok(editor) => {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.flash_source_line(&editor, line);
+                    }
+                }
+                Err(e) => state.toast(&e),
             }
         });
+    }
+
+    /// Briefly pulses the 1-based `line` in `editor` with an accent tint that fades out over
+    /// [`SOURCE_FLASH_DURATION`] without modifying the buffer or undo stack.
+    fn flash_source_line(self: &Rc<Self>, editor: &crate::editor::Editor, line: u32) {
+        self.stop_source_flash();
+        if !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations()) {
+            return;
+        }
+        let buffer = editor.buffer();
+        let last = buffer.line_count().saturating_sub(1);
+        let target_line = i32::try_from(line.saturating_sub(1)).map_or(last, |l| l.min(last));
+        let Some(line_start) = buffer.iter_at_line(target_line) else {
+            return;
+        };
+        let mut line_end = line_start;
+        if !line_end.ends_line() {
+            line_end.forward_to_line_end();
+        }
+        line_end.forward_char();
+
+        let table = buffer.tag_table();
+        let tag = table.lookup(SOURCE_FLASH_TAG).unwrap_or_else(|| {
+            let tag = gtk::TextTag::new(Some(SOURCE_FLASH_TAG));
+            table.add(&tag);
+            tag
+        });
+        let style = adw::StyleManager::default();
+        let accent = style.accent_color_rgba();
+        let peak = if style.is_dark() { 0.26 } else { 0.20 };
+        let initial = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), peak);
+        tag.set_paragraph_background_rgba(Some(&initial));
+        buffer.apply_tag(&tag, &line_start, &line_end);
+
+        let started = std::time::Instant::now();
+        let weak_inner = Rc::downgrade(self);
+        let weak_buf = buffer.downgrade();
+        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(buffer) = weak_buf.upgrade() else {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.source_flash.take();
+                }
+                return glib::ControlFlow::Break;
+            };
+            let elapsed = started.elapsed();
+            if elapsed >= SOURCE_FLASH_DURATION {
+                if let Some(tag) = buffer.tag_table().lookup(SOURCE_FLASH_TAG) {
+                    buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
+                }
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.source_flash.take();
+                }
+                return glib::ControlFlow::Break;
+            }
+            let alpha = if elapsed <= SOURCE_FLASH_HOLD {
+                peak
+            } else {
+                let fade = ((elapsed - SOURCE_FLASH_HOLD).as_secs_f32()
+                    / (SOURCE_FLASH_DURATION - SOURCE_FLASH_HOLD).as_secs_f32())
+                .clamp(0.0, 1.0);
+                let u = 1.0 - fade;
+                peak * u * u
+            };
+            if let Some(tag) = buffer.tag_table().lookup(SOURCE_FLASH_TAG) {
+                let color = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), alpha);
+                tag.set_paragraph_background_rgba(Some(&color));
+            }
+            glib::ControlFlow::Continue
+        });
+        self.source_flash.replace(Some((buffer.downgrade(), id)));
+    }
+
+    fn stop_source_flash(&self) {
+        if let Some((weak_buf, id)) = self.source_flash.take() {
+            id.remove();
+            if let Some(buffer) = weak_buf.upgrade()
+                && let Some(tag) = buffer.tag_table().lookup(SOURCE_FLASH_TAG)
+            {
+                buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
+            }
+        }
     }
 
     /// Forward search from the active editor's cursor line.
@@ -557,6 +673,11 @@ impl Inner {
             }
             return;
         };
+        // Suppress automatic follow-cursor syncs while the buffer has unsaved edits so typing
+        // does not jump to drifted SyncTeX lines.
+        if reveal.is_none() && editor.document().is_dirty() {
+            return;
+        }
         let (line, _) = editor.cursor_position();
         self.forward(editor.document().path(), line, reveal);
     }
@@ -642,6 +763,9 @@ impl Inner {
                 }
             }
             PdfEvent::PageLabels { generation, labels } => {
+                if self.shown.borrow().as_ref().map(|(g, _)| *g) == Some(generation) {
+                    self.page_labels.replace((generation, labels.clone()));
+                }
                 if let Some(s) = self.strip.get() {
                     s.page_labels(generation, labels);
                 }
@@ -673,6 +797,15 @@ impl Inner {
             .borrow()
             .as_ref()
             .is_some_and(|(_, shown)| *shown == path);
+        if let Some(dark) = self.dark_default_override.take() {
+            self.dark_overrides
+                .borrow_mut()
+                .entry(path.clone())
+                .or_insert(dark);
+        }
+        if !rebuilt {
+            self.page_labels.replace((0, Vec::new()));
+        }
         self.shown.replace(Some((generation, path)));
         if rebuilt {
             self.view.set_document(generation, page_sizes);
@@ -722,6 +855,7 @@ impl Inner {
         if self.shown.borrow().is_none() {
             self.placeholder.set_title("Cannot Show the PDF");
             self.placeholder.set_description(Some(error));
+            self.stack.set_visible_child_name("empty");
         } else if let Some(state) = self.state.upgrade() {
             state.toast(&format!("Could not load the new PDF: {error}"));
         }
@@ -798,6 +932,9 @@ impl Inner {
         {
             return *dark;
         }
+        if let Some(dark) = self.dark_default_override.get() {
+            return dark;
+        }
         self.state
             .upgrade()
             .is_some_and(|s| s.config.pdf.dark_invert)
@@ -823,11 +960,116 @@ impl Inner {
                 self.dark_overrides.borrow_mut().insert(path.clone(), dark);
             }
             None => {
-                self.view.set_dark(dark);
-                return;
+                self.dark_default_override.set(Some(dark));
             }
         }
         self.refresh_dark();
+    }
+
+    fn set_spread(&self, two_page: bool, cover_page: bool) {
+        if let Some(action) = self.two_page_action.get() {
+            action.set_state(&two_page.to_variant());
+        }
+        if let Some(action) = self.cover_page_action.get() {
+            action.set_state(&cover_page.to_variant());
+            action.set_enabled(two_page);
+        }
+        let mode = match (two_page, cover_page) {
+            (false, _) => SpreadMode::Single,
+            (true, false) => SpreadMode::Facing,
+            (true, true) => SpreadMode::FacingCover,
+        };
+        self.view.set_spread(mode);
+    }
+
+    fn set_follow_cursor(&self, on: bool) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if let Some(action) = self.follow_cursor_action.get() {
+            action.set_state(&on.to_variant());
+        }
+        let saved = state.edit_config_file(|text| {
+            lemma_config::set_value(
+                text,
+                "pdf",
+                "follow_cursor",
+                lemma_config::ConfigValue::Bool(on),
+            )
+        });
+        if let Err(e) = saved {
+            tracing::info!("pdf.follow_cursor not saved: {e}");
+            let mut config = (*state.config.get()).clone();
+            config.pdf.follow_cursor = on;
+            state.set_config(Rc::new(config));
+        }
+    }
+
+    /// Finds the 0-based page matching `query` case-insensitively against logical PDF page labels
+    /// (e.g. `"iv"`, `"A-2"`), checking the strip first and falling back to cached labels.
+    fn find_page_by_label(&self, query: &str) -> Option<u32> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        if let Some(page) = self.strip.get().and_then(|s| s.find_page_label(query)) {
+            return Some(page);
+        }
+        let (_, labels) = &*self.page_labels.borrow();
+        labels
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(query))
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
+    fn set_building(self: &Rc<Self>, building: bool) {
+        self.building.set(building);
+        if building {
+            self.build_progress.set_visible(true);
+            let animations = gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+            if animations {
+                self.build_progress.pulse();
+                if self.build_progress.is_mapped() {
+                    self.start_build_pulse();
+                }
+            } else {
+                self.stop_build_pulse();
+                self.build_progress.set_fraction(1.0);
+            }
+        } else {
+            self.stop_build_pulse();
+            self.build_progress.set_visible(false);
+        }
+    }
+
+    fn start_build_pulse(self: &Rc<Self>) {
+        if self.build_pulse_timer.borrow().is_some() {
+            return;
+        }
+        let animations = gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        if !animations {
+            self.build_progress.set_fraction(1.0);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(80), move || {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !inner.building.get() || !inner.build_progress.is_mapped() {
+                inner.build_pulse_timer.take();
+                return glib::ControlFlow::Break;
+            }
+            inner.build_progress.pulse();
+            glib::ControlFlow::Continue
+        });
+        self.build_pulse_timer.replace(Some(id));
+    }
+
+    fn stop_build_pulse(&self) {
+        if let Some(id) = self.build_pulse_timer.take() {
+            id.remove();
+        }
     }
 
     /// Enables the actions that hand the PDF to another application once one is shown.
@@ -879,6 +1121,17 @@ impl Inner {
         });
     }
 
+    fn restore_page_entry(&self) {
+        let count = self.view.page_count();
+        let page = if count == 0 {
+            0
+        } else {
+            self.view.current_page() + 1
+        };
+        self.toolbar.cached_page.set(Some(page));
+        self.toolbar.page.set_text(&page.to_string());
+    }
+
     fn refresh_toolbar(&self) {
         let view = &self.view;
         let count = view.page_count();
@@ -887,13 +1140,35 @@ impl Inner {
         } else {
             view.current_page() + 1
         };
-        if !self.toolbar.page.has_focus() {
+        let zoom = view.zoom();
+        let zoom_pct = (zoom * 100.0).round() as i32;
+        let page_focused = self.toolbar.page.has_focus()
+            || self
+                .toolbar
+                .page
+                .state_flags()
+                .contains(gtk::StateFlags::FOCUS_WITHIN);
+        if !page_focused && self.toolbar.cached_page.replace(Some(page)) != Some(page) {
             self.toolbar.page.set_text(&page.to_string());
         }
-        self.toolbar.pages.set_text(&format!("/ {count}"));
-        self.toolbar
-            .zoom
-            .set_text(&format!("{:.0}%", view.zoom() * 100.0));
+        if self.toolbar.cached_count.replace(Some(count)) != Some(count) {
+            self.toolbar.pages.set_text(&format!("/ {count}"));
+        }
+        if self.toolbar.cached_zoom_pct.replace(Some(zoom_pct)) != Some(zoom_pct) {
+            self.toolbar.zoom.set_text(&format!("{zoom_pct}%"));
+        }
+        let can_zoom_out = zoom > super::geometry::MIN_ZOOM + 1e-6;
+        let can_zoom_in = zoom < super::geometry::MAX_ZOOM - 1e-6;
+        if let Some(action) = self.zoom_out_action.get()
+            && action.is_enabled() != can_zoom_out
+        {
+            action.set_enabled(can_zoom_out);
+        }
+        if let Some(action) = self.zoom_in_action.get()
+            && action.is_enabled() != can_zoom_in
+        {
+            action.set_enabled(can_zoom_in);
+        }
     }
 
     /// Follow-cursor mode: forward search after the cursor rests in `editor`'s buffer, while
@@ -909,7 +1184,7 @@ impl Inner {
                 .upgrade()
                 .filter(|s| s.config.pdf.follow_cursor)
                 .and_then(|s| s.active_editor())
-                .is_some_and(|e| e.buffer() == buffer);
+                .is_some_and(|e| e.buffer() == buffer && !e.document().is_dirty());
             if !active {
                 return;
             }
@@ -930,8 +1205,19 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(timer) = self.build_pulse_timer.get_mut().take() {
+            timer.remove();
+        }
         if let Some(timer) = self.follow_timer.get_mut().take() {
             timer.remove();
+        }
+        if let Some((weak_buf, id)) = self.source_flash.get_mut().take() {
+            id.remove();
+            if let Some(buffer) = weak_buf.upgrade()
+                && let Some(tag) = buffer.tag_table().lookup(SOURCE_FLASH_TAG)
+            {
+                buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
+            }
         }
         self.events.get_mut().take();
         let Some(worker) = self.worker.get_mut().take() else {
@@ -979,6 +1265,23 @@ async fn launch(
     }
 }
 
+/// The toolbar's zoom preset popover menu: fit modes and common percentages.
+fn zoom_menu() -> gio::Menu {
+    let fit = gio::Menu::new();
+    fit.append(Some("Fit _Width"), Some("win.pdf-fit-width"));
+    fit.append(Some("Fit _Page"), Some("win.pdf-fit-page"));
+    let presets = gio::Menu::new();
+    for pct in [50i32, 75, 100, 125, 150, 200] {
+        let item = gio::MenuItem::new(Some(&format!("{pct}%")), None);
+        item.set_action_and_target_value(Some("win.pdf-zoom-set"), Some(&pct.to_variant()));
+        presets.append_item(&item);
+    }
+    let menu = gio::Menu::new();
+    menu.append_section(None, &fit);
+    menu.append_section(None, &presets);
+    menu
+}
+
 /// The toolbar's menu: the zoom modes, and the PDF's file. The PDF view's own keys are shown
 /// beside their items (they are no accelerators, so the menu cannot find them).
 fn toolbar_menu() -> gio::Menu {
@@ -997,61 +1300,85 @@ fn toolbar_menu() -> gio::Menu {
         "win.pdf-zoom-reset",
         Some("<Control>1"),
     ));
+    let layout = gio::Menu::new();
+    layout.append_item(&item("_Two-Page Spread", "win.pdf-two-page", None));
+    layout.append_item(&item("First Page as _Cover", "win.pdf-cover-page", None));
+    layout.append_item(&item("_Follow Cursor", "win.pdf-follow-cursor", None));
     let file = gio::Menu::new();
+    file.append_item(&item("Open in Separate _Window", "win.pdf-detach", None));
     file.append_item(&item("_Open in Another App", "win.pdf-open-external", None));
     file.append_item(&item("_Show in Files", "win.pdf-show-in-folder", None));
     let menu = gio::Menu::new();
     menu.append_section(None, &zoom);
+    menu.append_section(None, &layout);
     menu.append_section(None, &file);
     menu
 }
 
 fn build_toolbar() -> Toolbar {
     let page = gtk::Entry::builder()
-        .width_chars(3)
-        .max_width_chars(4)
+        .width_chars(2)
+        .max_width_chars(6)
         .xalign(1.0)
-        .input_purpose(gtk::InputPurpose::Digits)
-        .tooltip_text("Go to Page")
+        .tooltip_text("Go to Page (Number or Label)")
         .valign(gtk::Align::Center)
         .build();
+    page.update_property(&[gtk::accessible::Property::Label("Page Number")]);
     let pages = gtk::Label::builder()
         .css_classes(["dim-label", "numeric"])
         .build();
-    let button = |icon: &str, tooltip: &str, action: &str| {
-        gtk::Button::builder()
+    let button = |icon: &str, tooltip: &str, action: &str, a11y: &str| {
+        let b = gtk::Button::builder()
             .icon_name(icon)
             .tooltip_text(tooltip)
             .action_name(action)
+            .focus_on_click(false)
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
-            .build()
+            .build();
+        b.update_property(&[gtk::accessible::Property::Label(a11y)]);
+        b
     };
     let zoom = gtk::Label::builder()
         .css_classes(["numeric", "zoom-label"])
         .build();
+    let zoom_button = gtk::MenuButton::builder()
+        .child(&zoom)
+        .menu_model(&zoom_menu())
+        .always_show_arrow(false)
+        .tooltip_text("Zoom Presets")
+        .focus_on_click(false)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "lemma-pdf-zoom-menu"])
+        .build();
+    zoom_button.update_property(&[gtk::accessible::Property::Label("Zoom Level")]);
     let search = gtk::ToggleButton::builder()
         .icon_name("edit-find-symbolic")
         .tooltip_text("Search (Ctrl+F)")
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    search.update_property(&[gtk::accessible::Property::Label("Search in PDF")]);
     let dark = gtk::ToggleButton::builder()
         .icon_name("weather-clear-night-symbolic")
         .tooltip_text("Dark Pages (Ctrl+Shift+I)")
         .action_name("win.pdf-invert")
+        .focus_on_click(false)
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    dark.update_property(&[gtk::accessible::Property::Label("Dark Pages")]);
     let more = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("PDF Options")
         .menu_model(&toolbar_menu())
+        .focus_on_click(false)
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    more.update_property(&[gtk::accessible::Property::Label("PDF Options")]);
     let spacer = gtk::Box::builder().hexpand(true).build();
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     bar.add_css_class("lemma-pdf-toolbar");
     bar.append(&page);
     bar.append(&pages);
@@ -1061,17 +1388,20 @@ fn build_toolbar() -> Toolbar {
         "zoom-out-symbolic",
         "Zoom Out (Ctrl+−)",
         "win.pdf-zoom-out",
+        "Zoom Out",
     ));
-    bar.append(&zoom);
+    bar.append(&zoom_button);
     bar.append(&button(
         "zoom-in-symbolic",
         "Zoom In (Ctrl++)",
         "win.pdf-zoom-in",
+        "Zoom In",
     ));
     bar.append(&button(
         "zoom-fit-best-symbolic",
         "Fit Width (Ctrl+0)",
         "win.pdf-fit-width",
+        "Fit Width",
     ));
     bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     bar.append(&dark);
@@ -1082,6 +1412,9 @@ fn build_toolbar() -> Toolbar {
         pages,
         zoom,
         search,
+        cached_page: Cell::new(None),
+        cached_count: Cell::new(None),
+        cached_zoom_pct: Cell::new(None),
     }
 }
 
@@ -1091,7 +1424,7 @@ fn build_toolbar() -> Toolbar {
 fn build_sync_buttons() -> gtk::Box {
     let button = |label: &str, icon: &str, tooltip: &str, action: &str| {
         let image = gtk::Image::from_icon_name(icon);
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let text = gtk::Label::new(Some(label));
         if action == "win.sync-inverse" {
             content.append(&image);
@@ -1119,7 +1452,7 @@ fn build_sync_buttons() -> gtk::Box {
     buttons.append(&button(
         "Source",
         "go-previous-symbolic",
-        "Show This Page in the Source",
+        "Show This Page in the Source (Ctrl+Click in PDF)",
         "win.sync-inverse",
     ));
     buttons.append(&button(
@@ -1149,18 +1482,55 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
     // toggle at the start of the toolbar (see `WindowState::pdf_sidebar`).
     toolbar.bar.prepend(&state.pdf_sidebar.toggle);
     let sync_buttons = build_sync_buttons();
+    let build_progress = gtk::ProgressBar::builder()
+        .valign(gtk::Align::Start)
+        .hexpand(true)
+        .can_target(false)
+        .visible(false)
+        .pulse_step(0.18)
+        .css_classes(["osd", "lemma-pdf-build-progress"])
+        .build();
     let view_overlay = gtk::Overlay::builder().child(&scroller).build();
     view_overlay.add_overlay(&sync_buttons);
+    view_overlay.add_overlay(&build_progress);
     state.pdf_sidebar.split.set_content(Some(&view_overlay));
     content.append(&state.pdf_sidebar.split);
+    let build_cta = gtk::Button::builder()
+        .label("Build Document")
+        .action_name("win.build")
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .build();
     let placeholder = adw::StatusPage::builder()
         .icon_name("view-paged-symbolic")
         .title("No PDF Yet")
         .description("Build with F5 to see the preview here.")
-        .css_classes(["compact", "dim-label"])
+        .child(&build_cta)
+        .css_classes(["compact"])
         .build();
+    let loading = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    loading.append(
+        &adw::Spinner::builder()
+            .width_request(32)
+            .height_request(32)
+            .build(),
+    );
+    loading.append(
+        &gtk::Label::builder()
+            .label("Loading PDF…")
+            .css_classes(["dim-label"])
+            .build(),
+    );
     let stack = gtk::Stack::new();
     stack.add_named(&placeholder, Some("empty"));
+    stack.add_named(&loading, Some("loading"));
     stack.add_named(&content, Some("pdf"));
     stack.add_css_class("lemma-pdf-stack");
     stack.set_visible_child_name("empty");
@@ -1174,6 +1544,9 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
         placeholder,
         toolbar,
         sync_buttons,
+        build_progress,
+        building: Cell::new(false),
+        build_pulse_timer: RefCell::new(None),
         events: RefCell::new(Some(events)),
         worker: RefCell::new(None),
         last_generation: Cell::new(0),
@@ -1182,10 +1555,18 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
         requested_stamp: Cell::new(None),
         shown: RefCell::new(None),
         dark_overrides: RefCell::new(HashMap::new()),
+        dark_default_override: Cell::new(None),
         forwards: RefCell::new(VecDeque::new()),
         highlighted: RefCell::new(None),
         follow_timer: RefCell::new(None),
+        source_flash: RefCell::new(None),
+        page_labels: RefCell::new((0, Vec::new())),
         content,
+        zoom_in_action: OnceCell::new(),
+        zoom_out_action: OnceCell::new(),
+        follow_cursor_action: OnceCell::new(),
+        two_page_action: OnceCell::new(),
+        cover_page_action: OnceCell::new(),
         search: OnceCell::new(),
         links: OnceCell::new(),
         strip: OnceCell::new(),
@@ -1224,28 +1605,96 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
         }
     });
     let weak = Rc::downgrade(&inner);
+    inner.build_progress.connect_map(move |_| {
+        if let Some(inner) = weak.upgrade()
+            && inner.building.get()
+        {
+            inner.start_build_pulse();
+        }
+    });
+    let weak = Rc::downgrade(&inner);
+    inner.build_progress.connect_unmap(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            inner.stop_build_pulse();
+        }
+    });
+    let weak = Rc::downgrade(&inner);
     inner.toolbar.page.connect_activate(move |entry| {
         let Some(inner) = weak.upgrade() else {
             return;
         };
         let count = inner.view.page_count();
-        match entry.text().trim().parse::<u32>() {
-            Ok(page) if (1..=count).contains(&page) => inner.view.goto_page(page - 1),
-            _ => inner.refresh_toolbar(),
+        let text = entry.text();
+        let trimmed = text.trim();
+        let target = match trimmed.parse::<u32>() {
+            Ok(page) if (1..=count).contains(&page) => Some(page - 1),
+            _ => inner.find_page_by_label(trimmed).filter(|&p| p < count),
+        };
+        match target {
+            Some(page) => inner.view.goto_page(page),
+            None => {
+                entry.error_bell();
+                inner.restore_page_entry();
+            }
         }
         inner.view.grab_focus();
     });
+    let page_focus = gtk::EventControllerFocus::new();
+    let entry_weak = inner.toolbar.page.downgrade();
+    let weak_inner = Rc::downgrade(&inner);
+    page_focus.connect_enter(move |_| {
+        if let Some(inner) = weak_inner.upgrade()
+            && let Some(generation) = inner.shown.borrow().as_ref().map(|(g, _)| *g)
+            && inner.page_labels.borrow().0 != generation
+        {
+            inner.send(PdfCmd::PageLabels);
+        }
+        let entry_weak = entry_weak.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(entry) = entry_weak.upgrade()
+                && (entry.has_focus()
+                    || entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN))
+            {
+                entry.select_region(0, -1);
+            }
+        });
+    });
+    let weak = Rc::downgrade(&inner);
+    page_focus.connect_leave(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            inner.toolbar.cached_page.set(None);
+            inner.restore_page_entry();
+            inner.refresh_toolbar();
+        }
+    });
+    inner.toolbar.page.add_controller(page_focus);
+    let page_keys = gtk::EventControllerKey::new();
+    let weak = Rc::downgrade(&inner);
+    page_keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape
+            && let Some(inner) = weak.upgrade()
+        {
+            inner.restore_page_entry();
+            inner.view.grab_focus();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    inner.toolbar.page.add_controller(page_keys);
 
     install_actions(state, &inner);
     connect_style(state, &inner);
     // A reload of config.toml: `pdf.dark_invert` applies at once, and `pdf.follow_cursor` is
     // read whenever the cursor moves. `pdf.cache_mib` sizes the cache of windows opened later.
     let weak = Rc::downgrade(&inner);
-    state.connect_config_changed(move |_, file| {
+    state.connect_config_changed(move |state, file| {
         if file == crate::settings::ConfigFile::Config
             && let Some(inner) = weak.upgrade()
         {
             inner.refresh_dark();
+            if let Some(action) = inner.follow_cursor_action.get() {
+                action.set_state(&state.config.pdf.follow_cursor.into());
+            }
         }
     });
     let weak = Rc::downgrade(&inner);
@@ -1264,13 +1713,18 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
         }
     });
     // A hidden pane gives its textures back, and the PDF thread its SyncTeX scanner (ARCHITECTURE
-    // §7).
+    // §7). Guarding on `pane.child().is_some()` ensures detaching the PDF onto another monitor
+    // (which removes the child before hiding the pane) does NOT wipe the texture cache.
     let weak = Rc::downgrade(&inner);
     state.pdf_pane.connect_visible_notify(move |pane| {
         if !pane.is_visible()
+            && pane.child().is_some()
             && let Some(inner) = weak.upgrade()
         {
             inner.view.trim_cache();
+            if let Some(strip) = inner.strip.get() {
+                strip.trim_cache();
+            }
             crate::heap::trim();
             // Unless the PDF went to a window of its own, which hides the pane too (the window
             // is recorded after that).
@@ -1303,11 +1757,25 @@ fn install_actions(state: &Rc<WindowState>, inner: &Rc<Inner>) {
         window.add_action(&action);
         action
     };
-    simple("pdf-zoom-in", |i| i.view.zoom_in());
-    simple("pdf-zoom-out", |i| i.view.zoom_out());
+    let _ = inner
+        .zoom_in_action
+        .set(simple("pdf-zoom-in", |i| i.view.zoom_in()));
+    let _ = inner
+        .zoom_out_action
+        .set(simple("pdf-zoom-out", |i| i.view.zoom_out()));
     simple("pdf-fit-width", |i| i.view.set_fit_width());
     simple("pdf-fit-page", |i| i.view.set_fit_page());
     simple("pdf-zoom-reset", |i| i.view.reset_zoom());
+    let zoom_set = gio::SimpleAction::new("pdf-zoom-set", Some(glib::VariantTy::INT32));
+    let weak = Rc::downgrade(inner);
+    zoom_set.connect_activate(move |_, param| {
+        if let Some(inner) = weak.upgrade()
+            && let Some(pct) = param.and_then(|v| v.get::<i32>())
+        {
+            inner.view.set_zoom(f64::from(pct) / 100.0, None);
+        }
+    });
+    window.add_action(&zoom_set);
     simple("sync-forward", |i| {
         i.forward_from_cursor(Some(Reveal::Always))
     });
@@ -1324,6 +1792,86 @@ fn install_actions(state: &Rc<WindowState>, inner: &Rc<Inner>) {
         }
     });
     window.add_action(&invert);
+
+    let two_page = gio::SimpleAction::new_stateful("pdf-two-page", None, &false.into());
+    let weak = Rc::downgrade(inner);
+    two_page.connect_activate(move |action, _| {
+        if let Some(inner) = weak.upgrade() {
+            let on = !action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            let cover = inner
+                .cover_page_action
+                .get()
+                .and_then(|a| a.state())
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            inner.set_spread(on, cover);
+        }
+    });
+    window.add_action(&two_page);
+    let _ = inner.two_page_action.set(two_page);
+    crate::app::describe_action(
+        "win.pdf-two-page",
+        "Two-Page PDF Spread",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+
+    let cover_page = gio::SimpleAction::new_stateful("pdf-cover-page", None, &false.into());
+    cover_page.set_enabled(false);
+    let weak = Rc::downgrade(inner);
+    cover_page.connect_activate(move |action, _| {
+        if let Some(inner) = weak.upgrade() {
+            let two_page = inner
+                .two_page_action
+                .get()
+                .and_then(|a| a.state())
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            if !two_page {
+                return;
+            }
+            let cover = !action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            inner.set_spread(true, cover);
+        }
+    });
+    window.add_action(&cover_page);
+    let _ = inner.cover_page_action.set(cover_page);
+    crate::app::describe_action(
+        "win.pdf-cover-page",
+        "First Page as Cover in Spread",
+        crate::app::ShortcutGroup::BuildPdf,
+        Some("Enable Two-Page Spread first"),
+    );
+
+    let follow = gio::SimpleAction::new_stateful(
+        "pdf-follow-cursor",
+        None,
+        &state.config.pdf.follow_cursor.into(),
+    );
+    let weak = Rc::downgrade(inner);
+    follow.connect_activate(move |action, _| {
+        if let Some(inner) = weak.upgrade() {
+            let on = !action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            inner.set_follow_cursor(on);
+        }
+    });
+    window.add_action(&follow);
+    let _ = inner.follow_cursor_action.set(follow);
+    crate::app::describe_action(
+        "win.pdf-follow-cursor",
+        "Follow Cursor in PDF",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
     set_default_accels(state, ACCELS);
 }
 

@@ -2,12 +2,12 @@
 //! (`lemma-app/src/search_panel.rs`) drives it.
 //!
 //! - **Matching** ([`Query`], [`Matcher`]): plain text or a regular expression (the `regex`
-//!   crate), with case and whole-word options, **line by line** with `rg`'s semantics (see
-//!   [`query`]): the results equal `rg [-F] [-i] [-w]` on the same files (tested on the
+//!   crate), with case and whole-word options, **line by line** with `rg`'s semantics:
+//!   the results equal `rg [-F] [-i] [-w]` on the same files (tested on the
 //!   fixtures), with `--crlf` for lines that end with `\r\n`, whose `\r` a match takes only
 //!   when the pattern names a line break (so a replace keeps the file's line breaks).
 //! - **Scope** ([`Scope`]): the project graph's files first (the caller's include order), then
-//!   the other `.tex`, `.bib`, `.sty`, `.cls` and `.md` files under the root ([`EXTENSIONS`]),
+//!   the other `.tex`, `.bib`, `.sty`, `.cls` and `.md` files under the root,
 //!   skipping hidden directories (`.git`, `.build`), symbolic links and the caller's
 //!   `skip_dirs`; binary files (a NUL byte) and files over [`Limits::max_file_bytes`] are
 //!   skipped. Open documents are searched in their **live text**, which the caller passes in
@@ -22,13 +22,10 @@
 //!   hunks (origin "Replace"). [`preview`] gives the replacement of each match for the replace
 //!   preview.
 
-pub mod query;
-pub mod replace;
-pub mod search;
+mod query;
+mod replace;
+mod search;
 
 pub use query::{LineHits, Matcher, Query, QueryError};
 pub use replace::{Hit, Replacement, Template, apply, plan_replace, preview};
-pub use search::{
-    EXTENSIONS, Event, FileMatches, Limits, LineMatch, Scope, Search, Searcher, Summary, decode,
-    has_search_extension,
-};
+pub use search::{Event, FileMatches, Limits, LineMatch, Scope, Search, Searcher, Summary};

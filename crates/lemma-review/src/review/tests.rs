@@ -64,15 +64,6 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Floors `i` to a char boundary of `s`.
-fn floor(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
 fn origin_of(n: u8) -> Origin {
     match n {
         0 => Origin::User,
@@ -97,8 +88,8 @@ fn play(r: &mut FileReview, current: &mut String, op: &Op) -> Result<(), String>
             len,
             text,
         } => {
-            let a = floor(current, at % (current.len() + 1));
-            let b = floor(current, a + len);
+            let a = current.floor_char_boundary(at % (current.len() + 1));
+            let b = current.floor_char_boundary(a + len);
             let e = TextEdit {
                 range: a..b,
                 text: text.clone(),
@@ -122,7 +113,7 @@ fn play(r: &mut FileReview, current: &mut String, op: &Op) -> Result<(), String>
             let e = r.reject(id, current).map_err(|e| format!("reject: {e}"))?;
             apply(r, current, &e, Origin::Review);
         }
-        Op::Undo => match r.undo_review_action(current) {
+        Op::Undo => match r.undo_last_review_action(current) {
             Some(crate::UndoAction::Edits(edits)) => {
                 for e in &edits {
                     apply(r, current, e, Origin::Review);
@@ -190,11 +181,11 @@ fn run(base: &str, ops: &[Op]) -> Result<(), String> {
     let mut copy = r.clone();
     let edits = copy.reject_all(&current);
     lemma_core::apply_all(&mut rejected, &edits);
-    if rejected != r.baseline {
+    if rejected != r.baseline.as_str() {
         return Err("reject_all does not restore the baseline".into());
     }
     r.accept_all(&current);
-    if r.baseline != current || !r.is_clean() {
+    if r.baseline.as_str() != current || !r.is_clean() {
         return Err("accept_all does not make the baseline the current text".into());
     }
     Ok(())
@@ -469,8 +460,8 @@ fn action_edits(current: &str, action: &Action) -> Vec<TextEdit> {
             let mut pos = current.len();
             let mut edits = Vec::new();
             for (gap, len, text) in spread {
-                let b = floor(current, pos.saturating_sub(*gap));
-                let a = floor(current, b.saturating_sub(*len));
+                let b = current.floor_char_boundary(pos.saturating_sub(*gap));
+                let a = current.floor_char_boundary(b.saturating_sub(*len));
                 edits.push(TextEdit {
                     range: a..b,
                     text: text.clone(),
@@ -667,8 +658,8 @@ proptest! {
         r.recompute(&current);
         one_by_one.recompute(&current);
         prop_assert_eq!(state(&r), state(&one_by_one));
-        let undone = r.undo_review_action(&current);
-        prop_assert_eq!(undone, one_by_one.undo_review_action(&current));
+        let undone = r.undo_last_review_action(&current);
+        prop_assert_eq!(undone, one_by_one.undo_last_review_action(&current));
         prop_assert_eq!(state(&r), state(&one_by_one));
         check_model(&r, &current).map_err(TestCaseError::fail)?;
     }

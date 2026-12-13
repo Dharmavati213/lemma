@@ -37,9 +37,10 @@
 //!
 //! Hooks: [`install`] once per window. Test API: [`toggle_comment_in`], [`style_in`].
 
-use super::envtools::{indent_of, line_bounds};
+use super::envtools::line_bounds;
+use super::pairs::{self, DelimSize, MathDelimSpan, MathKind};
 use super::typing::Mode;
-use super::{Editor, TexView, completion};
+use super::{Editor, TexView, completion, ends_with_unescaped_backslash, indent_of};
 use crate::app::{self, ShortcutGroup};
 use crate::document::Document;
 use crate::window::WindowState;
@@ -59,8 +60,19 @@ const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("underline", "Underline", &["<Control><Alt>u"]),
     ("inline-math", "Inline Math", &["<Control><Shift>m"]),
     ("display-math", "Display Math", &["<Control><Alt>m"]),
-    ("insert-fraction", "Insert Fraction", &["<Control><Alt>slash"]),
-    ("smart-quotes", "LaTeX Quotes", &["<Control><Alt>apostrophe"]),
+    ("math-text", "Text in Math", &[]),
+    ("toggle-left-right", "Toggle \\left / \\right", &[]),
+    ("cycle-delimiter-size", "Cycle Delimiter Size", &[]),
+    (
+        "insert-fraction",
+        "Insert Fraction",
+        &["<Control><Alt>slash"],
+    ),
+    (
+        "smart-quotes",
+        "LaTeX Quotes",
+        &["<Control><Alt>apostrophe"],
+    ),
     (
         "duplicate-line",
         "Duplicate Line or Selection",
@@ -84,6 +96,8 @@ const UNMATCHED: &str = "The selection has unmatched braces";
 const ENDS_IN_COMMENT: &str = "The selection ends in a comment";
 const STARTS_IN_COMMENT: &str = "The selection starts in a comment";
 const SPLITS_COMMAND: &str = "The selection starts or ends inside a command";
+const NO_MATH_DELIM: &str = "No resizable delimiter pair at cursor";
+const INVISIBLE_DELIM: &str = "Cannot resize delimiters with an invisible '.'";
 
 // ───────────── Pure text functions ─────────────
 
@@ -130,7 +144,7 @@ pub fn comment_edits(lines: &[(usize, &str)]) -> Vec<TextEdit> {
     edits
 }
 
-/// What Bold, Italic, Emphasize, Monospace and Underline apply.
+/// What Bold, Italic, Emphasize, Monospace, Underline and Text in Math apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Bold,
@@ -138,6 +152,7 @@ pub enum Style {
     Emphasis,
     Monospace,
     Underline,
+    MathText,
 }
 
 impl Style {
@@ -152,13 +167,9 @@ impl Style {
             (Self::Monospace, false) => "\\texttt",
             (Self::Monospace, true) => "\\mathtt",
             (Self::Underline, _) => "\\underline",
+            (Self::MathText, _) => "\\text",
         }
     }
-}
-
-/// Whether `s` ends with a backslash that is not itself escaped.
-fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// Whether the braces of `s` match: escaped ones (`\{`) and those in comments do not count.
@@ -243,22 +254,7 @@ pub fn style_edits(
             return Ok((edits, start - open..end - open));
         }
     }
-    // A backslash right before the selection (`\|textbf|`) would make the command's backslash
-    // a line break `\\`, and one ending it (`|50\|%`) would escape the `}`.
-    if ends_with_unescaped_backslash(before) || ends_with_unescaped_backslash(selected) {
-        return Err(SPLITS_COMMAND);
-    }
-    // The command goes on the selection's first line and the `}` on its last: either both are
-    // in a comment or neither is.
-    let last_line = match selected.rfind('\n') {
-        Some(at) => selected[at + 1..].to_owned(),
-        None => format!("{before}{selected}"),
-    };
-    match (has_comment(before), has_comment(&last_line)) {
-        (false, true) => return Err(ENDS_IN_COMMENT),
-        (true, false) => return Err(STARTS_IN_COMMENT),
-        _ => {}
-    }
+    check_wrap_boundaries(before, selected)?;
     let command = style.command(math);
     let open = command.len() + 1;
     if selected.is_empty() {
@@ -298,9 +294,7 @@ pub fn inline_math_edits(
 ) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
     let end = start + selected.len();
     // Unwrap `$inner$` when selected (not `$$...$$` and not escaped).
-    if let Some(inner) = selected
-        .strip_prefix('$')
-        .and_then(|s| s.strip_suffix('$'))
+    if let Some(inner) = selected.strip_prefix('$').and_then(|s| s.strip_suffix('$'))
         && !selected.starts_with("$$")
         && !ends_with_unescaped_backslash(before)
         && !ends_with_unescaped_backslash(inner)
@@ -427,6 +421,38 @@ pub fn display_math_edits(
         }
     }
 
+    // Promote selected `$…$` (not `$$…$$`) or `\(…\)` by stripping its inline delimiters.
+    for (open, close) in [("$", "$"), ("\\(", "\\)")] {
+        if let Some(inner) = selected
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+            && !(open == "$" && selected.starts_with("$$"))
+            && !ends_with_unescaped_backslash(before)
+            && !ends_with_unescaped_backslash(inner)
+        {
+            return promote_inline_math_edits(
+                text,
+                start..start + open.len(),
+                end - close.len()..end,
+                start,
+                end,
+            );
+        }
+        if let Some(head) = before.strip_suffix(open)
+            && !(open == "$" && (head.ends_with('$') || after.starts_with("$$")))
+            && !ends_with_unescaped_backslash(head)
+            && after.starts_with(close)
+        {
+            return promote_inline_math_edits(
+                text,
+                start - open.len()..start,
+                end..end + close.len(),
+                start,
+                end,
+            );
+        }
+    }
+
     check_wrap_boundaries(before, selected)?;
     let eol = if text[..first_line.end].ends_with('\r') {
         "\r\n"
@@ -460,6 +486,192 @@ pub fn display_math_edits(
     Ok((edits, start + 2..end + 2))
 }
 
+/// Promotes an enclosing inline-math span (`open`..`close`, e.g. `$…$` or `\(…\)`) to a
+/// display-math block `\[\n  …\n\]`, preserving indentation and mapping `sel_start..sel_end`
+/// inside the formula body.
+pub fn promote_inline_math_edits(
+    text: &str,
+    open: Range<usize>,
+    close: Range<usize>,
+    sel_start: usize,
+    sel_end: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    let first_line = line_bounds(text, open.start);
+    let last_line = line_bounds(text, close.end);
+    let before_open = &text[first_line.start..open.start];
+    let after_close = &text[close.end..last_line.end];
+    let eol = if text[..first_line.end].ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let indent = indent_of(&text[first_line.start..first_line.end]);
+
+    let raw_inner = &text[open.end..close.start];
+    let lead = raw_inner.len() - raw_inner.trim_start().len();
+    let trimmed = raw_inner[lead..].trim_end();
+
+    let has_before = !before_open.trim().is_empty();
+    let has_after = !after_close.trim().is_empty();
+    let trim_before = if has_before {
+        before_open.len() - before_open.trim_end_matches([' ', '\t']).len()
+    } else {
+        0
+    };
+    let after_ws = if has_after {
+        after_close.len() - after_close.trim_start_matches([' ', '\t']).len()
+    } else {
+        0
+    };
+    let (trim_after, suffix) = if has_after && after_ws > 0 {
+        (after_ws, format!("{eol}{indent}"))
+    } else {
+        (0, String::new())
+    };
+    let prefix = if has_before {
+        format!("{eol}{indent}")
+    } else {
+        String::new()
+    };
+
+    let replace_start = open.start - trim_before;
+    let replace_end = close.end + trim_after;
+    let header = format!("{prefix}\\[{eol}{indent}  ");
+    let body_start = replace_start + header.len();
+    let replacement = format!("{header}{trimmed}{eol}{indent}\\]{suffix}");
+
+    let (new_start, new_end) = if sel_start >= open.end && sel_end <= close.start {
+        let rs = sel_start.saturating_sub(open.end + lead).min(trimmed.len());
+        let re = sel_end.saturating_sub(open.end + lead).min(trimmed.len());
+        (body_start + rs, body_start + re)
+    } else if sel_start < sel_end {
+        (body_start, body_start + trimmed.len())
+    } else {
+        (body_start, body_start)
+    };
+    Ok((
+        vec![TextEdit {
+            range: replace_start..replace_end,
+            text: replacement,
+        }],
+        new_start..new_end,
+    ))
+}
+
+/// Demotes an enclosing display-math span (`open`..`close`, e.g. `\[…\]` or `$$…$$`) to inline
+/// math `$…$`, mapping `sel_start..sel_end` inside the formula body.
+pub fn demote_display_math_edits(
+    text: &str,
+    open: Range<usize>,
+    close: Range<usize>,
+    sel_start: usize,
+    sel_end: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    let raw_inner = &text[open.end..close.start];
+    let lead = raw_inner.len() - raw_inner.trim_start().len();
+    let trimmed = raw_inner[lead..].trim_end();
+    if ends_with_unescaped_backslash(trimmed) {
+        return Err(SPLITS_COMMAND);
+    }
+    if let Some(last_line) = trimmed.rsplit('\n').next()
+        && has_comment(last_line)
+    {
+        return Err(ENDS_IN_COMMENT);
+    }
+    let replacement = format!("${trimmed}$");
+    let body_start = open.start + 1;
+    let (new_start, new_end) = if sel_start >= open.end && sel_end <= close.start {
+        let rs = sel_start.saturating_sub(open.end + lead).min(trimmed.len());
+        let re = sel_end.saturating_sub(open.end + lead).min(trimmed.len());
+        (body_start + rs, body_start + re)
+    } else if sel_start < sel_end {
+        (body_start, body_start + trimmed.len())
+    } else {
+        (body_start, body_start)
+    };
+    Ok((
+        vec![TextEdit {
+            range: open.start..close.end,
+            text: replacement,
+        }],
+        new_start..new_end,
+    ))
+}
+
+fn delim_prefixes(size: DelimSize) -> (&'static str, &'static str) {
+    match size {
+        DelimSize::Bare => ("", ""),
+        DelimSize::LeftRight => ("\\left", "\\right"),
+        DelimSize::Big => ("\\bigl", "\\bigr"),
+        DelimSize::BigCap => ("\\Bigl", "\\Bigr"),
+        DelimSize::Bigg => ("\\biggl", "\\biggr"),
+        DelimSize::BiggCap => ("\\Biggl", "\\Biggr"),
+    }
+}
+
+fn toggled_left_right_size(size: DelimSize) -> DelimSize {
+    match size {
+        DelimSize::LeftRight => DelimSize::Bare,
+        _ => DelimSize::LeftRight,
+    }
+}
+
+fn next_delim_size(size: DelimSize) -> DelimSize {
+    match size {
+        DelimSize::Bare => DelimSize::LeftRight,
+        DelimSize::LeftRight => DelimSize::Big,
+        DelimSize::Big => DelimSize::BigCap,
+        DelimSize::BigCap => DelimSize::Bigg,
+        DelimSize::Bigg | DelimSize::BiggCap => DelimSize::Bare,
+    }
+}
+
+/// Rewrites a matched math delimiter pair `span` to `target` sizing, returning descending
+/// edits (one atomic undo step) and the mapped selection range.
+pub(crate) fn resize_delim_edits(
+    span: &MathDelimSpan,
+    target: DelimSize,
+    sel_start: usize,
+    sel_end: usize,
+) -> Result<(Vec<TextEdit>, Range<usize>), &'static str> {
+    if span.open_delim.is_empty() || span.close_delim.is_empty() {
+        return Err(NO_MATH_DELIM);
+    }
+    if target != DelimSize::LeftRight && (span.open_delim == "." || span.close_delim == ".") {
+        return Err(INVISIBLE_DELIM);
+    }
+    let (open_prefix, close_prefix) = delim_prefixes(target);
+    let new_open = format!("{open_prefix}{}", span.open_delim);
+    let new_close = format!("{close_prefix}{}", span.close_delim);
+    let d_open = new_open.len() as isize - span.open.len() as isize;
+    let d_close = new_close.len() as isize - span.close.len() as isize;
+    let map = |offset: usize| -> usize {
+        if offset <= span.open.start {
+            offset
+        } else if offset < span.open.end {
+            span.open.start
+        } else if offset <= span.close.start {
+            (offset as isize + d_open) as usize
+        } else if offset < span.close.end {
+            (span.close.start as isize + d_open) as usize
+        } else {
+            (offset as isize + d_open + d_close) as usize
+        }
+    };
+    let new_range = map(sel_start)..map(sel_end);
+    let edits = vec![
+        TextEdit {
+            range: span.close.clone(),
+            text: new_close,
+        },
+        TextEdit {
+            range: span.open.clone(),
+            text: new_open,
+        },
+    ];
+    Ok((edits, new_range))
+}
+
 /// Inserts `\frac{}{}` (cursor in numerator) or wraps `selected` as `\frac{selected}{}` (cursor
 /// in denominator).
 pub fn fraction_edits(
@@ -474,10 +686,7 @@ pub fn fraction_edits(
     let end = start + selected.len();
     if selected.is_empty() {
         let cursor = start + "\\frac{".len();
-        return Ok((
-            vec![TextEdit::insert(start, "\\frac{}{}")],
-            cursor..cursor,
-        ));
+        return Ok((vec![TextEdit::insert(start, "\\frac{}{}")], cursor..cursor));
     }
     let edits = vec![
         TextEdit::insert(end, "}{}"),
@@ -561,11 +770,11 @@ pub fn move_lines_edits(
         }
         at = raw_end + 1;
     }
-    let first = lines
+    let first = lines.iter().rposition(|&(ls, _)| ls <= start).unwrap_or(0);
+    let mut last = lines
         .iter()
-        .rposition(|&(ls, _)| ls <= start)
-        .unwrap_or(0);
-    let mut last = lines.iter().rposition(|&(ls, _)| ls <= end).unwrap_or(first);
+        .rposition(|&(ls, _)| ls <= end)
+        .unwrap_or(first);
     if last > first && end == lines[last].0 {
         last -= 1;
     }
@@ -725,6 +934,9 @@ fn run(state: &Rc<WindowState>, action: &str) {
         "underline" => style_in(&editor, Style::Underline),
         "inline-math" => inline_math_in(&editor),
         "display-math" => display_math_in(&editor),
+        "math-text" => style_in(&editor, Style::MathText),
+        "toggle-left-right" => toggle_left_right_in(&editor),
+        "cycle-delimiter-size" => cycle_delimiter_size_in(&editor),
         "insert-fraction" => fraction_in(&editor),
         "smart-quotes" => smart_quotes_in(&editor),
         "duplicate-line" => duplicate_in(&editor),
@@ -777,24 +989,13 @@ pub fn biber_reads_bibliographies(state: &WindowState) -> bool {
         .iter()
         .filter(|path| state.workspace.get(path).is_none());
     for path in on_disk {
-        if read_start(path, PREAMBLE_BYTES).is_some_and(|text| bibtex_backend(&text)) {
+        if crate::fsutil::read_regular_bounded(path, PREAMBLE_BYTES)
+            .is_some_and(|text| bibtex_backend(&text))
+        {
             return false;
         }
     }
     biblatex
-}
-
-/// The first `cap` bytes of the regular file at `path` as text (invalid UTF-8 replaced).
-fn read_start(path: &Path, cap: u64) -> Option<String> {
-    use std::io::Read as _;
-    // Not blocking: opening a named pipe for reading would wait for a writer.
-    let file = crate::fsutil::open_nonblocking(path).ok()?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(cap).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether `text` sets biblatex's `backend` option to one of BibTeX's programs (outside
@@ -934,8 +1135,21 @@ pub fn style_in(editor: &Editor, style: Style) -> Result<(), String> {
 
 /// `win.inline-math` in `editor`.
 pub fn inline_math_in(editor: &Editor) -> Result<(), String> {
-    if !completion::is_latex(editor.document().path()) {
+    let doc = editor.document();
+    if !completion::is_latex(doc.path()) {
         return Err("Inline Math works in LaTeX documents".into());
+    }
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    if let Some(span) = pairs::enclosing_math(editor, start)
+        && matches!(span.kind, MathKind::Bracket | MathKind::DoubleDollar)
+        && end <= span.close.end
+        && (mode_at(doc, start) == Mode::Math
+            || (start == span.open.start && end == span.close.end))
+    {
+        let (edits, range) =
+            doc.with_text(|t| demote_display_math_edits(t, span.open, span.close, start, end))?;
+        return apply_and_select(editor, &edits, range, cursor_at_start);
     }
     let (before, selected, after, start, cursor_at_start) = selection_slices(editor);
     let (edits, range) = inline_math_edits(&before, &selected, &after, start)?;
@@ -950,7 +1164,49 @@ pub fn display_math_in(editor: &Editor) -> Result<(), String> {
     }
     let (a, b, cursor_at_start) = selection(editor);
     let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    if let Some(span) = pairs::enclosing_math(editor, start)
+        && matches!(span.kind, MathKind::Dollar | MathKind::Paren)
+        && end <= span.close.end
+        && (mode_at(doc, start) == Mode::Math
+            || (start == span.open.start && end == span.close.end))
+    {
+        let (edits, range) =
+            doc.with_text(|t| promote_inline_math_edits(t, span.open, span.close, start, end))?;
+        return apply_and_select(editor, &edits, range, cursor_at_start);
+    }
     let (edits, range) = doc.with_text(|t| display_math_edits(t, start, end))?;
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.toggle-left-right` in `editor`: toggles `(…)` ↔ `\left(…\right)` on the enclosing math
+/// delimiter pair.
+pub fn toggle_left_right_in(editor: &Editor) -> Result<(), String> {
+    let doc = editor.document();
+    if !completion::is_latex(doc.path()) {
+        return Err("Delimiter commands work in LaTeX documents".into());
+    }
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    let span =
+        pairs::enclosing_math_delim(editor, start).ok_or_else(|| NO_MATH_DELIM.to_owned())?;
+    let target = toggled_left_right_size(span.size);
+    let (edits, range) = resize_delim_edits(&span, target, start, end)?;
+    apply_and_select(editor, &edits, range, cursor_at_start)
+}
+
+/// `win.cycle-delimiter-size` in `editor`: cycles `bare` → `\left…\right` → `\bigl…\bigr` →
+/// `\Bigl…\Bigr` → `\biggl…\biggr` → `bare` on the enclosing math delimiter pair.
+pub fn cycle_delimiter_size_in(editor: &Editor) -> Result<(), String> {
+    let doc = editor.document();
+    if !completion::is_latex(doc.path()) {
+        return Err("Delimiter commands work in LaTeX documents".into());
+    }
+    let (a, b, cursor_at_start) = selection(editor);
+    let (start, end) = (doc.byte_offset(&a), doc.byte_offset(&b));
+    let span =
+        pairs::enclosing_math_delim(editor, start).ok_or_else(|| NO_MATH_DELIM.to_owned())?;
+    let target = next_delim_size(span.size);
+    let (edits, range) = resize_delim_edits(&span, target, start, end)?;
     apply_and_select(editor, &edits, range, cursor_at_start)
 }
 
@@ -1244,11 +1500,26 @@ mod tests {
 
     #[test]
     fn monospace_and_underline_styles() {
-        assert_eq!(styled(Style::Monospace, "a |code| b").as_deref(), Ok("a \\texttt{|code|} b"));
-        assert_eq!(styled(Style::Monospace, "$|x|$").as_deref(), Ok("$\\mathtt{|x|}$"));
-        assert_eq!(styled(Style::Monospace, "a \\texttt{|code|} b").as_deref(), Ok("a |code| b"));
-        assert_eq!(styled(Style::Underline, "a |word| b").as_deref(), Ok("a \\underline{|word|} b"));
-        assert_eq!(styled(Style::Underline, "|\\underline{word}|").as_deref(), Ok("|word|"));
+        assert_eq!(
+            styled(Style::Monospace, "a |code| b").as_deref(),
+            Ok("a \\texttt{|code|} b")
+        );
+        assert_eq!(
+            styled(Style::Monospace, "$|x|$").as_deref(),
+            Ok("$\\mathtt{|x|}$")
+        );
+        assert_eq!(
+            styled(Style::Monospace, "a \\texttt{|code|} b").as_deref(),
+            Ok("a |code| b")
+        );
+        assert_eq!(
+            styled(Style::Underline, "a |word| b").as_deref(),
+            Ok("a \\underline{|word|} b")
+        );
+        assert_eq!(
+            styled(Style::Underline, "|\\underline{word}|").as_deref(),
+            Ok("|word|")
+        );
     }
 
     #[test]
@@ -1257,12 +1528,26 @@ mod tests {
             with_marks(s, |plain, start, end| {
                 let ls = plain[..start].rfind('\n').map_or(0, |i| i + 1);
                 let le = plain[end..].find('\n').map_or(plain.len(), |i| end + i);
-                inline_math_edits(&plain[ls..start], &plain[start..end], &plain[end..le], start)
+                inline_math_edits(
+                    &plain[ls..start],
+                    &plain[start..end],
+                    &plain[end..le],
+                    start,
+                )
             })
         };
-        assert_eq!(run_inline("let |x + 1| be").as_deref(), Ok("let $|x + 1|$ be"));
-        assert_eq!(run_inline("let $|x + 1|$ be").as_deref(), Ok("let |x + 1| be"));
-        assert_eq!(run_inline("let |$x + 1$| be").as_deref(), Ok("let |x + 1| be"));
+        assert_eq!(
+            run_inline("let |x + 1| be").as_deref(),
+            Ok("let $|x + 1|$ be")
+        );
+        assert_eq!(
+            run_inline("let $|x + 1|$ be").as_deref(),
+            Ok("let |x + 1| be")
+        );
+        assert_eq!(
+            run_inline("let |$x + 1$| be").as_deref(),
+            Ok("let |x + 1| be")
+        );
         assert_eq!(run_inline("let \\(|x|\\) be").as_deref(), Ok("let |x| be"));
         assert_eq!(run_inline("a |b").as_deref(), Ok("a $|$b"));
         assert_eq!(run_inline("a $|$b").as_deref(), Ok("a |b"));
@@ -1276,18 +1561,9 @@ mod tests {
             run_display("  \\[\n  |x = 1|\n  \\]").as_deref(),
             Ok("  |x = 1|")
         );
-        assert_eq!(
-            run_display("a |x| b").as_deref(),
-            Ok("a \\[|x|\\] b")
-        );
-        assert_eq!(
-            run_display("a \\[|x|\\] b").as_deref(),
-            Ok("a |x| b")
-        );
-        assert_eq!(
-            run_display("  |").as_deref(),
-            Ok("  \\[\n    |\n  \\]")
-        );
+        assert_eq!(run_display("a |x| b").as_deref(), Ok("a \\[|x|\\] b"));
+        assert_eq!(run_display("a \\[|x|\\] b").as_deref(), Ok("a |x| b"));
+        assert_eq!(run_display("  |").as_deref(), Ok("  \\[\n    |\n  \\]"));
     }
 
     #[test]
@@ -1305,20 +1581,36 @@ mod tests {
             with_marks(s, |plain, start, end| {
                 let ls = plain[..start].rfind('\n').map_or(0, |i| i + 1);
                 let le = plain[end..].find('\n').map_or(plain.len(), |i| end + i);
-                smart_quotes_edits(&plain[ls..start], &plain[start..end], &plain[end..le], start)
+                smart_quotes_edits(
+                    &plain[ls..start],
+                    &plain[start..end],
+                    &plain[end..le],
+                    start,
+                )
             })
         };
-        assert_eq!(run_quotes("say |hello| now").as_deref(), Ok("say ``|hello|'' now"));
-        assert_eq!(run_quotes("say ``|hello|'' now").as_deref(), Ok("say |hello| now"));
+        assert_eq!(
+            run_quotes("say |hello| now").as_deref(),
+            Ok("say ``|hello|'' now")
+        );
+        assert_eq!(
+            run_quotes("say ``|hello|'' now").as_deref(),
+            Ok("say |hello| now")
+        );
         assert_eq!(run_quotes("a |b").as_deref(), Ok("a ``|''b"));
     }
 
     #[test]
     fn duplicate_and_move_lines() {
         let run_dup = |s: &str| {
-            with_marks(s, |plain, start, end| Ok(duplicate_edits(plain, start, end)))
+            with_marks(s, |plain, start, end| {
+                Ok(duplicate_edits(plain, start, end))
+            })
         };
-        assert_eq!(run_dup("one\ntw|o\nthree").as_deref(), Ok("one\ntwo\ntw|o\nthree"));
+        assert_eq!(
+            run_dup("one\ntw|o\nthree").as_deref(),
+            Ok("one\ntwo\ntw|o\nthree")
+        );
         assert_eq!(run_dup("a |word| b").as_deref(), Ok("a word|word| b"));
 
         let run_move = |s: &str, up: bool| {
@@ -1326,13 +1618,178 @@ mod tests {
                 move_lines_edits(plain, start, end, up).ok_or("edge")
             })
         };
-        assert_eq!(run_move("one\ntw|o\nthree", true).as_deref(), Ok("tw|o\none\nthree"));
-        assert_eq!(run_move("one\ntw|o\nthree", false).as_deref(), Ok("one\nthree\ntw|o"));
+        assert_eq!(
+            run_move("one\ntw|o\nthree", true).as_deref(),
+            Ok("tw|o\none\nthree")
+        );
+        assert_eq!(
+            run_move("one\ntw|o\nthree", false).as_deref(),
+            Ok("one\nthree\ntw|o")
+        );
         assert_eq!(run_move("on|e\ntwo", true), Err("edge"));
         assert_eq!(run_move("one\ntw|o", false), Err("edge"));
         assert_eq!(
             run_move("a\n|b\nc|\nd", true).as_deref(),
             Ok("|b\nc|\na\nd")
+        );
+    }
+
+    #[test]
+    fn math_text_style_wraps_and_unwraps() {
+        assert_eq!(
+            styled(Style::MathText, "$x |for all| y$").as_deref(),
+            Ok("$x \\text{|for all|} y$")
+        );
+        assert_eq!(
+            styled(Style::MathText, "$x \\text{|for all|} y$").as_deref(),
+            Ok("$x |for all| y$")
+        );
+        assert_eq!(
+            styled(Style::MathText, "$x |\\text{for all}| y$").as_deref(),
+            Ok("$x |for all| y$")
+        );
+        assert_eq!(
+            styled(Style::MathText, "$x | y$").as_deref(),
+            Ok("$x \\text{|} y$")
+        );
+        assert_eq!(
+            styled(Style::MathText, "$x \\text{|} y$").as_deref(),
+            Ok("$x | y$")
+        );
+    }
+
+    #[test]
+    fn math_mode_promote_and_demote() {
+        let run_display = |s: &str| with_marks(s, display_math_edits);
+        assert_eq!(
+            run_display("  |$x + 1$|").as_deref(),
+            Ok("  \\[\n    |x + 1|\n  \\]")
+        );
+        assert_eq!(
+            run_display("We have |$x + 1$| here.").as_deref(),
+            Ok("We have\n\\[\n  |x + 1|\n\\]\nhere.")
+        );
+        assert_eq!(
+            run_display("We have $|x + 1|$ here.").as_deref(),
+            Ok("We have\n\\[\n  |x + 1|\n\\]\nhere.")
+        );
+        assert_eq!(
+            run_display("We have |\\(x + 1\\)|.").as_deref(),
+            Ok("We have\n\\[\n  |x + 1|\n\\].")
+        );
+
+        let promote = |s: &str, open: Range<usize>, close: Range<usize>| {
+            with_marks(s, |plain, start, end| {
+                promote_inline_math_edits(plain, open, close, start, end)
+            })
+        };
+        let demote = |s: &str, open: Range<usize>, close: Range<usize>| {
+            with_marks(s, |plain, start, end| {
+                demote_display_math_edits(plain, open, close, start, end)
+            })
+        };
+        // Promote enclosing `$…$` with cursor inside, then demote back to `$…$`.
+        let promoted = promote("  $x |+ 1$", 2..3, 8..9).unwrap();
+        assert_eq!(promoted, "  \\[\n    x |+ 1\n  \\]");
+        let demoted = demote(&promoted, 2..4, 17..19).unwrap();
+        assert_eq!(demoted, "  $x |+ 1$");
+
+        // Demote `$$…$$` with selection inside.
+        assert_eq!(
+            demote("  $$|x + 1|$$", 2..4, 9..11).as_deref(),
+            Ok("  $|x + 1|$")
+        );
+        // Demote refuses trailing comment that would eat closing `$`.
+        assert_eq!(
+            demote("\\[\n  x |+ 1 % note\n\\]", 0..2, 18..20),
+            Err(ENDS_IN_COMMENT)
+        );
+    }
+
+    #[test]
+    fn delimiter_toggle_and_cycle() {
+        use pairs::PairKind;
+
+        let apply_resize = |s: &str, span: MathDelimSpan, target: DelimSize| {
+            with_marks(s, |_, start, end| {
+                resize_delim_edits(&span, target, start, end)
+            })
+        };
+        let span = |size: DelimSize, open: Range<usize>, close: Range<usize>, o: &str, c: &str| {
+            MathDelimSpan {
+                kind: PairKind::Paren,
+                size,
+                open,
+                close,
+                open_delim: o.into(),
+                close_delim: c.into(),
+            }
+        };
+
+        // Full cycle: bare -> \left..\right -> \bigl..\bigr -> \Bigl..\Bigr -> \biggl..\biggr -> bare
+        let s0 = "$(x |+ y)$";
+        let s1 = apply_resize(
+            s0,
+            span(DelimSize::Bare, 1..2, 7..8, "(", ")"),
+            next_delim_size(DelimSize::Bare),
+        )
+        .unwrap();
+        assert_eq!(s1, "$\\left(x |+ y\\right)$");
+        let s2 = apply_resize(
+            &s1,
+            span(DelimSize::LeftRight, 1..7, 12..19, "(", ")"),
+            next_delim_size(DelimSize::LeftRight),
+        )
+        .unwrap();
+        assert_eq!(s2, "$\\bigl(x |+ y\\bigr)$");
+        let s3 = apply_resize(
+            &s2,
+            span(DelimSize::Big, 1..7, 12..18, "(", ")"),
+            next_delim_size(DelimSize::Big),
+        )
+        .unwrap();
+        assert_eq!(s3, "$\\Bigl(x |+ y\\Bigr)$");
+        let s4 = apply_resize(
+            &s3,
+            span(DelimSize::BigCap, 1..7, 12..18, "(", ")"),
+            next_delim_size(DelimSize::BigCap),
+        )
+        .unwrap();
+        assert_eq!(s4, "$\\biggl(x |+ y\\biggr)$");
+        let s5 = apply_resize(
+            &s4,
+            span(DelimSize::Bigg, 1..8, 13..20, "(", ")"),
+            next_delim_size(DelimSize::Bigg),
+        )
+        .unwrap();
+        assert_eq!(s5, s0);
+
+        // Toggle \left/\right on named delimiters `\langle…\rangle`.
+        let n0 = "$\\langle |u, v \\rangle$";
+        let n1 = apply_resize(
+            n0,
+            span(DelimSize::Bare, 1..8, 14..21, "\\langle", "\\rangle"),
+            toggled_left_right_size(DelimSize::Bare),
+        )
+        .unwrap();
+        assert_eq!(n1, "$\\left\\langle |u, v \\right\\rangle$");
+        let n2 = apply_resize(
+            &n1,
+            span(DelimSize::LeftRight, 1..13, 19..32, "\\langle", "\\rangle"),
+            toggled_left_right_size(DelimSize::LeftRight),
+        )
+        .unwrap();
+        assert_eq!(n2, n0);
+
+        // Refuses removing \left/\right when paired with invisible `.`.
+        let invisible = span(DelimSize::LeftRight, 1..8, 11..18, "\\{", ".");
+        assert_eq!(
+            resize_delim_edits(&invisible, DelimSize::Bare, 9, 9),
+            Err(INVISIBLE_DELIM)
+        );
+        assert_eq!(
+            resize_delim_edits(&invisible, DelimSize::Big, 9, 9),
+            Err(INVISIBLE_DELIM)
         );
     }
 }

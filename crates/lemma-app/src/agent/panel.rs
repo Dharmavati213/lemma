@@ -103,7 +103,7 @@ use crate::review_ui;
 use crate::window::WindowState;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use lemma_agent::{AgentEvent, ConfigOpt, PermOption, StopReason, ToolStatus};
+use lemma_agent::{AgentEvent, ConfigOpt, PermOption, StopReason, ToolStatus, Usd};
 use lemma_config::AgentBackend;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -113,16 +113,7 @@ use std::time::{Duration, Instant};
 
 /// Session modes Lemma offers with Claude Code (risk §9.6: never `acceptEdits`, `auto` or
 /// `bypassPermissions`); other agents: [`super::bridge::acp_flavor`].
-pub const OFFERED_MODES: &[&str] = &["default", "plan"];
-/// Permission options that would switch the session to a mode Lemma does not offer.
-const HIDDEN_OPTIONS: &[&str] = &[
-    "exit-plan-bypass",
-    "exit-plan-auto",
-    "exit-plan-accept-edits",
-    "exit-plan-clear-auto",
-    "exit-plan-clear-bypass",
-    "exit-plan-clear-accept-edits",
-];
+pub use lemma_agent::OFFERED_MODES;
 /// Attachments (`@file`) larger than this are not sent.
 const MAX_ATTACHMENT: usize = 512 * 1024;
 /// Files offered after `@`.
@@ -246,6 +237,14 @@ pub struct ToolLink {
     pub hunk: u64,
     /// `main.tex:12`.
     pub label: String,
+    /// Lines added across the hunks changed by this call.
+    pub added: usize,
+    /// Lines removed across the hunks changed by this call.
+    pub removed: usize,
+    /// Additional hunks changed by this call beyond the primary one.
+    pub extra_hunks: usize,
+    /// Bounded inline diff preview lines: `('+' | '-' | ' ', text)`.
+    pub preview: Vec<(char, String)>,
 }
 
 /// What tells a hunk's change apart: where it is and how large it is on both sides.
@@ -302,7 +301,7 @@ pub fn install(state: &Rc<WindowState>) {
         tracing::warn!("agent panel: no controller");
         return;
     };
-    install_css();
+    crate::build_ui::install_css_once("agent-panel", CSS);
     let inner = Inner::new(state, &controller);
     let widget = PanelWidget::new(&inner);
     state.agent.slot.set_child(Some(&widget));
@@ -635,7 +634,6 @@ impl Panel {
         self.inner.install_cancel.borrow().is_some()
     }
 
-    /// The "Run `claude update`" hint while it is shown.
     /// The backend picker in the header (WP5.2).
     pub fn backend_picker(&self) -> gtk::DropDown {
         self.inner.backend_ui.picker.clone()
@@ -665,11 +663,10 @@ impl Panel {
         self.inner.backend_ui.switch_dialog.borrow().clone()
     }
 
-    /// The header's cost label (`None` while hidden): turn cost, with the session's in the
-    /// tooltip.
+    /// The cost label (`None` while hidden): turn cost, with the session's in the tooltip.
     pub fn cost(&self) -> Option<(String, String)> {
         let label = &self.inner.backend_ui.cost_label;
-        label.is_visible().then(|| {
+        label.get_visible().then(|| {
             (
                 label.text().to_string(),
                 label.tooltip_text().unwrap_or_default().to_string(),
@@ -677,7 +674,13 @@ impl Panel {
         })
     }
 
+    /// The "Run `claude update`" or login hint while it is shown.
     pub fn update_hint(&self) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let ctx = glib::MainContext::default();
+        while self.inner.login_hint_pending.get() && Instant::now() < deadline {
+            ctx.iteration(true);
+        }
         self.inner
             .hint
             .reveals_child()
@@ -768,7 +771,11 @@ impl TranscriptItem {
         self.imp().entry.borrow().clone()
     }
 
-    fn with_entry<R>(&self, f: impl FnOnce(&mut Entry) -> R) -> R {
+    fn with_entry<R>(&self, f: impl FnOnce(&Entry) -> R) -> R {
+        f(&self.imp().entry.borrow())
+    }
+
+    fn with_entry_mut<R>(&self, f: impl FnOnce(&mut Entry) -> R) -> R {
         f(&mut self.imp().entry.borrow_mut())
     }
 
@@ -990,6 +997,8 @@ enum RowView {
     /// The agent's reasoning: its text goes into the labels only while the expander is open.
     Thought {
         expander: gtk::Expander,
+        label: gtk::Label,
+        spinner: adw::Spinner,
         chunks: Chunks,
     },
     /// Rebuilt on every change (they change rarely).
@@ -1154,6 +1163,11 @@ fn table_cell(markup: &str, header: bool) -> gtk::Label {
         .xalign(0.0)
         .selectable(true)
         .build();
+    label.add_css_class(if header {
+        "lemma-md-table-head"
+    } else {
+        "lemma-md-table-cell"
+    });
     set_cell_markup(&label, markup, header);
     label
 }
@@ -1234,16 +1248,39 @@ impl TranscriptRow {
         };
         let entry = owner.imp().entry.borrow();
         match (&*entry, view.as_mut()) {
-            (Entry::Thought { text, done }, Some(RowView::Thought { expander, chunks })) => {
-                expander.set_label(Some(if *done { "Thought" } else { "Thinking…" }));
+            (
+                Entry::Thought { text, done },
+                Some(RowView::Thought {
+                    expander,
+                    label,
+                    spinner,
+                    chunks,
+                }),
+            ) => {
+                label.set_text(if *done { "Thought" } else { "Thinking…" });
+                spinner.set_visible(!*done);
                 if expander.is_expanded() {
                     chunks.set_text(text.trim());
                 }
             }
             (Entry::Thought { done, .. }, _) => {
                 let chunks = Chunks::new(thought_label);
-                let expander = gtk::Expander::builder()
+                let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let spinner = adw::Spinner::builder()
+                    .width_request(14)
+                    .height_request(14)
+                    .valign(gtk::Align::Center)
+                    .visible(!*done)
+                    .build();
+                let label = gtk::Label::builder()
                     .label(if *done { "Thought" } else { "Thinking…" })
+                    .xalign(0.0)
+                    .build();
+                label.add_css_class("dim-label");
+                header.append(&spinner);
+                header.append(&label);
+                let expander = gtk::Expander::builder()
+                    .label_widget(&header)
                     .child(&chunks.container)
                     .expanded(false)
                     .build();
@@ -1256,7 +1293,12 @@ impl TranscriptRow {
                     }
                 });
                 self.set_child(Some(&expander));
-                *view = Some(RowView::Thought { expander, chunks });
+                *view = Some(RowView::Thought {
+                    expander,
+                    label,
+                    spinner,
+                    chunks,
+                });
             }
             (entry, _) => {
                 let widget = build_row(entry, &panel);
@@ -1308,6 +1350,56 @@ fn code_label() -> gtk::Label {
     label
 }
 
+/// A label of a display math block's LaTeX source.
+fn math_label() -> gtk::Label {
+    let label = gtk::Label::builder()
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .hexpand(true)
+        .selectable(true)
+        .width_chars(CODE_MIN_CHARS)
+        .build();
+    label.add_css_class("monospace");
+    label.add_css_class("lemma-md-math-text");
+    label
+}
+
+/// A compact 1-click copy button that copies `source` to the clipboard with brief visual feedback.
+fn copy_button(source: Rc<RefCell<String>>, a11y_label: &str) -> gtk::Button {
+    let copy = gtk::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy")
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .build();
+    copy.add_css_class("flat");
+    copy.add_css_class("circular");
+    copy.add_css_class("lemma-md-copy");
+    copy.update_property(&[gtk::accessible::Property::Label(a11y_label)]);
+    let reset_gen = Rc::new(Cell::new(0u64));
+    copy.connect_clicked(move |button| {
+        button.clipboard().set_text(&source.borrow());
+        let generation = reset_gen.get().wrapping_add(1);
+        reset_gen.set(generation);
+        button.set_icon_name("object-select-symbolic");
+        button.set_tooltip_text(Some("Copied"));
+        button.add_css_class("success");
+        let weak = button.downgrade();
+        let reset_gen = reset_gen.clone();
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            if reset_gen.get() == generation
+                && let Some(button) = weak.upgrade()
+            {
+                button.set_icon_name("edit-copy-symbolic");
+                button.set_tooltip_text(Some("Copy"));
+                button.remove_css_class("success");
+            }
+        });
+    });
+    copy
+}
+
 /// Sets `markup` on `label`, or its plain text when it is not valid markup (a label would log a
 /// warning).
 fn set_markup(label: &gtk::Label, markup: &str) {
@@ -1318,16 +1410,37 @@ fn set_markup(label: &gtk::Label, markup: &str) {
     }
 }
 
+/// True when a Markdown markup block renders a heading (`<h1>`, `<h2>`, `<h3>`, …).
+fn is_heading_markup(markup: &str) -> bool {
+    markup.starts_with("<span weight=\"bold\"")
+}
+
 /// Updates `widget` (showing `old`) to show `new` in place; false when it cannot.
 fn update_block_widget(widget: &mut BlockWidget, old: &Block, new: &Block) -> bool {
     match (old, new) {
-        (Block::Markup(_), Block::Markup(m)) | (Block::Quote(_), Block::Quote(m)) => {
+        (Block::Markup(_), Block::Markup(m)) => {
+            set_markup(&widget.labels[0], m);
+            if is_heading_markup(m) {
+                widget.labels[0].add_css_class("lemma-md-heading");
+            } else {
+                widget.labels[0].remove_css_class("lemma-md-heading");
+            }
+            true
+        }
+        (Block::Quote(_), Block::Quote(m)) => {
             set_markup(&widget.labels[0], m);
             true
         }
         (Block::Code { .. }, Block::Code { lang, text }) => {
             widget.labels[0].set_text(lang.as_deref().unwrap_or(""));
             widget.labels[0].set_visible(lang.is_some());
+            if let Some((chunks, full)) = widget.code.as_mut() {
+                chunks.set_text(text);
+                full.replace(text.clone());
+            }
+            true
+        }
+        (Block::DisplayMath(_), Block::DisplayMath(text)) => {
             if let Some((chunks, full)) = widget.code.as_mut() {
                 chunks.set_text(text);
                 full.replace(text.clone());
@@ -1364,6 +1477,9 @@ fn block_widget(block: &Block, panel: &Weak<Inner>) -> BlockWidget {
     match block {
         Block::Markup(markup) => {
             let label = wrapped_label(markup, true);
+            if is_heading_markup(markup) {
+                label.add_css_class("lemma-md-heading");
+            }
             connect_links(&label, panel);
             BlockWidget {
                 root: label.clone().upcast(),
@@ -1417,31 +1533,17 @@ fn block_widget(block: &Block, panel: &Weak<Inner>) -> BlockWidget {
             let lang_label = gtk::Label::builder()
                 .label(lang.as_deref().unwrap_or(""))
                 .xalign(0.0)
-                .hexpand(true)
                 .visible(lang.is_some())
                 .build();
             lang_label.add_css_class("dim-label");
             lang_label.add_css_class("caption");
-            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            let copy = gtk::Button::builder()
-                .icon_name("edit-copy-symbolic")
-                .tooltip_text("Copy")
-                .valign(gtk::Align::Start)
-                .build();
-            copy.add_css_class("flat");
-            copy.add_css_class("circular");
-            copy.add_css_class("lemma-md-copy");
-            header.append(&lang_label);
-            header.append(&spacer);
-            header.append(&copy);
             let mut chunks = Chunks::new(code_label);
             chunks.set_text(text);
             let full = Rc::new(RefCell::new(text.clone()));
-            let source = full.clone();
-            copy.connect_clicked(move |button| {
-                button.clipboard().set_text(&source.borrow());
-            });
+            let copy = copy_button(full.clone(), "Copy code");
+            copy.set_hexpand(true);
+            header.append(&lang_label);
+            header.append(&copy);
             card.append(&header);
             card.append(&chunks.container);
             BlockWidget {
@@ -1451,11 +1553,35 @@ fn block_widget(block: &Block, panel: &Weak<Inner>) -> BlockWidget {
                 table: None,
             }
         }
+        Block::DisplayMath(text) => {
+            let card = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            card.add_css_class("lemma-md-math");
+            let mut chunks = Chunks::new(math_label);
+            chunks.container.set_hexpand(true);
+            chunks.set_text(text);
+            let full = Rc::new(RefCell::new(text.clone()));
+            let copy = copy_button(full.clone(), "Copy math");
+            card.append(&chunks.container);
+            card.append(&copy);
+            BlockWidget {
+                root: card.upcast(),
+                labels: Vec::new(),
+                code: Some((chunks, full)),
+                table: None,
+            }
+        }
         Block::Table { header, rows } => {
             let mut cells = Cells::new(panel);
             cells.set(header, rows);
+            let scroller = gtk::ScrolledWindow::builder()
+                .child(&cells.grid)
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .propagate_natural_height(true)
+                .build();
+            scroller.add_css_class("lemma-md-table-scroll");
             BlockWidget {
-                root: cells.grid.clone().upcast(),
+                root: scroller.upcast(),
                 labels: Vec::new(),
                 code: None,
                 table: Some(cells),
@@ -1798,10 +1924,11 @@ fn quiet_tool_row(card: &ToolCard) -> gtk::Widget {
         ToolStatus::Pending | ToolStatus::InProgress => {
             (adw::Spinner::new().upcast(), "Loading tools…")
         }
-        ToolStatus::Completed => (
-            gtk::Image::from_icon_name("object-select-symbolic").upcast(),
-            "Loaded tools",
-        ),
+        ToolStatus::Completed => {
+            let image = gtk::Image::from_icon_name("object-select-symbolic");
+            image.add_css_class("success");
+            (image.upcast(), "Loaded tools")
+        }
         ToolStatus::Failed => (
             gtk::Image::from_icon_name("window-close-symbolic").upcast(),
             "Could not load tools",
@@ -1831,6 +1958,7 @@ fn tool_row(card: &ToolCard, panel: &Weak<Inner>) -> gtk::Widget {
         .build();
     text.append(&title);
     if let Some(link) = &card.link {
+        let sub_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let sub = gtk::Label::builder()
             .label(link.label.as_str())
             .xalign(0.0)
@@ -1838,12 +1966,54 @@ fn tool_row(card: &ToolCard, panel: &Weak<Inner>) -> gtk::Widget {
             .build();
         sub.add_css_class("caption");
         sub.add_css_class("lemma-tool-link");
-        text.append(&sub);
+        sub_row.append(&sub);
+        if link.added > 0 {
+            let added = gtk::Label::builder()
+                .label(format!("+{}", link.added))
+                .xalign(0.0)
+                .build();
+            added.add_css_class("caption");
+            added.add_css_class("numeric");
+            added.add_css_class("success");
+            sub_row.append(&added);
+        }
+        if link.removed > 0 {
+            let removed = gtk::Label::builder()
+                .label(format!("−{}", link.removed))
+                .xalign(0.0)
+                .build();
+            removed.add_css_class("caption");
+            removed.add_css_class("numeric");
+            removed.add_css_class("error");
+            sub_row.append(&removed);
+        }
+        if link.extra_hunks > 0 {
+            let extra = gtk::Label::builder()
+                .label(format!(
+                    "(+{} {})",
+                    link.extra_hunks,
+                    if link.extra_hunks == 1 {
+                        "hunk"
+                    } else {
+                        "hunks"
+                    }
+                ))
+                .xalign(0.0)
+                .build();
+            extra.add_css_class("caption");
+            extra.add_css_class("dim-label");
+            sub_row.append(&extra);
+        }
+        text.append(&sub_row);
     }
     row.append(&text);
     let status: gtk::Widget = match card.status {
         ToolStatus::Pending | ToolStatus::InProgress => adw::Spinner::new().upcast(),
-        ToolStatus::Completed => gtk::Image::from_icon_name("object-select-symbolic").upcast(),
+        ToolStatus::Completed => {
+            let image = gtk::Image::from_icon_name("object-select-symbolic");
+            image.add_css_class("success");
+            image.upcast()
+        }
         ToolStatus::Failed => {
             let image = gtk::Image::from_icon_name("window-close-symbolic");
             image.add_css_class("error");
@@ -1864,20 +2034,94 @@ fn tool_row(card: &ToolCard, panel: &Weak<Inner>) -> gtk::Widget {
         row.set_widget_name(&format!("tool-{}", card.id));
         return row.upcast();
     }
+    let chevron = gtk::Image::from_icon_name("go-next-symbolic");
+    chevron.add_css_class("dim-label");
+    row.append(&chevron);
     let button = gtk::Button::builder().child(&row).build();
     button.add_css_class("flat");
-    button.add_css_class("lemma-tool-card");
-    button.set_widget_name(&format!("tool-{}", card.id));
     button.set_tooltip_text(Some(&match &card.link {
         Some(link) => format!("Show the change in {}", link.label),
         None => "Show the build's problems".to_owned(),
     }));
-    let (panel, id) = (panel.clone(), card.id.clone());
+    let (panel_cb, id) = (panel.clone(), card.id.clone());
     button.connect_clicked(move |_| {
-        if let Some(inner) = panel.upgrade() {
+        if let Some(inner) = panel_cb.upgrade() {
             inner.activate_tool(&id);
         }
     });
+    if let Some(link) = &card.link
+        && !link.preview.is_empty()
+    {
+        button.set_hexpand(true);
+        button.add_css_class("lemma-tool-main");
+        let toggle = gtk::ToggleButton::builder()
+            .icon_name("pan-end-symbolic")
+            .tooltip_text("Show diff preview")
+            .valign(gtk::Align::Center)
+            .build();
+        toggle.add_css_class("flat");
+        toggle.add_css_class("circular");
+        toggle.add_css_class("lemma-tool-diff-toggle");
+        toggle.update_property(&[gtk::accessible::Property::Label("Toggle diff preview")]);
+        let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        top_row.append(&button);
+        top_row.append(&toggle);
+        let revealer = gtk::Revealer::builder()
+            .reveal_child(false)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .build();
+        let preview = link.preview.clone();
+        let revealer_cb = revealer.clone();
+        toggle.connect_toggled(move |btn| {
+            let open = btn.is_active();
+            btn.set_icon_name(if open {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            });
+            btn.set_tooltip_text(Some(if open {
+                "Hide diff preview"
+            } else {
+                "Show diff preview"
+            }));
+            if open && revealer_cb.child().is_none() {
+                let diff_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                diff_box.add_css_class("lemma-tool-diff-preview");
+                for (sign, line) in &preview {
+                    let text = if *sign == ' ' {
+                        line.clone()
+                    } else {
+                        format!("{sign} {line}")
+                    };
+                    let lbl = gtk::Label::builder()
+                        .label(text)
+                        .xalign(0.0)
+                        .ellipsize(pango::EllipsizeMode::End)
+                        .selectable(true)
+                        .build();
+                    lbl.add_css_class("monospace");
+                    match sign {
+                        '+' => lbl.add_css_class("lemma-diff-add"),
+                        '-' => lbl.add_css_class("lemma-diff-del"),
+                        _ => lbl.add_css_class("dim-label"),
+                    }
+                    diff_box.append(&lbl);
+                }
+                revealer_cb.set_child(Some(&diff_box));
+            }
+            revealer_cb.set_reveal_child(open);
+        });
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        container.add_css_class("lemma-tool-card");
+        container.add_css_class("lemma-tool-card-clickable");
+        container.set_widget_name(&format!("tool-{}", card.id));
+        container.append(&top_row);
+        container.append(&revealer);
+        return container.upcast();
+    }
+    button.add_css_class("lemma-tool-card");
+    button.add_css_class("lemma-tool-card-clickable");
+    button.set_widget_name(&format!("tool-{}", card.id));
     button.upcast()
 }
 
@@ -1888,23 +2132,50 @@ fn permission_row(card: &PermissionCard, panel: &Weak<Inner>) -> gtk::Widget {
         .accessible_role(gtk::AccessibleRole::Group)
         .build();
     root.add_css_class("lemma-permission");
-    let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    head.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    let eyebrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    icon.add_css_class("warning");
+    let eyebrow_label = gtk::Label::builder()
+        .label("Approval Required")
+        .xalign(0.0)
+        .build();
+    eyebrow_label.add_css_class("caption-heading");
+    eyebrow_label.add_css_class("warning");
+    eyebrow.append(&icon);
+    eyebrow.append(&eyebrow_label);
+    root.append(&eyebrow);
     let title = wrapped_label(&card.title, false);
     title.add_css_class("heading");
-    head.append(&title);
-    root.append(&head);
+    root.append(&title);
     match &card.answer {
         PermissionAnswer::Pending => {
             // The card itself takes the focus that moves to it (never one of its buttons, which
             // Space or Enter would press): only y, Y and n answer it.
+            let keys = permission_keys(&card.options);
+            let key_hints: Vec<&str> = keys
+                .iter()
+                .filter_map(|(k, _)| match k {
+                    'y' => Some("y to allow once"),
+                    'Y' => Some("Shift+Y to always allow"),
+                    'n' => Some("n to reject"),
+                    _ => None,
+                })
+                .collect();
+            let a11y_label = if key_hints.is_empty() {
+                format!(
+                    "Permission request: {}.",
+                    markdown::without_nul(&card.title)
+                )
+            } else {
+                format!(
+                    "Permission request: {}. Press {}.",
+                    markdown::without_nul(&card.title),
+                    key_hints.join(", ")
+                )
+            };
             root.set_focusable(true);
             root.set_widget_name(&format!("permission-{}", card.request));
-            root.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Permission request: {}. Press y to allow once, Shift+Y to always allow, n to \
-                 reject.",
-                markdown::without_nul(&card.title)
-            ))]);
+            root.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
             let buttons = gtk::FlowBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
                 .column_spacing(6)
@@ -1912,7 +2183,6 @@ fn permission_row(card: &PermissionCard, panel: &Weak<Inner>) -> gtk::Widget {
                 .max_children_per_line(4)
                 .homogeneous(false)
                 .build();
-            let keys = permission_keys(&card.options);
             let primary_allow = card
                 .options
                 .iter()
@@ -1941,7 +2211,10 @@ fn permission_row(card: &PermissionCard, panel: &Weak<Inner>) -> gtk::Widget {
                         inner.answer_permission(request, Some(id.clone()));
                     }
                 });
-                buttons.append(&button);
+                let child = gtk::FlowBoxChild::new();
+                child.set_focusable(false);
+                child.set_child(Some(&button));
+                buttons.append(&child);
             }
             root.append(&buttons);
         }
@@ -1985,7 +2258,7 @@ pub fn permission_keys(options: &[PermOption]) -> Vec<(char, String)> {
 pub fn offered_options(options: &[PermOption]) -> Vec<PermOption> {
     options
         .iter()
-        .filter(|o| !HIDDEN_OPTIONS.contains(&o.id.as_str()) && !o.id.contains("bypass"))
+        .filter(|o| !lemma_agent::is_elevating_option(&o.id))
         .cloned()
         .collect()
 }
@@ -2005,6 +2278,7 @@ struct Setup {
     start: gtk::Button,
     log_expander: gtk::Expander,
     log: gtk::TextView,
+    log_end_mark: gtk::TextMark,
 }
 
 /// One suggestion under the transcript.
@@ -2030,11 +2304,17 @@ pub(crate) struct Inner {
     content: gtk::Box,
     actions: gio::SimpleActionGroup,
     // header
+    running_spinner: adw::Spinner,
     status: gtk::Label,
-    pickers: gtk::Box,
+    pickers: adw::WrapBox,
     mode_picker: gtk::DropDown,
     model_picker: gtk::DropDown,
     effort_picker: gtk::DropDown,
+    usage_button: gtk::MenuButton,
+    usage_context_box: gtk::Box,
+    usage_detail_label: gtk::Label,
+    usage_bar: gtk::ProgressBar,
+    usage_cost_badge: gtk::Label,
     ring: gtk::DrawingArea,
     ring_label: gtk::Label,
     stop_button: gtk::Button,
@@ -2044,12 +2324,16 @@ pub(crate) struct Inner {
     backend_ui: BackendUi,
     // transcript
     stack: gtk::Stack,
+    empty_page: adw::StatusPage,
     /// One `TranscriptItem` per entry.
     store: gio::ListStore,
     /// The list view's model: one `RowItem` per row (see "the transcript model").
     rows: gio::ListStore,
     list: gtk::ListView,
     scroller: gtk::ScrolledWindow,
+    jump_latest: gtk::Button,
+    streaming_strip: gtk::Revealer,
+    streaming_label: gtk::Label,
     // prompt area
     suggest_revealer: gtk::Revealer,
     suggest_list: gtk::ListBox,
@@ -2058,6 +2342,7 @@ pub(crate) struct Inner {
     attach_box: gtk::FlowBox,
     prompt: gtk::TextView,
     placeholder: gtk::Label,
+    action_stack: gtk::Stack,
     send_button: gtk::Button,
     attach_button: gtk::Button,
     quick_menu: gio::Menu,
@@ -2084,7 +2369,6 @@ pub(crate) struct Inner {
     /// ([`TRANSCRIPT_MAX_TURNS`]).
     trim_note: RefCell<Option<TranscriptItem>>,
     trimmed: Cell<usize>,
-    turn: Cell<u32>,
     /// Every hunk at the last edit tool's reply (or the turn's start), with its shape.
     known_hunks: RefCell<HashMap<(PathBuf, u64), HunkShape>>,
     /// The hunks the edit tools changed, one per answered `edit`/`write` call in reply order
@@ -2138,6 +2422,8 @@ pub(crate) struct Inner {
     /// The header is refreshed until a prompt being prepared is sent or dropped.
     header_poll: Cell<bool>,
     hint_dismissed: Cell<bool>,
+    login_hint_gen: Cell<u64>,
+    login_hint_pending: Cell<bool>,
     install_cancel: RefCell<Option<gio::Cancellable>>,
     command_hook: RefCell<Option<Box<CommandHook>>>,
     signal_ids: RefCell<Vec<super::SignalId>>,
@@ -2146,6 +2432,12 @@ pub(crate) struct Inner {
 impl Inner {
     fn new(state: &Rc<WindowState>, controller: &Rc<AgentController>) -> Rc<Self> {
         // ----- header -----
+        let running_spinner = adw::Spinner::builder()
+            .width_request(14)
+            .height_request(14)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         let status = gtk::Label::builder()
             .xalign(0.0)
             .hexpand(true)
@@ -2164,14 +2456,57 @@ impl Inner {
         ring_label.add_css_class("caption");
         ring_label.add_css_class("dim-label");
         ring_label.add_css_class("numeric");
-        let stop_button = gtk::Button::builder()
-            .icon_name("media-playback-stop-symbolic")
-            .tooltip_text("Stop (Ctrl+Shift+Backspace)")
-            .action_name("win.agent-stop")
+        let usage_cost_badge = gtk::Label::builder().visible(false).build();
+        usage_cost_badge.add_css_class("caption");
+        usage_cost_badge.add_css_class("dim-label");
+        usage_cost_badge.add_css_class("numeric");
+        let backend_ui = build_backend_ui();
+
+        let usage_btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        usage_btn_box.set_valign(gtk::Align::Center);
+        usage_btn_box.append(&ring);
+        usage_btn_box.append(&ring_label);
+        usage_btn_box.append(&usage_cost_badge);
+
+        let usage_heading = gtk::Label::builder()
+            .label("Context Usage")
+            .xalign(0.0)
+            .build();
+        usage_heading.add_css_class("caption-heading");
+        usage_heading.add_css_class("dim-label");
+        let usage_detail_label = gtk::Label::builder().xalign(0.0).build();
+        usage_detail_label.add_css_class("numeric");
+        let usage_bar = gtk::ProgressBar::new();
+        let usage_context_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        usage_context_box.append(&usage_heading);
+        usage_context_box.append(&usage_detail_label);
+        usage_context_box.append(&usage_bar);
+        usage_context_box.set_visible(false);
+
+        let usage_popover_content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(8)
+            .margin_end(8)
+            .width_request(230)
+            .build();
+        usage_popover_content.append(&usage_context_box);
+        usage_popover_content.append(&backend_ui.cost_box);
+        let usage_popover = gtk::Popover::builder()
+            .child(&usage_popover_content)
+            .build();
+        let usage_button = gtk::MenuButton::builder()
+            .child(&usage_btn_box)
+            .popover(&usage_popover)
+            .valign(gtk::Align::Center)
             .visible(false)
             .build();
-        stop_button.add_css_class("flat");
-        stop_button.add_css_class("destructive-action");
+        usage_button.add_css_class("flat");
+        usage_button.add_css_class("lemma-agent-usage-btn");
+        usage_button.update_property(&[gtk::accessible::Property::Label("Context usage and cost")]);
+
         let menu = gio::Menu::new();
         let quick_menu = gio::Menu::new();
         menu.append_submenu(Some("_Quick Actions"), &quick_menu);
@@ -2189,27 +2524,30 @@ impl Inner {
             .menu_model(&menu)
             .build();
         menu_button.add_css_class("flat");
-        let backend_ui = build_backend_ui();
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        menu_button.update_property(&[gtk::accessible::Property::Label("Agent menu")]);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        top.append(&running_spinner);
         top.append(&status);
         top.append(&backend_ui.picker);
-        top.append(&backend_ui.cost_label);
-        top.append(&ring_label);
-        top.append(&ring);
-        top.append(&stop_button);
+        top.append(&usage_button);
         top.append(&menu_button);
 
-        let picker = |tooltip: &str| {
+        let picker = |tooltip: &str, max_chars: i32, a11y: &str| {
             let dd = gtk::DropDown::from_strings(&[]);
             dd.set_tooltip_text(Some(tooltip));
             dd.add_css_class("flat");
             dd.set_visible(false);
+            configure_picker(&dd, max_chars, a11y);
             dd
         };
-        let mode_picker = picker("Mode");
-        let model_picker = picker("Model");
-        let effort_picker = picker("Effort");
-        let pickers = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let mode_picker = picker("Mode", 14, "Agent mode");
+        let model_picker = picker("Model", 16, "Agent model");
+        let effort_picker = picker("Effort", 12, "Reasoning effort");
+        let pickers = adw::WrapBox::builder()
+            .child_spacing(4)
+            .line_spacing(2)
+            .wrap_policy(adw::WrapPolicy::Minimum)
+            .build();
         pickers.append(&mode_picker);
         pickers.append(&model_picker);
         pickers.append(&effort_picker);
@@ -2235,6 +2573,7 @@ impl Inner {
             .build();
         hint_close.add_css_class("flat");
         hint_close.add_css_class("circular");
+        hint_close.update_property(&[gtk::accessible::Property::Label("Dismiss hint")]);
         let hint_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         hint_box.add_css_class("lemma-agent-hint");
         hint_box.append(&gtk::Image::from_icon_name(
@@ -2262,7 +2601,60 @@ impl Inner {
         let scroller = gtk::ScrolledWindow::builder()
             .child(&list)
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(0)
             .vexpand(true)
+            .build();
+        let starters_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        starters_list.add_css_class("boxed-list");
+        starters_list.add_css_class("lemma-agent-starters");
+        let mut starter_rows: Vec<(adw::ActionRow, &'static str)> = Vec::new();
+        for (title, subtitle, icon, prompt_text) in [
+            (
+                "Proofread active section",
+                "Tighten prose and fix typos",
+                "document-edit-symbolic",
+                "Proofread the active section, tightening the prose and fixing any typos while \
+                 preserving mathematical notation.",
+            ),
+            (
+                "Fix build errors",
+                "Inspect diagnostics and resolve issues",
+                "dialog-warning-symbolic",
+                "Inspect the current build diagnostics and fix the LaTeX errors.",
+            ),
+            (
+                "Check notation & labels",
+                "Verify cross-references and symbols",
+                "edit-find-symbolic",
+                "Check notation consistency, undefined references, and unused labels across the \
+                 document.",
+            ),
+            (
+                "Check proof for gaps",
+                "Verify hypotheses, logic, and edge cases",
+                "object-select-symbolic",
+                "Check the active proof for logical gaps, missing hypotheses, or edge cases, and \
+                 suggest concrete fixes.",
+            ),
+        ] {
+            let row = adw::ActionRow::builder()
+                .title(title)
+                .subtitle(subtitle)
+                .activatable(true)
+                .use_markup(false)
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name(icon));
+            let chevron = gtk::Image::from_icon_name("go-next-symbolic");
+            chevron.add_css_class("dim-label");
+            row.add_suffix(&chevron);
+            starters_list.append(&row);
+            starter_rows.push((row, prompt_text));
+        }
+        let starters_clamp = adw::Clamp::builder()
+            .maximum_size(340)
+            .child(&starters_list)
             .build();
         let empty = adw::StatusPage::builder()
             .icon_name("chat-message-new-symbolic")
@@ -2272,17 +2664,65 @@ impl Inner {
                  Type / for commands and @ to mention a file. Drop or paste images and \
                  files to attach them.",
             )
+            .child(&starters_clamp)
+            .vexpand(true)
             .build();
         empty.add_css_class("compact");
-        empty.add_css_class("dim-label");
-        let stack = gtk::Stack::builder().vexpand(true).build();
-        stack.add_named(&empty, Some("empty"));
-        stack.add_named(&scroller, Some("transcript"));
+        let empty_scroller = gtk::ScrolledWindow::builder()
+            .child(&empty)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build();
+        let jump_latest = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text("Jump to latest")
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .margin_end(12)
+            .margin_bottom(12)
+            .visible(false)
+            .build();
+        jump_latest.add_css_class("circular");
+        jump_latest.add_css_class("osd");
+        jump_latest.add_css_class("lemma-agent-jump-latest");
+        jump_latest.update_property(&[gtk::accessible::Property::Label("Jump to latest")]);
+        let transcript_overlay = gtk::Overlay::builder().child(&scroller).build();
+        transcript_overlay.add_overlay(&jump_latest);
+        let stack = gtk::Stack::builder()
+            .vexpand(true)
+            .vhomogeneous(false)
+            .hhomogeneous(false)
+            .build();
+        stack.add_named(&empty_scroller, Some("empty"));
+        stack.add_named(&transcript_overlay, Some("transcript"));
         stack.set_visible_child_name("empty");
+
+        let streaming_spinner = adw::Spinner::builder()
+            .width_request(14)
+            .height_request(14)
+            .valign(gtk::Align::Center)
+            .build();
+        let streaming_label = gtk::Label::builder()
+            .label("Thinking…")
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        streaming_label.add_css_class("caption");
+        streaming_label.add_css_class("dim-label");
+        let streaming_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        streaming_box.add_css_class("lemma-agent-streaming");
+        streaming_box.append(&streaming_spinner);
+        streaming_box.append(&streaming_label);
+        let streaming_strip = gtk::Revealer::builder()
+            .child(&streaming_box)
+            .reveal_child(false)
+            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .build();
 
         // ----- prompt area -----
         let suggest_list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
+            .margin_bottom(6)
             .build();
         suggest_list.add_css_class("lemma-agent-suggest");
         suggest_list.add_css_class("boxed-list");
@@ -2298,6 +2738,7 @@ impl Inner {
         let chip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         chip.add_css_class("lemma-agent-chip");
         chip.set_halign(gtk::Align::Start);
+        chip.set_margin_bottom(4);
         chip.append(&gtk::Image::from_icon_name("edit-select-symbolic"));
         chip.append(&chip_label);
         chip.set_tooltip_text(Some(
@@ -2312,6 +2753,7 @@ impl Inner {
             .min_children_per_line(1)
             .max_children_per_line(MAX_ATTACHMENTS as u32)
             .homogeneous(false)
+            .margin_bottom(4)
             .visible(false)
             .build();
         attach_box.add_css_class("lemma-agent-attachments");
@@ -2320,8 +2762,8 @@ impl Inner {
             .accepts_tab(false)
             .top_margin(4)
             .bottom_margin(4)
-            .left_margin(4)
-            .right_margin(4)
+            .left_margin(6)
+            .right_margin(6)
             .build();
         prompt.add_css_class("lemma-agent-prompt-text");
         // The visible placeholder is a separate label a screen reader does not connect.
@@ -2333,7 +2775,7 @@ impl Inner {
             .label("Ask Claude…")
             .xalign(0.0)
             .yalign(0.0)
-            .margin_start(6)
+            .margin_start(8)
             .margin_top(4)
             .can_target(false)
             .build();
@@ -2342,8 +2784,8 @@ impl Inner {
             .child(&prompt)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .max_content_height(200)
-            .min_content_height(40)
+            .max_content_height(160)
+            .min_content_height(36)
             .hexpand(true)
             .build();
         let prompt_overlay = gtk::Overlay::builder().child(&prompt_scroller).build();
@@ -2357,27 +2799,59 @@ impl Inner {
             .build();
         send_button.add_css_class("circular");
         send_button.add_css_class("suggested-action");
+        send_button.update_property(&[gtk::accessible::Property::Label("Send message")]);
+        let stop_button = gtk::Button::builder()
+            .icon_name("media-playback-stop-symbolic")
+            .tooltip_text("Stop (Ctrl+Shift+Backspace)")
+            .action_name("win.agent-stop")
+            .valign(gtk::Align::End)
+            .visible(false)
+            .build();
+        stop_button.add_css_class("circular");
+        stop_button.add_css_class("destructive-action");
+        stop_button.update_property(&[gtk::accessible::Property::Label("Stop agent")]);
+        let action_stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(120)
+            .valign(gtk::Align::End)
+            .build();
+        action_stack.add_named(&send_button, Some("send"));
+        action_stack.add_named(&stop_button, Some("stop"));
+        action_stack.set_visible_child_name("send");
         let prompt_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         prompt_row.append(&prompt_overlay);
-        prompt_row.append(&send_button);
+        prompt_row.append(&action_stack);
         let quick_button = gtk::MenuButton::builder()
             .label("Quick Actions")
             .menu_model(&quick_menu)
             .always_show_arrow(true)
+            .valign(gtk::Align::Center)
             .build();
         quick_button.add_css_class("flat");
         quick_button.add_css_class("caption");
         let attach_button = gtk::Button::builder()
             .icon_name("mail-attachment-symbolic")
             .tooltip_text("Attach Images or Files (or drop or paste them here)")
+            .valign(gtk::Align::Center)
             .build();
         attach_button.add_css_class("flat");
         attach_button
             .update_property(&[gtk::accessible::Property::Label("Attach images or files")]);
-        let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let key_hint = gtk::Label::builder()
+            .label("Enter · / · @")
+            .hexpand(true)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Center)
+            .build();
+        key_hint.add_css_class("caption");
+        key_hint.add_css_class("dim-label");
+        let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bottom.add_css_class("lemma-agent-composer-bar");
+        bottom.set_margin_top(4);
         bottom.append(&attach_button);
         bottom.append(&quick_button);
-        let prompt_area = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        bottom.append(&key_hint);
+        let prompt_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
         prompt_area.add_css_class("lemma-agent-prompt-area");
         prompt_area.append(&suggest_revealer);
         prompt_area.append(&chip);
@@ -2386,11 +2860,13 @@ impl Inner {
         prompt_area.append(&bottom);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_vexpand(true);
         content.add_css_class("lemma-agent-content");
         content.append(&header);
         content.append(&setup.revealer);
         content.append(&hint);
         content.append(&stack);
+        content.append(&streaming_strip);
         content.append(&prompt_area);
 
         let inner = Rc::new(Self {
@@ -2399,11 +2875,17 @@ impl Inner {
             root: glib::WeakRef::new(),
             content,
             actions: gio::SimpleActionGroup::new(),
+            running_spinner,
             status,
             pickers,
             mode_picker,
             model_picker,
             effort_picker,
+            usage_button,
+            usage_context_box,
+            usage_detail_label,
+            usage_bar,
+            usage_cost_badge,
             ring,
             ring_label,
             stop_button,
@@ -2412,10 +2894,14 @@ impl Inner {
             hint_label,
             backend_ui,
             stack,
+            empty_page: empty,
             store,
             rows,
             list,
             scroller,
+            jump_latest,
+            streaming_strip,
+            streaming_label,
             suggest_revealer,
             suggest_list,
             chip,
@@ -2423,6 +2909,7 @@ impl Inner {
             attach_box,
             prompt,
             placeholder,
+            action_stack,
             send_button,
             attach_button,
             quick_menu,
@@ -2443,7 +2930,6 @@ impl Inner {
             summary: RefCell::new(None),
             trim_note: RefCell::new(None),
             trimmed: Cell::new(0),
-            turn: Cell::new(0),
             known_hunks: RefCell::new(HashMap::new()),
             edit_links: RefCell::new(VecDeque::new()),
             tool_done_id: Cell::new(None),
@@ -2471,6 +2957,8 @@ impl Inner {
             session_up: Cell::new(false),
             header_poll: Cell::new(false),
             hint_dismissed: Cell::new(false),
+            login_hint_gen: Cell::new(0),
+            login_hint_pending: Cell::new(false),
             install_cancel: RefCell::new(None),
             command_hook: RefCell::new(None),
             signal_ids: RefCell::new(Vec::new()),
@@ -2506,6 +2994,17 @@ impl Inner {
             }
         });
 
+        for (row, prompt_text) in starter_rows {
+            let weak = Rc::downgrade(&inner);
+            row.connect_activated(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    let buffer = inner.prompt.buffer();
+                    buffer.set_text(prompt_text);
+                    buffer.place_cursor(&buffer.end_iter());
+                    inner.prompt.grab_focus();
+                }
+            });
+        }
         let weak = Rc::downgrade(&inner);
         inner.ring.set_draw_func(move |area, cr, w, h| {
             if let Some(inner) = weak.upgrade() {
@@ -2636,14 +3135,24 @@ impl Inner {
                 inner
                     .stick
                     .set(adj.value() + adj.page_size() >= adj.upper() - 32.0);
+                inner.refresh_jump_latest();
             }
         });
         let weak = Rc::downgrade(self);
         adj.connect_upper_notify(move |_| {
-            if let Some(inner) = weak.upgrade()
-                && inner.stick.get()
-            {
+            if let Some(inner) = weak.upgrade() {
+                if inner.stick.get() {
+                    inner.scroll_to_end();
+                }
+                inner.refresh_jump_latest();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.jump_latest.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.stick.set(true);
                 inner.scroll_to_end();
+                inner.refresh_jump_latest();
             }
         });
         // The prompt box.
@@ -2736,20 +3245,6 @@ impl Inner {
         self.setup.install.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.run_install();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.setup.retry.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.user_stopped.set(false);
-                inner.start();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.setup.start.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.user_stopped.set(false);
-                inner.start();
             }
         });
         let weak = Rc::downgrade(self);
@@ -2945,8 +3440,9 @@ impl Inner {
                 .borrow()
                 .iter()
                 .filter(|item| {
-                    matches!(item.entry(), Entry::Permission(card)
-                        if card.answer == PermissionAnswer::Pending)
+                    item.with_entry(|e| {
+                        matches!(e, Entry::Permission(card) if card.answer == PermissionAnswer::Pending)
+                    })
                 })
                 .cloned()
                 .collect()
@@ -2972,6 +3468,7 @@ impl Inner {
         self.trim_note.replace(None);
         self.trimmed.set(0);
         self.stick.set(true);
+        self.refresh_jump_latest();
         for item in keep {
             self.append_item(&item);
             self.permissions.borrow_mut().push(item);
@@ -2991,10 +3488,12 @@ impl Inner {
 
     fn reset_usage(&self) {
         self.usage.set(None);
-        self.refresh_ring();
-        self.backend_ui.turn_cost.set(0);
-        self.backend_ui.session_cost.set(0);
+        self.backend_ui.turn_cost.set(Usd::default());
+        self.backend_ui.session_cost.set(Usd::default());
         self.backend_ui.cost_label.set_visible(false);
+        self.backend_ui.cost_box.set_visible(false);
+        self.usage_cost_badge.set_visible(false);
+        self.refresh_ring();
     }
 
     fn on_state(self: &Rc<Self>, state: &AgentState) {
@@ -3058,8 +3557,16 @@ impl Inner {
             .set_tooltip_text((!name.is_empty()).then_some(name.as_str()));
         let running = matches!(state, AgentState::Running { .. });
         let busy = self.controller().is_some_and(|c| is_busy(&c));
+        self.running_spinner.set_visible(running);
+        if !busy {
+            self.streaming_label.set_text("Thinking…");
+        }
+        self.streaming_strip.set_reveal_child(busy);
         // Stop also cancels a prompt that waits for the agent to start.
         self.stop_button.set_visible(busy);
+        self.send_button.set_visible(!busy);
+        self.action_stack
+            .set_visible_child_name(if busy { "stop" } else { "send" });
         self.refresh_send();
         // A choice needs a session to go to.
         self.pickers.set_sensitive(matches!(
@@ -3324,9 +3831,10 @@ impl Inner {
             buffer.delete(&mut buffer.start_iter(), &mut cut);
         }
         let end = buffer.end_iter();
-        let mark = buffer.create_mark(None, &end, false);
-        self.setup.log.scroll_mark_onscreen(&mark);
-        buffer.delete_mark(&mark);
+        buffer.move_mark(&self.setup.log_end_mark, &end);
+        self.setup
+            .log
+            .scroll_mark_onscreen(&self.setup.log_end_mark);
     }
 
     // ----- events -----
@@ -3424,7 +3932,9 @@ impl Inner {
                     .store
                     .item(self.store.n_items().saturating_sub(1))
                     .and_downcast::<TranscriptItem>()
-                    .is_some_and(|last| last.entry() == Entry::Error(message.clone()));
+                    .is_some_and(|last| {
+                        last.with_entry(|e| matches!(e, Entry::Error(m) if *m == message))
+                    });
                 if !start_failure && !repeated {
                     self.push(Entry::Error(message));
                 }
@@ -3444,7 +3954,7 @@ impl Inner {
                 self.usage.set(Some((*used, *size)));
                 self.refresh_ring();
             }
-            AgentEvent::Cost { usd_estimate, .. } => self.add_cost(usd_estimate.0),
+            AgentEvent::Cost { usd_estimate, .. } => self.add_cost(*usd_estimate),
             AgentEvent::Notice(text) => {
                 self.push(Entry::Notice(markdown::without_nul(text).into_owned()));
             }
@@ -3455,8 +3965,8 @@ impl Inner {
         self.trim_transcript();
         self.pending_prompt.replace(None);
         self.pending_attachments.replace(Vec::new());
-        self.backend_ui.turn_cost.set(0);
-        self.turn.set(prompt.turn);
+        self.backend_ui.turn_cost.set(Usd::default());
+        self.streaming_label.set_text("Thinking…");
         self.known_hunks.replace(self.hunk_shapes());
         self.edit_links.borrow_mut().clear();
         self.linked.borrow_mut().clear();
@@ -3509,7 +4019,7 @@ impl Inner {
                     previews.extend(attach::thumbnail(data).await);
                 }
                 if let Some(item) = item.upgrade() {
-                    item.with_entry(|e| {
+                    item.with_entry_mut(|e| {
                         if let Entry::User { images, .. } = e {
                             *images = previews;
                         }
@@ -3656,7 +4166,7 @@ impl Inner {
         };
         match note {
             Some(note) if skip == 1 => {
-                note.with_entry(|e| *e = Entry::Notice(text));
+                note.with_entry_mut(|e| *e = Entry::Notice(text));
                 note.notify_changed();
             }
             _ => {
@@ -3677,7 +4187,7 @@ impl Inner {
         let item = TranscriptItem::new(entry);
         // A new item ends a streaming message or thought.
         if let Some(stream) = self.stream.take() {
-            let finished = stream.with_entry(|e| match e {
+            let finished = stream.with_entry_mut(|e| match e {
                 Entry::Thought { done, .. } => {
                     *done = true;
                     true
@@ -3805,9 +4315,11 @@ impl Inner {
     }
 
     fn append_stream(&self, text: &str, thought: bool) {
+        self.streaming_label
+            .set_text(if thought { "Thinking…" } else { "Working…" });
         let current = self.stream.borrow().clone();
         if let Some(item) = current {
-            let appended = item.with_entry(|e| match e {
+            let appended = item.with_entry_mut(|e| match e {
                 Entry::Agent { text: t } if !thought => {
                     t.push_str(text);
                     true
@@ -3896,7 +4408,7 @@ impl Inner {
             return;
         };
         let (files, hunks) = review_ui::summary(&state.workspace);
-        let changed = item.with_entry(|e| match e {
+        let changed = item.with_entry_mut(|e| match e {
             Entry::Summary { files: f, hunks: h } if (*f, *h) != (files, hunks) => {
                 (*f, *h) = (files, hunks);
                 true
@@ -3918,6 +4430,14 @@ impl Inner {
         let adj = self.scroller.vadjustment();
         adj.set_value(adj.upper() - adj.page_size());
         self.scrolling.set(false);
+        self.refresh_jump_latest();
+    }
+
+    fn refresh_jump_latest(&self) {
+        let adj = self.scroller.vadjustment();
+        let scrollable = adj.upper() > adj.page_size() + 32.0;
+        self.jump_latest
+            .set_visible(!self.stick.get() && self.rows.n_items() > 0 && scrollable);
     }
 
     // ----- tools -----
@@ -3972,37 +4492,97 @@ impl Inner {
                 .map(|((path, id), shape)| (path, shape.line, *id))
                 .collect();
             // The named file's hunks first, then by position.
-            changed.sort_by_key(|(path, line, id)| {
-                (
-                    target.as_deref() != Some(path.as_path()),
-                    (*path).clone(),
-                    *line,
-                    *id,
-                )
+            changed.sort_by(|(p1, l1, i1), (p2, l2, i2)| {
+                (target.as_deref() != Some(p1.as_path()))
+                    .cmp(&(target.as_deref() != Some(p2.as_path())))
+                    .then_with(|| p1.cmp(p2))
+                    .then_with(|| l1.cmp(l2))
+                    .then_with(|| i1.cmp(i2))
             });
             changed
                 .first()
-                .and_then(|(path, line, id)| self.tool_link(path, *line, *id))
+                .and_then(|(path, line, id)| self.tool_link(path, *line, *id, &changed))
         };
         self.known_hunks.replace(shapes);
         self.edit_links.borrow_mut().push_back(link);
     }
 
-    fn tool_link(&self, path: &Path, line: u32, hunk: u64) -> Option<ToolLink> {
+    fn tool_link(
+        &self,
+        path: &Path,
+        line: u32,
+        hunk: u64,
+        changed: &[(&PathBuf, u32, u64)],
+    ) -> Option<ToolLink> {
+        const MAX_PREVIEW_LINES: usize = 12;
+        const MAX_PREVIEW_CHARS: usize = 120;
         let state = self.state.upgrade()?;
         let label = format!("{}:{}", review_ui::relative_name(&state, path), line + 1);
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut preview: Vec<(char, String)> = Vec::new();
+        let mut truncated = false;
+        let push_preview =
+            |preview: &mut Vec<(char, String)>, truncated: &mut bool, sign: char, raw: &str| {
+                let line = raw.trim_end_matches('\r');
+                if preview.len() >= MAX_PREVIEW_LINES {
+                    *truncated = true;
+                    return;
+                }
+                let text = match line.char_indices().nth(MAX_PREVIEW_CHARS) {
+                    Some((cut, _)) => format!("{}…", &line[..cut]),
+                    None => line.to_owned(),
+                };
+                preview.push((sign, text));
+            };
+        for &(p, _, id) in changed {
+            let Some(doc) = state.workspace.get(p) else {
+                continue;
+            };
+            let review = doc.review.borrow();
+            let Some(h) = review
+                .as_ref()
+                .and_then(|r| r.hunks().iter().find(|h| h.id.0 == id))
+            else {
+                continue;
+            };
+            added += h.cur_lines.len();
+            removed += h.base_lines.len();
+            if !h.old_text.is_empty() {
+                for l in h.old_text.lines() {
+                    push_preview(&mut preview, &mut truncated, '-', l);
+                }
+            }
+            if !h.cur_bytes.is_empty() {
+                doc.with_text(|text| {
+                    if let Some(slice) = text.get(h.cur_bytes.clone()) {
+                        for l in slice.lines() {
+                            push_preview(&mut preview, &mut truncated, '+', l);
+                        }
+                    }
+                });
+            }
+        }
+        if truncated {
+            preview.push((' ', "…".to_owned()));
+        }
         Some(ToolLink {
             path: path.to_path_buf(),
             line,
             hunk,
             label,
+            added,
+            removed,
+            extra_hunks: changed.len().saturating_sub(1),
+            preview,
         })
     }
 
     fn tool_call(self: &Rc<Self>, id: &str, title: &str, kind: &str, status: ToolStatus) {
+        self.streaming_label.set_text("Working…");
         if let Some(item) = self.tools.borrow().get(id).cloned() {
             // A repeated report of the same call.
-            item.with_entry(|e| {
+            item.with_entry_mut(|e| {
                 if let Entry::Tool(card) = e {
                     card.title = title.to_owned();
                     card.kind = kind.to_owned();
@@ -4033,7 +4613,7 @@ impl Inner {
             }
             return;
         };
-        let (edit, status) = item.with_entry(|e| match e {
+        let (edit, status) = item.with_entry_mut(|e| match e {
             Entry::Tool(card) => {
                 if let Some(title) = title {
                     card.title = title.to_owned();
@@ -4051,9 +4631,9 @@ impl Inner {
             && matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
             && self.linked.borrow_mut().insert(id.to_owned())
         {
-            let link = self.link_for(id);
+            let link = self.link_for();
             if status == Some(ToolStatus::Completed) {
-                item.with_entry(|e| {
+                item.with_entry_mut(|e| {
                     if let Entry::Tool(card) = e {
                         card.link = link;
                     }
@@ -4067,7 +4647,7 @@ impl Inner {
     /// taken yet. The editor answers a call before the agent can report it as done, so for
     /// calls made one after another (what Claude does for edits) this is the card's own call;
     /// for parallel calls it is a sibling's, which still opens a change of the same turn.
-    fn link_for(&self, _id: &str) -> Option<ToolLink> {
+    fn link_for(&self) -> Option<ToolLink> {
         self.edit_links.borrow_mut().pop_front().flatten()
     }
 
@@ -4075,33 +4655,41 @@ impl Inner {
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let Some(Entry::Tool(card)) = self.tools.borrow().get(id).map(|i| i.entry()) else {
+        let target = self.tools.borrow().get(id).and_then(|item| {
+            item.with_entry(|e| match e {
+                Entry::Tool(card) => Some((
+                    lemma_tool(&card.title) == Some("compile") && card.link.is_none(),
+                    card.link.as_ref().map(|l| (l.path.clone(), l.line, l.hunk)),
+                )),
+                _ => None,
+            })
+        });
+        let Some((is_compile, link)) = target else {
             return;
         };
-        if lemma_tool(&card.title) == Some("compile") && card.link.is_none() {
+        if is_compile {
             crate::diagnostics_panel::reveal(&state);
             return;
         }
-        let Some(link) = card.link else {
+        let Some((path, default_line, hunk)) = link else {
             return;
         };
         let line = state
             .workspace
-            .get(&link.path)
+            .get(&path)
             .and_then(|doc| {
                 let review = doc.review.borrow();
                 review
                     .as_ref()?
                     .hunks()
                     .iter()
-                    .find(|h| h.id.0 == link.hunk)
+                    .find(|h| h.id.0 == hunk)
                     .map(|h| h.cur_lines.start)
             })
-            .unwrap_or(link.line);
-        match state.workspace.get(&link.path) {
+            .unwrap_or(default_line);
+        match state.workspace.get(&path) {
             Some(doc) => review_ui::show_line(&state, &doc, line),
             None => {
-                let path = link.path.clone();
                 glib::spawn_future_local(async move {
                     if let Err(e) =
                         crate::diagnostics_panel::open_at_line(&state, &path, Some(line + 1)).await
@@ -4118,7 +4706,7 @@ impl Inner {
         if let Some(item) = current
             && self.position_of(&item).is_some()
         {
-            item.with_entry(|e| *e = Entry::Plan(entries.to_vec()));
+            item.with_entry_mut(|e| *e = Entry::Plan(entries.to_vec()));
             item.notify_changed();
             return;
         }
@@ -4210,9 +4798,13 @@ impl Inner {
         self.permissions
             .borrow()
             .iter()
-            .filter_map(|item| match item.entry() {
-                Entry::Permission(card) if card.answer == PermissionAnswer::Pending => Some(card),
-                _ => None,
+            .filter_map(|item| {
+                item.with_entry(|e| match e {
+                    Entry::Permission(card) if card.answer == PermissionAnswer::Pending => {
+                        Some(card.clone())
+                    }
+                    _ => None,
+                })
             })
             .collect()
     }
@@ -4253,13 +4845,14 @@ impl Inner {
 
     /// The oldest pending permission request.
     fn pending_permission(&self) -> Option<PermissionCard> {
-        self.permissions
-            .borrow()
-            .iter()
-            .find_map(|item| match item.entry() {
-                Entry::Permission(card) if card.answer == PermissionAnswer::Pending => Some(card),
+        self.permissions.borrow().iter().find_map(|item| {
+            item.with_entry(|e| match e {
+                Entry::Permission(card) if card.answer == PermissionAnswer::Pending => {
+                    Some(card.clone())
+                }
                 _ => None,
             })
+        })
     }
 
     /// Moves the focus to permission card `request` (the user asked for it: Ctrl+L, or after
@@ -4276,16 +4869,14 @@ impl Inner {
     /// Gives the focus to the card of permission request `request` (the card, not a button:
     /// Space and Enter then press nothing); false while its row is not on screen.
     fn focus_card(&self, request: u64) -> bool {
-        let row = self
-            .permissions
-            .borrow()
-            .iter()
-            .find_map(|item| match item.entry() {
+        let row = self.permissions.borrow().iter().find_map(|item| {
+            item.with_entry(|e| match e {
                 Entry::Permission(card) if card.request == request => {
                     item.imp().rows.borrow().first().cloned()
                 }
                 _ => None,
-            });
+            })
+        });
         if let Some(at) = row.and_then(|row| self.rows.find(&row)) {
             self.list.scroll_to(at, gtk::ListScrollFlags::NONE, None);
         }
@@ -4302,8 +4893,10 @@ impl Inner {
             .borrow()
             .iter()
             .find(|item| {
-                matches!(item.entry(), Entry::Permission(card)
-                if card.request == request && card.answer == PermissionAnswer::Pending)
+                item.with_entry(|e| {
+                    matches!(e, Entry::Permission(card)
+                    if card.request == request && card.answer == PermissionAnswer::Pending)
+                })
             })
             .cloned();
         let Some(item) = item else {
@@ -4312,18 +4905,16 @@ impl Inner {
         // The card's buttons go: first move the focus to the next pending card, or the prompt
         // box, so it stays in the pane (a removed focus widget would take it out).
         if self.focus_in_panel() && !self.prompt_focused() {
-            let next = self
-                .permissions
-                .borrow()
-                .iter()
-                .find_map(|i| match i.entry() {
+            let next = self.permissions.borrow().iter().find_map(|i| {
+                i.with_entry(|e| match e {
                     Entry::Permission(c)
                         if c.answer == PermissionAnswer::Pending && c.request != request =>
                     {
                         Some(c.request)
                     }
                     _ => None,
-                });
+                })
+            });
             match next {
                 Some(next) => self.focus_permission(next),
                 None => {
@@ -4331,7 +4922,7 @@ impl Inner {
                 }
             }
         }
-        item.with_entry(|e| {
+        item.with_entry_mut(|e| {
             if let Entry::Permission(card) = e {
                 card.answer = match &option_id {
                     Some(id) => PermissionAnswer::Chosen(id.clone()),
@@ -4392,18 +4983,16 @@ impl Inner {
                 .and_then(|r| r.parse::<u64>().ok())
         });
         let card = match focused_request {
-            Some(request) => self
-                .permissions
-                .borrow()
-                .iter()
-                .find_map(|i| match i.entry() {
+            Some(request) => self.permissions.borrow().iter().find_map(|i| {
+                i.with_entry(|e| match e {
                     Entry::Permission(c)
                         if c.request == request && c.answer == PermissionAnswer::Pending =>
                     {
-                        Some(c)
+                        Some(c.clone())
                     }
                     _ => None,
-                }),
+                })
+            }),
             None => self.pending_permission(),
         };
         let Some(card) = card else {
@@ -4427,8 +5016,10 @@ impl Inner {
             .borrow()
             .iter()
             .find(|item| {
-                matches!(item.entry(), Entry::Permission(card)
-                if card.request == request && card.answer == PermissionAnswer::Pending)
+                item.with_entry(|e| {
+                    matches!(e, Entry::Permission(card)
+                    if card.request == request && card.answer == PermissionAnswer::Pending)
+                })
             })
             .cloned();
         let Some(item) = item else {
@@ -4437,18 +5028,16 @@ impl Inner {
         // The card's buttons go: if one has the focus, move it on as answering a card does.
         let name = format!("permission-{request}");
         if self.focus_widget().is_some_and(|f| f.widget_name() == name) {
-            let next = self
-                .permissions
-                .borrow()
-                .iter()
-                .find_map(|i| match i.entry() {
+            let next = self.permissions.borrow().iter().find_map(|i| {
+                i.with_entry(|e| match e {
                     Entry::Permission(c)
                         if c.answer == PermissionAnswer::Pending && c.request != request =>
                     {
                         Some(c.request)
                     }
                     _ => None,
-                });
+                })
+            });
             match next {
                 Some(next) => self.focus_permission(next),
                 None => {
@@ -4456,7 +5045,7 @@ impl Inner {
                 }
             }
         }
-        item.with_entry(|e| {
+        item.with_entry_mut(|e| {
             if let Entry::Permission(card) = e {
                 card.answer = PermissionAnswer::Cancelled;
             }
@@ -4469,7 +5058,7 @@ impl Inner {
     /// tool cards stop spinning. `ended` is true for a turn that ended by itself (`EndTurn`).
     fn finish_turn_items(&self, ended: bool) {
         if let Some(stream) = self.stream.take() {
-            stream.with_entry(|e| {
+            stream.with_entry_mut(|e| {
                 if let Entry::Thought { done, .. } = e {
                     *done = true;
                 }
@@ -4477,7 +5066,9 @@ impl Inner {
             self.mark_dirty(&stream);
         }
         let pending = self.permissions.borrow().iter().any(|item| {
-            matches!(item.entry(), Entry::Permission(card) if card.answer == PermissionAnswer::Pending)
+            item.with_entry(|e| {
+                matches!(e, Entry::Permission(card) if card.answer == PermissionAnswer::Pending)
+            })
         });
         // The cards' buttons go: keep the focus in the pane, as answering a card does (else
         // GTK moves it to the card's selectable title and selects it).
@@ -4486,7 +5077,7 @@ impl Inner {
         }
         self.dismiss_permission_toast(true);
         for item in self.permissions.borrow().iter() {
-            let changed = item.with_entry(|e| match e {
+            let changed = item.with_entry_mut(|e| match e {
                 Entry::Permission(card) if card.answer == PermissionAnswer::Pending => {
                     card.answer = PermissionAnswer::Cancelled;
                     true
@@ -4508,7 +5099,7 @@ impl Inner {
         };
         let tools: Vec<TranscriptItem> = self.tools.borrow().values().cloned().collect();
         for item in tools {
-            let changed = item.with_entry(|e| match e {
+            let changed = item.with_entry_mut(|e| match e {
                 Entry::Tool(card)
                     if matches!(card.status, ToolStatus::Pending | ToolStatus::InProgress) =>
                 {
@@ -4681,10 +5272,19 @@ impl Inner {
         super::bridge::acp_flavor(self.backend()).offers_mode(mode)
     }
 
+    fn refresh_usage_button(&self) {
+        let has_usage = self.usage.get().is_some();
+        let has_cost = self.backend_ui.cost_label.get_visible();
+        self.usage_cost_badge.set_visible(!has_usage && has_cost);
+        self.usage_button.set_visible(has_usage || has_cost);
+    }
+
     fn refresh_ring(&self) {
         let Some((used, size)) = self.usage.get() else {
             self.ring.set_visible(false);
             self.ring_label.set_visible(false);
+            self.usage_context_box.set_visible(false);
+            self.refresh_usage_button();
             return;
         };
         let fraction = if size == 0 {
@@ -4711,6 +5311,15 @@ impl Inner {
             .set_text(&format!("{:.0}%", fraction * 100.0));
         self.ring_label.set_tooltip_text(Some(&tooltip));
         self.ring_label.set_visible(true);
+        self.usage_detail_label.set_text(&format!(
+            "{} / {} tokens ({:.0}%)",
+            group_digits(used),
+            group_digits(size),
+            fraction * 100.0
+        ));
+        self.usage_bar.set_fraction(fraction);
+        self.usage_context_box.set_visible(true);
+        self.usage_button.set_tooltip_text(Some(&tooltip));
         for class in ["warning", "error"] {
             self.ring.remove_css_class(class);
         }
@@ -4719,6 +5328,7 @@ impl Inner {
         } else if fraction >= 0.8 {
             self.ring.add_css_class("warning");
         }
+        self.refresh_usage_button();
         self.ring.queue_draw();
     }
 
@@ -4845,6 +5455,15 @@ impl Inner {
         let modified = state.intersects(
             M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK,
         );
+        if keyval == Key::Escape
+            && !modified
+            && self.prompt_empty()
+            && !self.controller().is_some_and(|c| is_busy(&c))
+            && let Some(editor) = self.state.upgrade().and_then(|s| s.active_editor())
+        {
+            editor.view().grab_focus();
+            return glib::Propagation::Stop;
+        }
         let older = matches!(keyval, Key::Up | Key::KP_Up);
         if (older || matches!(keyval, Key::Down | Key::KP_Down)) && !modified && self.recall(older)
         {
@@ -4959,7 +5578,6 @@ impl Inner {
             return;
         }
         let text = trimmed.to_owned();
-        self.remember(&text);
         self.prompt.buffer().set_text("");
         self.hide_suggestions();
         self.pending_prompt.replace(Some(text.clone()));
@@ -4967,6 +5585,21 @@ impl Inner {
         self.pending_attachments.replace(attachments.clone());
         self.refresh_attachments();
         let mentions = mentions(&text);
+        if mentions.is_empty() {
+            let mut blocks = Vec::new();
+            if !text.is_empty() {
+                blocks.push(PromptBlock::Text(text.clone()));
+            }
+            blocks.extend(attachments.into_iter().map(|a| a.block));
+            if send_prompt(&state, blocks, PromptOrigin::Panel) {
+                self.remember(&text);
+            } else {
+                // Refused (the agent got busy meanwhile): the text goes back.
+                self.restore_pending_prompt();
+            }
+            return;
+        }
+        let sent_text = text.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut blocks = Vec::new();
@@ -4985,11 +5618,13 @@ impl Inner {
                 state.toast(&e);
             }
             blocks.extend(attachments.into_iter().map(|a| a.block));
-            if let Some(inner) = weak.upgrade()
-                && !send_prompt(&state, blocks, PromptOrigin::Panel)
-            {
-                // Refused (the agent got busy meanwhile): the text goes back.
-                inner.restore_pending_prompt();
+            if let Some(inner) = weak.upgrade() {
+                if send_prompt(&state, blocks, PromptOrigin::Panel) {
+                    inner.remember(&sent_text);
+                } else {
+                    // Refused (the agent got busy meanwhile): the text goes back.
+                    inner.restore_pending_prompt();
+                }
             }
         });
     }
@@ -5536,16 +6171,18 @@ enum SetupState {
     InstallFailed(String),
 }
 
-/// The backend picker, the API key row and the cost label (WP5.2).
+/// The backend picker, the API key row and the cost section (WP5.2).
 struct BackendUi {
     picker: gtk::DropDown,
     key_row: gtk::Box,
     key_label: gtk::Label,
     key_button: gtk::Button,
+    cost_box: gtk::Box,
     cost_label: gtk::Label,
-    /// Millionths of a dollar, this turn and this session (`AgentEvent::Cost`).
-    turn_cost: Cell<u64>,
-    session_cost: Cell<u64>,
+    session_cost_label: gtk::Label,
+    /// Estimated cost, this turn and this session (`AgentEvent::Cost`).
+    turn_cost: Cell<Usd>,
+    session_cost: Cell<Usd>,
     switch_dialog: RefCell<Option<adw::AlertDialog>>,
     key_dialog: RefCell<Option<adw::AlertDialog>>,
     /// Counts key lookups: only the latest one's answer is shown.
@@ -5656,6 +6293,7 @@ fn build_backend_ui() -> BackendUi {
     picker.set_tooltip_text(Some("Agent"));
     picker.add_css_class("flat");
     picker.set_valign(gtk::Align::Center);
+    configure_picker(&picker, 14, "Agent backend");
     let key_label = gtk::Label::builder()
         .xalign(0.0)
         .hexpand(true)
@@ -5674,18 +6312,55 @@ fn build_backend_ui() -> BackendUi {
     key_row.append(&key_label);
     key_row.append(&key_button);
     key_row.set_visible(false);
-    let cost_label = gtk::Label::builder().visible(false).build();
-    cost_label.add_css_class("caption");
-    cost_label.add_css_class("dim-label");
+    let cost_heading = gtk::Label::builder()
+        .label("Estimated Cost")
+        .xalign(0.0)
+        .build();
+    cost_heading.add_css_class("caption-heading");
+    cost_heading.add_css_class("dim-label");
+    let cost_label = gtk::Label::builder()
+        .xalign(1.0)
+        .hexpand(true)
+        .visible(false)
+        .build();
     cost_label.add_css_class("numeric");
+    let turn_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let turn_title = gtk::Label::builder().label("This turn").xalign(0.0).build();
+    turn_title.add_css_class("dim-label");
+    turn_row.append(&turn_title);
+    turn_row.append(&cost_label);
+    let session_cost_label = gtk::Label::builder().xalign(1.0).hexpand(true).build();
+    session_cost_label.add_css_class("numeric");
+    let session_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let session_title = gtk::Label::builder()
+        .label("This session")
+        .xalign(0.0)
+        .build();
+    session_title.add_css_class("dim-label");
+    session_row.append(&session_title);
+    session_row.append(&session_cost_label);
+    let cost_note = gtk::Label::builder()
+        .label("Estimated from list prices")
+        .xalign(0.0)
+        .build();
+    cost_note.add_css_class("caption");
+    cost_note.add_css_class("dim-label");
+    let cost_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    cost_box.append(&cost_heading);
+    cost_box.append(&turn_row);
+    cost_box.append(&session_row);
+    cost_box.append(&cost_note);
+    cost_box.set_visible(false);
     BackendUi {
         picker,
         key_row,
         key_label,
         key_button,
+        cost_box,
         cost_label,
-        turn_cost: Cell::new(0),
-        session_cost: Cell::new(0),
+        session_cost_label,
+        turn_cost: Cell::new(Usd::default()),
+        session_cost: Cell::new(Usd::default()),
         switch_dialog: RefCell::new(None),
         key_dialog: RefCell::new(None),
         key_gen: Cell::new(0),
@@ -5695,16 +6370,6 @@ fn build_backend_ui() -> BackendUi {
         key_wanted: Cell::new(false),
         syncing: Cell::new(false),
         relabel_pending: Cell::new(false),
-    }
-}
-
-/// `micros` millionths of a dollar as `$0.0123` (four decimals below a dollar).
-fn format_usd(micros: u64) -> String {
-    let dollars = micros as f64 / 1e6;
-    if dollars < 1.0 {
-        format!("${dollars:.4}")
-    } else {
-        format!("${dollars:.2}")
     }
 }
 
@@ -5722,17 +6387,19 @@ impl Inner {
             .map_or(AgentBackend::Claude, |s| s.config.agent.backend)
     }
 
-    /// The window's agent settings (the defaults without a window).
-    fn agent_cfg(&self) -> lemma_config::AgentCfg {
-        self.state
-            .upgrade()
-            .map(|s| s.config.agent.clone())
-            .unwrap_or_default()
+    /// Borrows the window's agent settings without cloning (falls back to defaults without a
+    /// window).
+    fn with_agent_cfg<R>(&self, f: impl FnOnce(&lemma_config::AgentCfg) -> R) -> R {
+        match self.state.upgrade() {
+            Some(state) => f(&state.config.agent),
+            None => f(&lemma_config::AgentCfg::default()),
+        }
     }
 
     /// What messages call the agent ("Claude", "Pi", "Codex", …).
     fn agent_label(&self) -> String {
-        super::bridge::agent_label(self.backend(), &self.agent_cfg())
+        let backend = self.backend();
+        self.with_agent_cfg(|cfg| super::bridge::agent_label(backend, cfg))
     }
 
     /// The prompt box and the empty transcript name the agent.
@@ -5748,18 +6415,12 @@ impl Inner {
             gtk::accessible::Property::Label(&format!("Ask {name}")),
             gtk::accessible::Property::Placeholder(&ask),
         ]);
-        if let Some(page) = self
-            .stack
-            .child_by_name("empty")
-            .and_downcast::<adw::StatusPage>()
-        {
-            page.set_title(&format!("Ask {name}"));
-            page.set_description(Some(&format!(
-                "{name}'s changes show up as red/green hunks to accept or reject.\n\
-                 Type / for commands and @ to mention a file. Drop or paste images and \
-                 files to attach them."
-            )));
-        }
+        self.empty_page.set_title(&format!("Ask {name}"));
+        self.empty_page.set_description(Some(&format!(
+            "{name}'s changes show up as red/green hunks to accept or reject.\n\
+             Type / for commands and @ to mention a file. Drop or paste images and \
+             files to attach them."
+        )));
     }
 
     /// A session is up: a turn runs, or an idle one holds the conversation's context. (A start
@@ -5771,7 +6432,8 @@ impl Inner {
 
     /// The configured backend's name ("Claude", "Pi", "Grok Build", …).
     fn backend_name(&self) -> String {
-        super::bridge::backend_name(self.backend(), &self.agent_cfg())
+        let backend = self.backend();
+        self.with_agent_cfg(|cfg| super::bridge::backend_name(backend, cfg))
     }
 
     fn connect_backend_ui(self: &Rc<Self>) {
@@ -5849,7 +6511,7 @@ impl Inner {
                 if !inner.backend_labels_differ() {
                     return;
                 }
-                let labels = backend_labels(&inner.agent_cfg());
+                let labels = inner.with_agent_cfg(backend_labels);
                 let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let selected = ui.picker.selected();
                 let syncing = ui.syncing.replace(true);
@@ -5873,7 +6535,7 @@ impl Inner {
                     .collect()
             })
             .unwrap_or_default();
-        shown != backend_labels(&self.agent_cfg())
+        shown != self.with_agent_cfg(backend_labels)
     }
 
     /// `config.toml` changed (in another Lemma window, or by hand): a new backend there applies
@@ -5898,7 +6560,7 @@ impl Inner {
             self.push(Entry::Notice(format!(
                 "config.toml now selects {new}. {old} goes on here; {new} starts after you stop \
                  it or start a new session.",
-                new = super::bridge::backend_name(backend, &self.agent_cfg()),
+                new = self.with_agent_cfg(|cfg| super::bridge::backend_name(backend, cfg)),
                 old = self.backend_name(),
             )));
             return;
@@ -5923,7 +6585,7 @@ impl Inner {
         self.sync_backend_picker();
         self.push(Entry::Notice(format!(
             "Switched to {}. It starts with your next prompt.",
-            super::bridge::backend_name(backend, &self.agent_cfg())
+            self.with_agent_cfg(|cfg| super::bridge::backend_name(backend, cfg))
         )));
     }
 
@@ -5940,7 +6602,7 @@ impl Inner {
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let to = super::bridge::backend_name(backend, &self.agent_cfg());
+        let to = self.with_agent_cfg(|cfg| super::bridge::backend_name(backend, cfg));
         let dialog = adw::AlertDialog::builder()
             .heading(format!("Switch to {to}?"))
             .body(format!(
@@ -6016,11 +6678,14 @@ impl Inner {
         self.modes.replace(Vec::new());
         self.pickers.set_visible(false);
         self.user_stopped.set(false);
+        self.login_hint_gen
+            .set(self.login_hint_gen.get().wrapping_add(1));
+        self.login_hint_pending.set(false);
         self.hint.set_reveal_child(false);
         self.show_setup(SetupState::Hidden);
         self.push(Entry::Notice(format!(
             "Switched to {}. It starts {}with your next prompt.",
-            super::bridge::backend_name(backend, &self.agent_cfg()),
+            self.with_agent_cfg(|cfg| super::bridge::backend_name(backend, cfg)),
             if resumable { "a new conversation " } else { "" }
         )));
         self.refresh_header();
@@ -6150,18 +6815,30 @@ impl Inner {
     }
 
     /// Adds one API response's cost to the turn's and the session's.
-    fn add_cost(&self, micros: u64) {
+    fn add_cost(&self, usd: Usd) {
         let ui = &self.backend_ui;
-        ui.turn_cost.set(ui.turn_cost.get().saturating_add(micros));
-        ui.session_cost
-            .set(ui.session_cost.get().saturating_add(micros));
-        ui.cost_label.set_text(&format_usd(ui.turn_cost.get()));
-        ui.cost_label.set_tooltip_text(Some(&format!(
-            "This turn: {} · this session: {} (estimated from list prices)",
-            format_usd(ui.turn_cost.get()),
-            format_usd(ui.session_cost.get())
-        )));
+        let mut turn = ui.turn_cost.get();
+        turn += usd;
+        ui.turn_cost.set(turn);
+        let mut session = ui.session_cost.get();
+        session += usd;
+        ui.session_cost.set(session);
+        let turn_text = turn.to_string();
+        let session_text = session.to_string();
+        let tooltip = format!(
+            "This turn: {turn_text} · this session: {session_text} (estimated from list prices)"
+        );
+        ui.cost_label.set_text(&turn_text);
+        ui.cost_label.set_tooltip_text(Some(&tooltip));
         ui.cost_label.set_visible(true);
+        ui.session_cost_label.set_text(&session_text);
+        ui.cost_box.set_visible(true);
+        self.usage_cost_badge.set_text(&turn_text);
+        self.usage_cost_badge.set_tooltip_text(Some(&tooltip));
+        if self.usage.get().is_none() {
+            self.usage_button.set_tooltip_text(Some(&tooltip));
+        }
+        self.refresh_usage_button();
     }
 
     /// An agent other than Claude Code answered "authentication required": how to log in to it
@@ -6173,18 +6850,34 @@ impl Inner {
         {
             return;
         }
-        let pi_found = backend == AgentBackend::Pi
-            && self
-                .state
-                .upgrade()
-                .and_then(|st| {
-                    let paths = st.paths.clone()?;
-                    install::find_pi(&paths, &install::Env::from_process(&paths))
-                })
-                .is_some();
         let name = markdown::escape(&self.agent_label());
+        if backend == AgentBackend::Pi
+            && let Some(paths) = self.state.upgrade().and_then(|st| st.paths.clone())
+        {
+            let generation = self.login_hint_gen.get().wrapping_add(1);
+            self.login_hint_gen.set(generation);
+            self.login_hint_pending.set(true);
+            let root = self.root.clone();
+            glib::spawn_future_local(async move {
+                let pi_found = gio::spawn_blocking(move || {
+                    install::find_pi(&paths, &install::Env::from_process(&paths)).is_some()
+                })
+                .await
+                .unwrap_or(false);
+                if let Some(inner) = root.upgrade().and_then(|w| w.imp().inner.borrow().clone())
+                    && inner.login_hint_gen.get() == generation
+                {
+                    inner.login_hint_pending.set(false);
+                    inner
+                        .hint_label
+                        .set_markup(&login_hint(backend, &name, pi_found));
+                    inner.hint.set_reveal_child(true);
+                }
+            });
+            return;
+        }
         self.hint_label
-            .set_markup(&login_hint(backend, &name, pi_found));
+            .set_markup(&login_hint(backend, &name, false));
         self.hint.set_reveal_child(true);
     }
 }
@@ -6221,8 +6914,10 @@ fn build_setup() -> Setup {
     };
     let install = button("_Install Adapter", Some("suggested-action"));
     let retry = button("_Retry", None);
+    retry.set_action_name(Some("agentpanel.start"));
     let cancel = button("_Cancel", None);
     let start = button("_Start Claude", Some("suggested-action"));
+    start.set_action_name(Some("agentpanel.start"));
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     for b in [&install, &start, &retry, &cancel] {
         buttons.append(b);
@@ -6233,6 +6928,8 @@ fn build_setup() -> Setup {
         .monospace(true)
         .wrap_mode(gtk::WrapMode::Char)
         .build();
+    let log_buf = log.buffer();
+    let log_end_mark = log_buf.create_mark(Some("end"), &log_buf.end_iter(), false);
     let log_scroller = gtk::ScrolledWindow::builder()
         .child(&log)
         .min_content_height(80)
@@ -6268,7 +6965,58 @@ fn build_setup() -> Setup {
         start,
         log_expander,
         log,
+        log_end_mark,
     }
+}
+
+/// Attaches a custom ellipsizing button factory to `picker` so narrow 320px headers never
+/// overflow, while keeping the popover list full-width and preserving the `StringList` model.
+fn configure_picker(picker: &gtk::DropDown, max_width_chars: i32, a11y_label: &str) {
+    picker.update_property(&[gtk::accessible::Property::Label(a11y_label)]);
+    let button_factory = gtk::SignalListItemFactory::new();
+    button_factory.connect_setup(move |_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(max_width_chars)
+            .build();
+        item.set_child(Some(&label));
+    });
+    button_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(label), Some(text)) = (
+            item.child().and_downcast::<gtk::Label>(),
+            item.item().and_downcast::<gtk::StringObject>(),
+        ) {
+            label.set_text(&text.string());
+        }
+    });
+    let list_factory = gtk::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::builder().xalign(0.0).hexpand(true).build();
+        item.set_child(Some(&label));
+    });
+    list_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(label), Some(text)) = (
+            item.child().and_downcast::<gtk::Label>(),
+            item.item().and_downcast::<gtk::StringObject>(),
+        ) {
+            label.set_text(&text.string());
+        }
+    });
+    picker.set_factory(Some(&button_factory));
+    picker.set_list_factory(Some(&list_factory));
 }
 
 /// Shows `values` (id, name) in `picker` with `current` selected; hides it without values.
@@ -6277,16 +7025,17 @@ fn fill_picker(picker: &gtk::DropDown, values: &[(String, String)], current: &st
         picker.set_visible(false);
         return;
     }
-    let names: Vec<&str> = values.iter().map(|(_, name)| name.as_str()).collect();
-    let model = gtk::StringList::new(&names);
     let same = picker
         .model()
         .and_downcast::<gtk::StringList>()
         .is_some_and(|m| {
-            m.n_items() as usize == names.len()
-                && (0..m.n_items()).all(|i| m.string(i).as_deref() == Some(names[i as usize]))
+            m.n_items() as usize == values.len()
+                && (0..m.n_items())
+                    .all(|i| m.string(i).as_deref() == Some(values[i as usize].1.as_str()))
         });
     if !same {
+        let names: Vec<&str> = values.iter().map(|(_, name)| name.as_str()).collect();
+        let model = gtk::StringList::new(&names);
         picker.set_model(Some(&model));
     }
     let selected = values
@@ -6386,12 +7135,22 @@ pub fn mentions(text: &str) -> Vec<String> {
 /// The resource block for the mention `rel` (live text when the file is loaded); `Ok(None)` for
 /// a mention that is no project file (an e-mail address, `@misc`, …).
 async fn attachment(state: &Rc<WindowState>, rel: &str) -> Result<Option<PromptBlock>, String> {
-    let (path, size) = match state.workspace.root().resolve(Path::new(rel)) {
-        Ok(path) => match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => (path, meta.len()),
-            _ => return Ok(None),
-        },
-        Err(_) => return Ok(None),
+    let Ok(path) = state.workspace.root().resolve(Path::new(rel)) else {
+        return Ok(None);
+    };
+    let file = gio::File::for_path(&path);
+    let size = match file
+        .query_info_future(
+            "standard::type,standard::size",
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+        )
+        .await
+    {
+        Ok(info) if info.file_type() == gio::FileType::Regular => {
+            u64::try_from(info.size()).unwrap_or(u64::MAX)
+        }
+        _ => return Ok(None),
     };
     let text = match state.workspace.get(&path) {
         Some(doc) => doc.text(),
@@ -6400,7 +7159,6 @@ async fn attachment(state: &Rc<WindowState>, rel: &str) -> Result<Option<PromptB
             return Err(format!("{rel} is too large to attach"));
         }
         None => {
-            let file = gio::File::for_path(&path);
             let (bytes, _) = file
                 .load_contents_future()
                 .await
@@ -6491,7 +7249,12 @@ pub fn match_files(files: &[String], query: &str) -> Vec<String> {
     if query.is_empty() {
         let mut first: Vec<&String> = files.iter().collect();
         // .tex files first.
-        first.sort_by_key(|f| (!f.ends_with(".tex"), f.matches('/').count(), (*f).clone()));
+        first.sort_by(|a, b| {
+            (!a.ends_with(".tex"))
+                .cmp(&(!b.ends_with(".tex")))
+                .then_with(|| a.matches('/').count().cmp(&b.matches('/').count()))
+                .then_with(|| a.cmp(b))
+        });
         return first.into_iter().take(MAX_SUGGESTIONS).cloned().collect();
     }
     let mut matcher = frizbee::Matcher::new(query, &frizbee::Config::default());
@@ -6578,37 +7341,51 @@ fn add_actions(state: &Rc<WindowState>) {
 }
 
 const CSS: &str = "
-.lemma-agent-header { padding: 6px 6px 4px 12px; border-bottom: 1px solid alpha(currentColor, 0.1); }
+.lemma-agent-header { padding: 6px 6px 4px 12px; border-bottom: 1px solid var(--border-color); }
 .lemma-agent-header dropdown > button { padding: 2px 6px; min-height: 24px; font-size: 0.9em; }
+.lemma-agent-usage-btn > button { padding: 2px 6px; min-height: 24px; min-width: 24px; }
 .lemma-agent-transcript { background: none; }
 .lemma-agent-transcript > row { padding: 4px 10px; background: none; }
 .lemma-agent-transcript > row:hover, .lemma-agent-transcript > row:selected { background: none; }
-.lemma-agent-user { background-color: alpha(@accent_bg_color, 0.12); border-radius: 6px; padding: 6px 10px; }
-.lemma-agent-message label { line-height: 1.15; }
+.lemma-agent-user { margin-top: 8px; background-color: color-mix(in srgb, var(--accent-bg-color) 12%, transparent); border-radius: 8px; padding: 6px 10px; }
+.lemma-agent-message label { line-height: 1.35; }
+.lemma-md-heading { margin-top: 6px; }
 .lemma-agent-thought { font-style: italic; }
-.lemma-md-code { background-color: alpha(currentColor, 0.06); border-radius: 6px; padding: 2px 8px 6px 8px; }
+.lemma-md-code { border: 1px solid var(--border-color); background-color: alpha(currentColor, 0.06); border-radius: 8px; padding: 4px 8px 6px 8px; }
 .lemma-md-code-text { font-size: 0.92em; }
-.lemma-md-copy { min-height: 20px; min-width: 20px; padding: 0; }
+.lemma-md-math { border: 1px solid var(--border-color); border-left: 3px solid color-mix(in srgb, var(--accent-color) 65%, transparent); background-color: alpha(currentColor, 0.04); border-radius: 8px; padding: 6px 8px 6px 10px; }
+.lemma-md-math-text { font-size: 0.94em; }
+.lemma-md-copy { min-height: 22px; min-width: 22px; padding: 0; }
 .lemma-md-quote { border-left: 3px solid alpha(currentColor, 0.25); padding-left: 8px; }
-.lemma-md-table { border: 1px solid alpha(currentColor, 0.15); border-radius: 4px; }
-.lemma-md-table label { padding: 2px 6px; }
-.lemma-tool-card { padding: 4px 8px; border-radius: 6px; background-color: alpha(currentColor, 0.04); }
-.lemma-tool-link { color: @accent_color; }
-.lemma-agent-plan { padding: 6px 10px; border-radius: 6px; background-color: alpha(currentColor, 0.04); }
-.lemma-permission { padding: 8px 10px; border-radius: 6px; border: 1px solid alpha(@warning_color, 0.6);
-                    background-color: alpha(@warning_color, 0.08); }
-.lemma-permission:focus-visible { outline: 2px solid alpha(@accent_color, 0.8); outline-offset: -2px; }
+.lemma-md-table { border: 1px solid var(--border-color); border-radius: 6px; }
+.lemma-md-table label { padding: 4px 8px; border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent); border-right: 1px solid color-mix(in srgb, var(--border-color) 45%, transparent); }
+.lemma-md-table label.lemma-md-table-head { background-color: alpha(currentColor, 0.06); border-bottom: 1px solid var(--border-color); }
+.lemma-tool-card { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border-color); background-color: alpha(currentColor, 0.04); }
+.lemma-tool-card-clickable:hover, button.lemma-tool-card:hover { background-color: alpha(currentColor, 0.09); border-color: color-mix(in srgb, var(--accent-color) 45%, var(--border-color)); }
+.lemma-tool-main { padding: 2px 4px; }
+.lemma-tool-diff-toggle { min-height: 24px; min-width: 24px; padding: 0; }
+.lemma-tool-diff-preview { margin-top: 4px; padding: 4px 6px 2px 6px; border-top: 1px solid var(--border-color); font-size: 0.86em; }
+.lemma-diff-add { color: var(--success-color); }
+.lemma-diff-del { color: var(--error-color); }
+.lemma-tool-link { color: var(--accent-color); }
+.lemma-agent-plan { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-color); background-color: alpha(currentColor, 0.04); }
+.lemma-permission { padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--warning-color) 60%, transparent);
+                    background-color: color-mix(in srgb, var(--warning-color) 8%, transparent); }
+.lemma-permission:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent-color) 80%, transparent); outline-offset: -2px; }
 .lemma-tool-quiet { padding: 0 8px; }
 .lemma-agent-notice { font-size: 0.92em; opacity: 0.8; }
-.lemma-agent-error { color: @error_color; }
-.lemma-agent-setup { margin: 6px 8px; padding: 8px 10px; border-radius: 6px; background-color: alpha(currentColor, 0.05); }
+.lemma-agent-error { color: var(--error-color); }
+.lemma-agent-setup { margin: 6px 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); background-color: alpha(currentColor, 0.05); }
 .lemma-agent-setup textview { font-size: 0.85em; background: none; }
-.lemma-agent-hint { margin: 0 8px 6px 8px; padding: 6px 8px; border-radius: 6px; background-color: alpha(@accent_bg_color, 0.12); }
-.lemma-agent-prompt-area { padding: 6px 8px 6px 8px; border-top: 1px solid alpha(currentColor, 0.1); }
-.lemma-agent-prompt { border-radius: 6px; border: 1px solid alpha(currentColor, 0.15); background-color: @view_bg_color; }
-.lemma-agent-prompt:focus-within { border-color: alpha(@accent_color, 0.8); }
+.lemma-agent-hint { margin: 0 8px 6px 8px; padding: 6px 8px; border-radius: 8px; background-color: color-mix(in srgb, var(--accent-bg-color) 12%, transparent); }
+.lemma-agent-streaming { padding: 4px 12px; border-top: 1px solid var(--border-color); }
+.lemma-agent-jump-latest { min-width: 32px; min-height: 32px; padding: 0; }
+.lemma-agent-prompt-area { padding: 8px 10px 8px 10px; border-top: 1px solid var(--border-color); }
+.lemma-agent-prompt { border-radius: 8px; border: 1px solid var(--border-color); background-color: var(--view-bg-color); }
+.lemma-agent-prompt:focus-within { border-color: color-mix(in srgb, var(--accent-color) 80%, transparent); }
 .lemma-agent-prompt textview, .lemma-agent-prompt textview text { background: none; }
-.lemma-agent-chip { font-size: 0.85em; padding: 1px 6px; border-radius: 4px; background-color: alpha(@accent_bg_color, 0.15); }
+.lemma-agent-composer-bar button, .lemma-agent-composer-bar menubutton > button { min-height: 26px; padding: 2px 6px; }
+.lemma-agent-chip { font-size: 0.85em; padding: 1px 6px; border-radius: 4px; background-color: color-mix(in srgb, var(--accent-bg-color) 15%, transparent); }
 .lemma-agent-suggest row { padding: 2px 8px; }
 .lemma-agent-attachments > flowboxchild { padding: 0; }
 .lemma-agent-attachment { font-size: 0.85em; padding: 2px 2px 2px 4px; border-radius: 6px;
@@ -6616,29 +7393,10 @@ const CSS: &str = "
 .lemma-agent-attachment button { min-height: 20px; min-width: 20px; padding: 0; }
 .lemma-agent-attachment-preview { border-radius: 4px; }
 .lemma-agent-user-images picture { border-radius: 6px; }
-.lemma-agent-content:drop(active) .lemma-agent-prompt { border-color: @accent_color; }
-.lemma-agent-ring.warning { color: @warning_color; }
-.lemma-agent-ring.error { color: @error_color; }
+.lemma-agent-content:drop(active) .lemma-agent-prompt { border-color: var(--accent-color); }
+.lemma-agent-ring.warning { color: var(--warning-color); }
+.lemma-agent-ring.error { color: var(--error-color); }
 ";
-
-fn install_css() {
-    thread_local! {
-        static DONE: Cell<bool> = const { Cell::new(false) };
-    }
-    if DONE.replace(true) {
-        return;
-    }
-    let Some(display) = gtk::gdk::Display::default() else {
-        return;
-    };
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-}
 
 #[cfg(test)]
 mod tests {

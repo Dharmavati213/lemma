@@ -71,8 +71,11 @@
 //! [`on_enter`], [`on_enter_lines`]) over the text ([`TextLines`]), tested in this module;
 //! [`detach`] removes the handler when the tab closes.
 
-use super::{Editor, TexView, VimMode, completion, keys, snippets};
+use super::{
+    Editor, TexView, VimMode, completion, ends_with_unescaped_backslash, indent_of, keys, snippets,
+};
 use crate::document::Document;
+use crate::paste::strip_comment;
 use crate::window::WindowState;
 use gtk::gdk;
 use gtk::prelude::*;
@@ -99,9 +102,12 @@ const DOTS: &str = "\\dots";
 const DOTS_CHARS: i32 = 5;
 /// What it inserts when a space or a line break follows already (see [`dots_need_braces`]).
 const DOTS_BRACED: &str = "\\dots{}";
-/// Lines of unknown content (see [`EnvIndex`]) above which the next scan classifies every line
-/// from one copy of the text instead of line by line.
+/// Lines of unknown content (see [`EnvIndex`]) above which background filling is scheduled.
 const ENV_FILL_AT: usize = 256;
+/// Lines classified per chunked buffer slice (~80 KiB for typical LaTeX lines).
+const ENV_FILL_CHUNK: u32 = 2048;
+/// Maximum wall-clock time spent per `LOW`-priority idle tick warming [`EnvIndex`].
+const ENV_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
 // ───────────── The rules (pure) ─────────────
 
@@ -227,7 +233,7 @@ impl<'a> Paragraph<'a> {
     /// The other lines of the paragraph around line `line` of `lines`: up to the blank lines
     /// before and after it, at most [`MAX_PARAGRAPH_LINES`] each way.
     pub fn around(lines: &'a dyn TextLines, line: u32) -> Self {
-        Self::new(move || paragraph_lines(lines, line))
+        Self::new(move || lines.paragraph_around(line))
     }
 
     fn text(&self) -> &str {
@@ -250,7 +256,7 @@ impl std::fmt::Debug for Paragraph<'_> {
 }
 
 /// The lines of the paragraph around line `line` (not that line itself), `\n`-separated.
-fn paragraph_lines(lines: &dyn TextLines, line: u32) -> String {
+fn paragraph_lines<T: TextLines + ?Sized>(lines: &T, line: u32) -> String {
     let blank = |text: &str| text.trim().is_empty();
     let mut out = String::new();
     let mut l = line;
@@ -383,6 +389,26 @@ fn opener(c: char, at: &Typed<'_>) -> Option<Plan> {
         ));
     }
     if c == '|' {
+        if math && ends_with_unescaped_backslash(at.before) {
+            let left = at
+                .before
+                .strip_suffix('\\')
+                .is_some_and(|b| ends_with_command(b, "left"));
+            if left {
+                if blocked_by_next {
+                    return None;
+                }
+                return Some(Plan::insert(cursor, "|\\right\\|", cursor + 1));
+            }
+            if at.after.starts_with("\\right\\|") {
+                return Some(Plan {
+                    edits: vec![(cursor - 1..cursor, String::new())],
+                    cursor: cursor - 1 + "\\right\\|".len(),
+                    closer: false,
+                });
+            }
+            return None;
+        }
         // `|` types over the `\right|` of a pair.
         return (math && at.after.starts_with("\\right|"))
             .then(|| Plan::moved(cursor + "\\right|".len()));
@@ -423,21 +449,35 @@ fn closer(c: char, at: &Typed<'_>) -> Option<Plan> {
         _ => '(',
     };
     if ends_with_unescaped_backslash(at.before) {
-        // `\}` typed before the `\}` of a `\{` pair: drop the typed `\` and type over the pair's.
-        if c == '}' && math && at.after.starts_with("\\}") {
-            return Some(Plan {
-                edits: vec![(cursor - 1..cursor, String::new())],
-                cursor: cursor - 1 + 2,
-                closer: false,
-            });
+        // `\}` typed before `\right\}` or the `\}` of a `\{` pair: drop the typed `\` and type over it.
+        if c == '}' && math {
+            if at.after.starts_with("\\right\\}") {
+                return Some(Plan {
+                    edits: vec![(cursor - 1..cursor, String::new())],
+                    cursor: cursor - 1 + "\\right\\}".len(),
+                    closer: false,
+                });
+            }
+            if at.after.starts_with("\\}") {
+                return Some(Plan {
+                    edits: vec![(cursor - 1..cursor, String::new())],
+                    cursor: cursor - 1 + "\\}".len(),
+                    closer: false,
+                });
+            }
         }
         return None;
     }
-    // `\left( x \right)`: `)` types over `\right)`.
-    if math && c != '}' {
-        let right = format!("\\right{c}");
-        if at.after.starts_with(&right) {
-            return Some(Plan::moved(cursor + right.len()));
+    // `\left( x \right)`: `)` types over `\right)`, and `}` types over `\right\}`.
+    if math {
+        if c == '}' && at.after.starts_with("\\right\\}") {
+            return Some(Plan::moved(cursor + "\\right\\}".len()));
+        }
+        if c != '}' {
+            let right = format!("\\right{c}");
+            if at.after.starts_with(&right) {
+                return Some(Plan::moved(cursor + right.len()));
+            }
         }
     }
     let next = at.after.chars().next()?;
@@ -505,7 +545,7 @@ fn auto_end(
     if !unclosed(name, from) {
         return None;
     }
-    let indent = leading_ws(at.before);
+    let indent = indent_of(at.before);
     let line_end = cursor + at.after.len();
     plan.edits
         .push((line_end..line_end, format!("{nl}{indent}\\end{{{name}}}")));
@@ -538,6 +578,15 @@ pub fn on_backspace(at: &Typed<'_>, cfg: &TypingCfg) -> Option<Plan> {
                 if after.starts_with(&right) {
                     return paired(left_right).then(|| delete(1, right.len()));
                 }
+            }
+            '|' if ends_with_unescaped_backslash(head) => {
+                let left = head
+                    .strip_suffix('\\')
+                    .is_some_and(|h| ends_with_command(h, "left"));
+                if left && after.starts_with("\\right\\|") {
+                    return paired(left_right).then(|| delete(1, "\\right\\|".len()));
+                }
+                return None;
             }
             '{' if ends_with_unescaped_backslash(head) => {
                 let left = head
@@ -593,6 +642,11 @@ pub trait TextLines {
     fn line_start(&self, i: u32) -> usize;
     /// Line `i` without its `\n` (a `\r` before it stays); `None` past the last line.
     fn line(&self, i: u32) -> Option<Cow<'_, str>>;
+    /// The lines of the paragraph around `line` (excluding `line` itself), `\n`-separated: up to
+    /// the blank lines before and after it, at most [`MAX_PARAGRAPH_LINES`] each way.
+    fn paragraph_around(&self, line: u32) -> String {
+        paragraph_lines(self, line)
+    }
     /// Calls `f(line, indent, commands)` for each line of `lines` that holds environment
     /// commands (`rev`: the last line first), until `f` breaks; `indent` is the line's leading
     /// blanks. Scans skip the other lines unread.
@@ -608,7 +662,7 @@ pub trait TextLines {
             if toks.is_empty() {
                 return ControlFlow::Continue(());
             }
-            f(i, leading_ws(&text), &toks)
+            f(i, indent_of(&text), &toks)
         };
         if rev {
             for i in lines.rev() {
@@ -711,8 +765,15 @@ impl TextLines for StrText<'_> {
 
 /// Whether `line` contains `\begin`, `\end` or `\item` (anywhere, even in a comment).
 fn has_env_word(line: &str) -> bool {
-    line.contains('\\')
-        && (line.contains("\\begin") || line.contains("\\end") || line.contains("\\item"))
+    let mut rest = line;
+    while let Some(off) = rest.find('\\') {
+        let after = &rest[off + 1..];
+        if after.starts_with("begin") || after.starts_with("end") || after.starts_with("item") {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// What Enter does at byte `cursor` of `text` (the whole document); offsets are `text`'s.
@@ -755,10 +816,13 @@ pub fn on_enter_lines(
     let before = &at.text[..col];
     let after = &at.text[col..at.len];
     let nl = at.newline(lines);
-    let indent = leading_ws(before);
+    let indent = indent_of(before);
 
-    // An empty `\item`: leave the list.
-    if cfg.item_on_enter && before.trim() == "\\item" && after.trim().is_empty() {
+    // An empty `\item` (or `\item[]` / `\item[|]` in description): leave the list.
+    let empty_item = (before.trim() == "\\item" && after.trim().is_empty())
+        || (before.trim() == "\\item[" && after.trim() == "]")
+        || (before.trim() == "\\item[]" && after.trim().is_empty());
+    if cfg.item_on_enter && empty_item {
         let env = enclosing_env(lines, line, 0)?;
         if !is_list(&env.name) {
             return None;
@@ -771,10 +835,14 @@ pub fn on_enter_lines(
         && let Some((backslash, name)) = begin_with_args(before)
         && mode_at(at.start + backslash) != Mode::Off
     {
-        let item = if cfg.item_on_enter && is_list(name) {
-            "\\item "
+        let (item, cursor_back) = if cfg.item_on_enter && is_list(name) {
+            if name.trim_end_matches('*') == "description" {
+                ("\\item[] ", 2)
+            } else {
+                ("\\item ", 0)
+            }
         } else {
-            ""
+            ("", 0)
         };
         let body_indent = if cfg.auto_end && name != "document" {
             format!("{indent}{unit}")
@@ -788,7 +856,7 @@ pub fn on_enter_lines(
             let body = format!("{nl}{body_indent}{item}");
             let end = format!("{nl}{indent}\\end{{{name}}}");
             return Some(Plan {
-                cursor: cursor + body.len(),
+                cursor: cursor + body.len() - cursor_back,
                 edits: vec![(replace, format!("{body}{end}"))],
                 closer: false,
             });
@@ -799,13 +867,13 @@ pub fn on_enter_lines(
         }
         let body = format!("{nl}{body_indent}{item}");
         return Some(Plan {
-            cursor: cursor + body.len(),
+            cursor: cursor + body.len() - cursor_back,
             edits: vec![(replace, body)],
             closer: false,
         });
     }
 
-    // Continue a list with `\item`.
+    // Continue a list with `\item` (or `\item[|] ` in `description`).
     if cfg.item_on_enter
         && mode_at(cursor) == Mode::Text
         && !before.trim().is_empty()
@@ -819,10 +887,15 @@ pub fn on_enter_lines(
             .unwrap_or_else(|| format!("{}{unit}", env.indent));
         let trailing = before.len() - before.trim_end_matches([' ', '\t']).len();
         let leading = after.len() - after.trim_start_matches([' ', '\t']).len();
-        let insert = format!("{nl}{item_indent}\\item ");
+        let (item, cursor_back) = if env.name.trim_end_matches('*') == "description" {
+            ("\\item[] ", 2)
+        } else {
+            ("\\item ", 0)
+        };
+        let insert = format!("{nl}{item_indent}{item}");
         let start = cursor - trailing;
         return Some(Plan {
-            cursor: start + insert.len(),
+            cursor: start + insert.len() - cursor_back,
             edits: vec![(start..cursor + leading, insert)],
             closer: false,
         });
@@ -840,7 +913,7 @@ fn leave_list(lines: &dyn TextLines, at: &LineAt<'_>, env: &Enclosing, nl: &str)
         && let Some(end) = LineAt::new(lines, end_line, 0)
     {
         // The list ends here: drop the item line and continue after `\end{…}`.
-        let end_indent = leading_ws(&end.text[..end.len]);
+        let end_indent = indent_of(&end.text[..end.len]);
         let insert = format!("{nl}{end_indent}");
         let removed = next_start - at.start;
         let end_end = end.start + end.len;
@@ -913,34 +986,10 @@ pub fn is_list(env: &str) -> bool {
     )
 }
 
-/// The leading spaces and tabs of `s`.
-fn leading_ws(s: &str) -> &str {
-    &s[..s.len() - s.trim_start_matches([' ', '\t']).len()]
-}
-
-/// Whether `s` ends with a backslash that is not itself escaped.
-fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
-}
-
 /// Whether `s` ends with the control word `\name` (its backslash not escaped).
 fn ends_with_command(s: &str, name: &str) -> bool {
     s.strip_suffix(name)
         .is_some_and(ends_with_unescaped_backslash)
-}
-
-/// The line without its comment (from the first `%` that is not escaped).
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while let Some(off) = bytes[i..].iter().position(|&b| b == b'%') {
-        let at = i + off;
-        if !ends_with_unescaped_backslash(&line[..at]) {
-            return &line[..at];
-        }
-        i = at + 1;
-    }
-    line
 }
 
 /// Unescaped `open` minus unescaped `close` on `line` (outside its comment). `\{`, `\[`, … are
@@ -1208,7 +1257,7 @@ fn enclosing_env(lines: &dyn TextLines, line: u32, col: usize) -> Option<Enclosi
     let text = lines.line(line)?;
     let part = text.get(..col.min(text.len()))?;
     let toks = env_toks(part, &mut |name| Rc::from(name));
-    if visit(leading_ws(part), &toks).is_continue() {
+    if visit(indent_of(part), &toks).is_continue() {
         let mut read = 1;
         lines.for_env_lines(0..line, true, &mut |_, indent, toks| {
             read += 1;
@@ -1475,10 +1524,42 @@ pub fn attach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
             None => glib::Propagation::Proceed,
         },
     ));
+    let warm_envs = attached.envs.clone();
+    let warm_doc = Rc::downgrade(editor.document());
     EDITORS.with_borrow_mut(|editors| {
         editors.retain(|a| a.editor.strong_count() > 0);
         editors.push(attached);
     });
+    EnvIndex::schedule_fill(&warm_envs, &warm_doc);
+}
+
+/// Whether the environment `name`, whose `\begin{name}` ends at byte `col` of line `line`
+/// (`ours_in_text`: that `\begin` is already part of the text; else it is being completed), is
+/// unclosed in `editor`'s document. Uses the editor's incremental [`EnvIndex`] when typing
+/// helpers are attached, falling back to a full-text scan otherwise.
+pub(crate) fn is_env_unclosed(
+    editor: &Editor,
+    line: u32,
+    col: usize,
+    name: &str,
+    ours_in_text: bool,
+) -> bool {
+    let doc = editor.document();
+    if let Some(attached) = attached_of(editor) {
+        let lines = attached.lines(doc);
+        return env_unclosed_at(&lines, line, col, name, ours_in_text);
+    }
+    doc.with_text(|text| {
+        let from = {
+            let index = doc.line_index();
+            if line < index.line_count() {
+                (index.line_start(line) + col).min(text.len())
+            } else {
+                text.len()
+            }
+        };
+        env_unclosed(text, from, name, ours_in_text)
+    })
 }
 
 /// Stops them (see the module docs). Safe when [`attach`] never ran for `editor`.
@@ -1514,6 +1595,7 @@ impl Attached {
         if let Some(id) = self.cursor_handler.take() {
             self.buffer.disconnect(id);
         }
+        self.envs.cancel_fill();
         if let (Some(id), Some(doc)) = (self.observer.take(), self.doc.upgrade()) {
             doc.disconnect(id);
         }
@@ -1556,15 +1638,19 @@ impl Attached {
         ) else {
             return false;
         };
-        if !view.is_editable()
-            || view.overwrites()
-            || self.preedit.get()
-            || self.buffer.has_selection()
-            || !doc.has_line_states()
+        if !view.is_editable() || view.overwrites() || self.preedit.get() || !doc.has_line_states()
         {
             return false;
         }
         let cfg = state.config.typing.clone();
+        if self.buffer.has_selection() {
+            return match key {
+                HelperKey::Char(c @ ('(' | '[' | '{' | '$')) => {
+                    self.wrap_selection(c, &state, &editor, &doc, &cfg)
+                }
+                _ => false,
+            };
+        }
         // `.` only ever completes a replacement.
         if key == HelperKey::Char('.') && !cfg.replacements {
             return false;
@@ -1576,12 +1662,74 @@ impl Attached {
         }
     }
 
+    /// Wraps the active selection with matching delimiters (`()`, `[]`, `{}`, `$$`) as a single
+    /// `Origin::User` undo step, keeping the inner text selected. Skipped while a snippet session
+    /// is active (pre-selected defaults should be replaced) and in comments/verbatim.
+    fn wrap_selection(
+        &self,
+        c: char,
+        state: &Rc<WindowState>,
+        editor: &Rc<Editor>,
+        doc: &Document,
+        cfg: &TypingCfg,
+    ) -> bool {
+        let (open, close) = match c {
+            '(' if cfg.autopair => ("(", ")"),
+            '[' if cfg.autopair => ("[", "]"),
+            '{' if cfg.autopair => ("{", "}"),
+            '$' if cfg.smart_dollar => ("$", "$"),
+            _ => return false,
+        };
+        if completion::snippet_active(state, editor) {
+            return false;
+        }
+        let Some((start, end)) = self.buffer.selection_bounds() else {
+            return false;
+        };
+        if start == end {
+            return false;
+        }
+        let offset = doc.byte_offset(&start);
+        let (line, col) = doc.line_index().position(offset);
+        let Some(text) = doc.line_text(line) else {
+            return false;
+        };
+        let col = col.min(text.len() as u32);
+        let ctx = doc.context_at_line_col(line, &text, col);
+        let mode = Mode::of(&ctx, |at| doc.context_at_line_col(line, &text, at));
+        if mode == Mode::Off || (c == '$' && mode != Mode::Text) {
+            return false;
+        }
+        let buffer = &self.buffer;
+        let sel_start = buffer.create_mark(None, &start, false);
+        let sel_end = buffer.create_mark(None, &end, true);
+        buffer.begin_user_action();
+        let mut s = buffer.iter_at_mark(&sel_start);
+        buffer.insert(&mut s, open);
+        let mut e = buffer.iter_at_mark(&sel_end);
+        buffer.insert(&mut e, close);
+        buffer.end_user_action();
+        let inner_start = buffer.iter_at_mark(&sel_start);
+        let inner_end = buffer.iter_at_mark(&sel_end);
+        buffer.select_range(&inner_end, &inner_start);
+        buffer.delete_mark(&sel_start);
+        buffer.delete_mark(&sel_end);
+        completion::hide(state, editor);
+        if let Some(view) = self.view.upgrade() {
+            view.scroll_mark_onscreen(&buffer.get_insert());
+        }
+        true
+    }
+
     /// The cursor's line split at the cursor, its start and the mode there.
     fn cursor_line(&self, doc: &Document) -> Option<CursorLine> {
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let offset = doc.byte_offset(&cursor);
-        let (line, col) = doc.line_index().position(offset);
-        let start = doc.line_index().line_start(line);
+        let (line, col, start) = {
+            let index = doc.line_index();
+            let (line, col) = index.position(offset);
+            (line, col, index.line_start(line))
+        };
         let mut text = doc.line_text(line)?;
         let crlf = text.ends_with('\r');
         if crlf {
@@ -1591,8 +1739,8 @@ impl Attached {
         if !text.is_char_boundary(col) {
             return None;
         }
-        let ctx = doc.context_at_byte(offset);
-        let mode = Mode::of(&ctx, |at| doc.context_at_byte(start + at as usize));
+        let ctx = doc.context_at_line_col(line, &text, col as u32);
+        let mode = Mode::of(&ctx, |at| doc.context_at_line_col(line, &text, at));
         Some(CursorLine {
             line,
             start,
@@ -1723,10 +1871,20 @@ impl Attached {
         }
         let unit = indent_unit(view);
         let mode_at = |offset: usize| {
-            let line = doc.line_index().line_of(offset);
-            let start = doc.line_index().line_start(line);
-            let ctx = doc.context_at_byte(offset);
-            Mode::of(&ctx, |at| doc.context_at_byte(start + at as usize))
+            if offset == at.offset {
+                return at.mode;
+            }
+            if (at.start..=at.start + at.text.len()).contains(&offset) {
+                let col = (offset - at.start) as u32;
+                let ctx = doc.context_at_line_col(at.line, &at.text, col);
+                return Mode::of(&ctx, |pos| doc.context_at_line_col(at.line, &at.text, pos));
+            }
+            let (line, col) = doc.line_index().position(offset);
+            let Some(text) = doc.line_text(line) else {
+                return Mode::Text;
+            };
+            let ctx = doc.context_at_line_col(line, &text, col);
+            Mode::of(&ctx, |pos| doc.context_at_line_col(line, &text, pos))
         };
         let plan = on_enter_lines(&self.lines(doc), at.line, at.col, &mode_at, cfg, &unit);
         let Some(plan) = plan else {
@@ -2006,8 +2164,8 @@ struct EnvIndex {
     lines: RefCell<Vec<(u32, EnvLine)>>,
     /// The environment names seen, shared by the commands.
     names: RefCell<HashSet<Rc<str>>>,
-    /// A [`Self::schedule_fill`] idle is pending.
-    fill_scheduled: Cell<bool>,
+    /// Pending chunked [`Self::schedule_fill`] idle source (cancelled on detach).
+    fill_idle: RefCell<Option<glib::SourceId>>,
 }
 
 impl EnvIndex {
@@ -2017,29 +2175,198 @@ impl EnvIndex {
             unknown: Cell::new(lines as usize),
             lines: RefCell::default(),
             names: RefCell::default(),
-            fill_scheduled: Cell::new(false),
+            fill_idle: RefCell::new(None),
         }
     }
 
-    /// After a change of many lines (loading, a paste, a reload, a whole-text replacement),
-    /// classifies them from a high-priority idle callback (before GTK's layout and the next
-    /// frame), so that the next Enter or `}` does not pay for copying and reading the whole text
-    /// in its keystroke (1–2 ms on a 5k-line document, which `perf_typing_keys` measured).
+    /// Cancels any pending background fill idle callback.
+    fn cancel_fill(&self) {
+        if let Some(id) = self.fill_idle.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// After opening or changing many lines (loading, a paste, a reload, a whole-text
+    /// replacement), classifies them incrementally from a `LOW`-priority idle callback in
+    /// [`ENV_FILL_CHUNK`]-line slices (~80 KiB) within a [`ENV_FILL_BUDGET`] tick budget, so
+    /// frames stay smooth and the next Enter or `}` never copies the full buffer.
     fn schedule_fill(envs: &Rc<Self>, doc: &Weak<Document>) {
-        if envs.unknown.get() <= ENV_FILL_AT || envs.fill_scheduled.replace(true) {
+        if envs.unknown.get() <= ENV_FILL_AT || envs.fill_idle.borrow().is_some() {
             return;
         }
-        let (envs, doc) = (envs.clone(), doc.clone());
-        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-            envs.fill_scheduled.set(false);
-            if let Some(doc) = doc.upgrade() {
-                let count = doc.line_index().line_count();
-                if envs.needs_fill(count) {
-                    doc.with_text(|text| envs.fill(text, &doc.line_index()));
+        let (envs_cb, doc_cb) = (envs.clone(), doc.clone());
+        let id = glib::idle_add_local_full(glib::Priority::LOW, move || {
+            let Some(doc) = doc_cb.upgrade() else {
+                envs_cb.fill_idle.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            };
+            let start = std::time::Instant::now();
+            loop {
+                if !envs_cb.fill_chunk_from_doc(&doc, ENV_FILL_CHUNK) {
+                    envs_cb.fill_idle.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
+                if start.elapsed() >= ENV_FILL_BUDGET {
+                    return glib::ControlFlow::Continue;
                 }
             }
-            glib::ControlFlow::Break
         });
+        envs.fill_idle.replace(Some(id));
+    }
+
+    /// Ensures `marks` has `count` entries, resetting to all unknown when out of step.
+    fn sync_len(&self, count: u32) {
+        let mut marks = self.marks.borrow_mut();
+        if marks.len() != count as usize {
+            *marks = vec![ENV_UNKNOWN; count as usize];
+            self.lines.borrow_mut().clear();
+            self.names.borrow_mut().clear();
+            self.unknown.set(count as usize);
+        }
+    }
+
+    /// Classifies up to `max_lines` unknown lines of `doc` in one slice (~80 KiB for 2048 lines),
+    /// returning `true` while unknown lines remain.
+    fn fill_chunk_from_doc(&self, doc: &Document, max_lines: u32) -> bool {
+        let count = doc.line_index().line_count();
+        self.sync_len(count);
+        let before = self.unknown.get();
+        if before == 0 {
+            return false;
+        }
+        let first = {
+            let marks = self.marks.borrow();
+            marks
+                .iter()
+                .position(|&m| m == ENV_UNKNOWN)
+                .map(|i| i as u32)
+        };
+        let Some(lo) = first else {
+            self.unknown.set(0);
+            return false;
+        };
+        let hi = lo.saturating_add(max_lines.max(1)).min(count);
+        self.fill_unknown_in_range(doc, lo..hi);
+        let after = self.unknown.get();
+        after > 0 && after < before
+    }
+
+    /// Classifies every [`ENV_UNKNOWN`] line in `range` of `doc`, reading only the bounding
+    /// unknown span `[first_unknown, last_unknown]` in a single buffer slice.
+    fn fill_unknown_in_range(&self, doc: &Document, range: Range<u32>) {
+        if self.unknown.get() == 0 || range.is_empty() {
+            return;
+        }
+        let (lo, hi, count) = {
+            let marks = self.marks.borrow();
+            let count = marks.len() as u32;
+            let r_start = (range.start as usize).min(marks.len());
+            let r_end = (range.end as usize).min(marks.len());
+            let Some(first_rel) = marks[r_start..r_end].iter().position(|&m| m == ENV_UNKNOWN)
+            else {
+                return;
+            };
+            let last_rel = marks[r_start..r_end]
+                .iter()
+                .rposition(|&m| m == ENV_UNKNOWN)
+                .unwrap_or(first_rel);
+            (
+                (r_start + first_rel) as u32,
+                (r_start + last_rel + 1) as u32,
+                count,
+            )
+        };
+        if doc.gtk_lines_match()
+            && let Some(buffer) = doc.buffer()
+        {
+            let Some(start_iter) = i32::try_from(lo).ok().and_then(|l| buffer.iter_at_line(l))
+            else {
+                return;
+            };
+            let end_iter = if hi < count {
+                i32::try_from(hi)
+                    .ok()
+                    .and_then(|l| buffer.iter_at_line(l))
+                    .unwrap_or_else(|| buffer.end_iter())
+            } else {
+                buffer.end_iter()
+            };
+            let slice = buffer.slice(&start_iter, &end_iter, true);
+            let text = if hi < count {
+                slice.strip_suffix('\n').unwrap_or(slice.as_str())
+            } else {
+                slice.as_str()
+            };
+            self.classify_slice(lo, hi, text.split('\n'));
+        } else {
+            doc.with_text(|text| {
+                let index = doc.line_index();
+                if index.line_count() != count {
+                    return;
+                }
+                self.classify_slice(lo, hi, (lo..hi).map(|l| &text[index.line_range(l)]));
+            });
+        }
+    }
+
+    /// Classifies `iter` (lines `lo..hi`) for every line currently marked [`ENV_UNKNOWN`],
+    /// splicing discovered environment lines into `self.lines`.
+    fn classify_slice<'a>(&self, lo: u32, hi: u32, iter: impl Iterator<Item = &'a str>) {
+        let mut new_entries = Vec::new();
+        let mut learned = 0usize;
+        {
+            let mut marks = self.marks.borrow_mut();
+            if (hi as usize) > marks.len() {
+                return;
+            }
+            for (offset, line_text) in iter.enumerate() {
+                let line = lo + offset as u32;
+                if line >= hi {
+                    break;
+                }
+                let slot = &mut marks[line as usize];
+                if *slot != ENV_UNKNOWN {
+                    continue;
+                }
+                learned += 1;
+                if let Some(env) = self.read(line_text) {
+                    *slot = ENV_SOME;
+                    new_entries.push((line, env));
+                } else {
+                    *slot = ENV_NONE;
+                }
+            }
+        }
+        self.unknown.set(self.unknown.get().saturating_sub(learned));
+        if !new_entries.is_empty() {
+            self.splice_entries(lo, hi, new_entries);
+        }
+    }
+
+    /// Splices ascending `new_entries` (all with line numbers in `lo..hi` and disjoint from
+    /// existing entries) into `self.lines`.
+    fn splice_entries(&self, lo: u32, hi: u32, new_entries: Vec<(u32, EnvLine)>) {
+        let mut lines = self.lines.borrow_mut();
+        let p_lo = lines.partition_point(|(l, _)| *l < lo);
+        let p_hi = lines.partition_point(|(l, _)| *l < hi);
+        if p_lo == p_hi {
+            lines.splice(p_lo..p_lo, new_entries);
+            return;
+        }
+        let existing: Vec<(u32, EnvLine)> = lines.drain(p_lo..p_hi).collect();
+        let mut merged = Vec::with_capacity(existing.len() + new_entries.len());
+        let mut a = existing.into_iter().peekable();
+        let mut b = new_entries.into_iter().peekable();
+        while let (Some((la, _)), Some((lb, _))) = (a.peek(), b.peek()) {
+            if la < lb {
+                merged.push(a.next().unwrap());
+            } else {
+                merged.push(b.next().unwrap());
+            }
+        }
+        merged.extend(a);
+        merged.extend(b);
+        lines.splice(p_lo..p_lo, merged);
     }
 
     /// After a change: lines `[first, first + removed)` became `added` lines.
@@ -2071,31 +2398,21 @@ impl EnvIndex {
     /// Makes the marks describe `count` lines; true when so many are unknown that [`Self::fill`]
     /// should classify them all at once.
     fn needs_fill(&self, count: u32) -> bool {
-        let mut marks = self.marks.borrow_mut();
-        if marks.len() != count as usize {
-            *marks = vec![ENV_UNKNOWN; count as usize];
-            self.lines.borrow_mut().clear();
-            self.unknown.set(count as usize);
-        }
+        self.sync_len(count);
         self.unknown.get() > ENV_FILL_AT
     }
 
-    /// Classifies every line of `text` (cut by `index`).
+    /// Classifies every line of `text` (cut by `index`) in a single pass.
     fn fill(&self, text: &str, index: &LineIndex) {
-        if self.marks.borrow().len() != index.line_count() as usize {
+        let count = index.line_count();
+        if self.marks.borrow().len() != count as usize {
             return;
         }
-        let mut candidates: Vec<u32> = ["\\begin", "\\end", "\\item"]
-            .iter()
-            .flat_map(|word| text.match_indices(word).map(|(at, _)| index.line_of(at)))
-            .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
         self.names.borrow_mut().clear();
         let mut lines = Vec::new();
         let mut marks = self.marks.borrow_mut();
         marks.fill(ENV_NONE);
-        for line in candidates {
+        for line in 0..count {
             if let Some(env) = self.read(&text[index.line_range(line)]) {
                 marks[line as usize] = ENV_SOME;
                 lines.push((line, env));
@@ -2120,7 +2437,7 @@ impl EnvIndex {
             }
         });
         (!toks.is_empty()).then(|| EnvLine {
-            indent: leading_ws(text).into(),
+            indent: indent_of(text).into(),
             toks: toks.into_boxed_slice(),
         })
     }
@@ -2161,8 +2478,9 @@ impl EnvIndex {
         }
     }
 
-    /// Calls `f` for the known lines of `lines` with commands (see [`TextLines::for_env_lines`]).
-    fn visit(&self, lines: Range<u32>, rev: bool, f: &mut EnvVisitor<'_>) {
+    /// Calls `f` for the known lines of `lines` with commands (see [`TextLines::for_env_lines`]),
+    /// returning `ControlFlow::Break(())` if `f` stopped early.
+    fn visit(&self, lines: Range<u32>, rev: bool, f: &mut EnvVisitor<'_>) -> ControlFlow<()> {
         let known = self.lines.borrow();
         let lo = known.partition_point(|(l, _)| *l < lines.start);
         let hi = known.partition_point(|(l, _)| *l < lines.end);
@@ -2170,16 +2488,17 @@ impl EnvIndex {
         if rev {
             for entry in known[lo..hi].iter().rev() {
                 if call(entry).is_break() {
-                    return;
+                    return ControlFlow::Break(());
                 }
             }
         } else {
             for entry in &known[lo..hi] {
                 if call(entry).is_break() {
-                    return;
+                    return ControlFlow::Break(());
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -2195,8 +2514,7 @@ struct DocLines<'a> {
 impl DocLines<'_> {
     /// Whether GTK's lines are the document's.
     fn gtk_lines(&self) -> bool {
-        u32::try_from(self.buffer.line_count())
-            .is_ok_and(|n| n == self.doc.line_index().line_count())
+        self.doc.gtk_lines_match()
     }
 
     fn text(&self) -> &glib::GString {
@@ -2230,17 +2548,103 @@ impl TextLines for DocLines<'_> {
         self.text().get(range).map(Cow::Borrowed)
     }
 
+    fn paragraph_around(&self, line: u32) -> String {
+        if !self.gtk_lines() {
+            return paragraph_lines(self, line);
+        }
+        let count = self.line_count();
+        if line >= count {
+            return String::new();
+        }
+        let lo = line.saturating_sub(MAX_PARAGRAPH_LINES);
+        let hi = (line.saturating_add(1).saturating_add(MAX_PARAGRAPH_LINES)).min(count);
+        let Some(start) = i32::try_from(lo)
+            .ok()
+            .and_then(|l| self.buffer.iter_at_line(l))
+        else {
+            return String::new();
+        };
+        let end = if hi < count {
+            i32::try_from(hi)
+                .ok()
+                .and_then(|l| self.buffer.iter_at_line(l))
+                .unwrap_or_else(|| self.buffer.end_iter())
+        } else {
+            self.buffer.end_iter()
+        };
+        let slice = self.buffer.slice(&start, &end, true);
+        let text = if hi < count {
+            slice.strip_suffix('\n').unwrap_or(slice.as_str())
+        } else {
+            slice.as_str()
+        };
+        let window: Vec<&str> = text.split('\n').collect();
+        let rel = (line - lo) as usize;
+        if rel >= window.len() {
+            return String::new();
+        }
+        let blank = |s: &str| s.trim().is_empty();
+        let mut out = String::new();
+        for &l in window[..rel].iter().rev() {
+            if blank(l) {
+                break;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        for &l in &window[rel + 1..] {
+            if blank(l) {
+                break;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+
     fn for_env_lines(&self, lines: Range<u32>, rev: bool, f: &mut EnvVisitor<'_>) {
         let count = self.line_count();
-        if self.envs.needs_fill(count) {
-            self.envs.fill(self.text(), &self.doc.line_index());
-        }
+        self.envs.sync_len(count);
         let lines = lines.start.min(count)..lines.end.min(count);
-        // Lines changed since they were read.
-        for line in self.envs.unknown_in(lines.clone()) {
-            self.envs.learn(line, self.line(line).as_deref());
+        if self.envs.unknown.get() == 0 {
+            let _ = self.envs.visit(lines, rev, f);
+            return;
         }
-        self.envs.visit(lines, rev, f);
+        if !self.gtk_lines() {
+            if self.envs.needs_fill(count) {
+                self.envs.fill(self.text(), &self.doc.line_index());
+            } else {
+                for line in self.envs.unknown_in(lines.clone()) {
+                    self.envs.learn(line, self.line(line).as_deref());
+                }
+            }
+            let _ = self.envs.visit(lines, rev, f);
+            return;
+        }
+        // Fill unknown ranges in bounded chunks in the scan direction so early-breaking scans
+        // (e.g. `enclosing_env` or `env_end_line`) never read past the match and full scans
+        // never allocate a full-buffer copy.
+        if rev {
+            let mut cur = lines.end;
+            while cur > lines.start {
+                let start = cur.saturating_sub(ENV_FILL_CHUNK).max(lines.start);
+                self.envs.fill_unknown_in_range(self.doc, start..cur);
+                if self.envs.visit(start..cur, true, f).is_break() {
+                    return;
+                }
+                cur = start;
+            }
+        } else {
+            let mut cur = lines.start;
+            while cur < lines.end {
+                let end = cur.saturating_add(ENV_FILL_CHUNK).min(lines.end);
+                self.envs.fill_unknown_in_range(self.doc, cur..end);
+                if self.envs.visit(cur..end, false, f).is_break() {
+                    return;
+                }
+                cur = end;
+            }
+        }
     }
 }
 
@@ -2299,15 +2703,15 @@ mod tests {
         }
     }
 
-    /// Types `c` at `|` in `doc` (one `|` marks the cursor; its line is the line). Returns the
-    /// text with `|` at the new cursor, or `None` when the key goes through.
+    /// Types `c` at `|` (or `‸` when `doc` contains `‸`, for inputs holding literal `|`).
     fn type_char(doc: &str, c: char) -> Option<String> {
         type_char_with(doc, c, &cfg(), false)
     }
 
     fn type_char_with(doc: &str, c: char, cfg: &TypingCfg, next_auto: bool) -> Option<String> {
-        let cursor = doc.find('|').expect("a cursor");
-        let text = doc.replacen('|', "", 1);
+        let marker = if doc.contains('‸') { '‸' } else { '|' };
+        let cursor = doc.find(marker).expect("a cursor");
+        let text = doc.replacen(marker, "", 1);
         let mode_at = modes(&text);
         let lines = StrText::new(&text);
         let (line, col) = lines.position(cursor);
@@ -2325,7 +2729,7 @@ mod tests {
             env_unclosed(&text, start + from, name, from > at.before.len())
         };
         let plan = on_char(c, &at, cfg, &mut unclosed, "\n")?;
-        Some(render(&text, start, &plan))
+        Some(render_with(&text, start, &plan, marker))
     }
 
     fn backspace(doc: &str) -> Option<String> {
@@ -2333,8 +2737,9 @@ mod tests {
     }
 
     fn backspace_with(doc: &str, next_auto: bool) -> Option<String> {
-        let cursor = doc.find('|').expect("a cursor");
-        let text = doc.replacen('|', "", 1);
+        let marker = if doc.contains('‸') { '‸' } else { '|' };
+        let cursor = doc.find(marker).expect("a cursor");
+        let text = doc.replacen(marker, "", 1);
         let mode_at = modes(&text);
         let lines = StrText::new(&text);
         let (line, col) = lines.position(cursor);
@@ -2348,7 +2753,7 @@ mod tests {
             paragraph: &paragraph,
         };
         let plan = on_backspace(&at, &cfg())?;
-        Some(render(&text, at_line.start, &plan))
+        Some(render_with(&text, at_line.start, &plan, marker))
     }
 
     fn enter(doc: &str) -> Option<String> {
@@ -2365,6 +2770,10 @@ mod tests {
 
     /// The text after `plan` (offsets relative to `base`) with `|` at the cursor.
     fn render(text: &str, base: usize, plan: &Plan) -> String {
+        render_with(text, base, plan, '|')
+    }
+
+    fn render_with(text: &str, base: usize, plan: &Plan, marker: char) -> String {
         let shifted = Plan {
             edits: plan
                 .edits
@@ -2375,7 +2784,7 @@ mod tests {
             closer: plan.closer,
         };
         let mut out = shifted.apply_to(text);
-        out.insert(shifted.cursor, '|');
+        out.insert(shifted.cursor, marker);
         out
     }
 
@@ -2435,16 +2844,32 @@ mod tests {
             type_char("$\\left\\|$", '{').as_deref(),
             Some("$\\left\\{|\\right\\}$")
         );
+        assert_eq!(
+            type_char("$\\left\\|$", '|').as_deref(),
+            Some("$\\left\\||\\right\\|$")
+        );
         // Not in text, and not after a longer command.
         assert_eq!(type_char("\\left|", '|'), None);
         assert_eq!(
             type_char("$\\upleft|$", '(').as_deref(),
             Some("$\\upleft(|)$")
         );
-        // `)` types over `\right)`.
+        // `)` types over `\right)`, `}` / `\}` type over `\right\}`, `\|` types over `\right\|`.
         assert_eq!(
             type_char("$\\left(x|\\right)$", ')').as_deref(),
             Some("$\\left(x\\right)|$")
+        );
+        assert_eq!(
+            type_char("$\\left\\{x|\\right\\}$", '}').as_deref(),
+            Some("$\\left\\{x\\right\\}|$")
+        );
+        assert_eq!(
+            type_char("$\\left\\{x\\|\\right\\}$", '}').as_deref(),
+            Some("$\\left\\{x\\right\\}|$")
+        );
+        assert_eq!(
+            type_char("$\\left\\|x\\‸\\right\\|$", '|').as_deref(),
+            Some("$\\left\\|x\\right\\|‸$")
         );
     }
 
@@ -2549,7 +2974,7 @@ mod tests {
         // The commands of the lines in `envs` known for `lines`, as (line, kinds and names).
         fn known(envs: &EnvIndex, lines: Range<u32>) -> Vec<(u32, String)> {
             let mut out = Vec::new();
-            envs.visit(lines, false, &mut |line, indent, toks| {
+            let _ = envs.visit(lines, false, &mut |line, indent, toks| {
                 let toks: Vec<String> = toks
                     .iter()
                     .map(|t| format!("{:?}{}{}", t.kind, t.name, if t.first { "^" } else { "" }))
@@ -2600,7 +3025,7 @@ mod tests {
         );
         // Backwards, stopping early.
         let mut seen = Vec::new();
-        envs.visit(0..4, true, &mut |line, _, _| {
+        let _ = envs.visit(0..4, true, &mut |line, _, _| {
             seen.push(line);
             ControlFlow::Break(())
         });
@@ -2617,7 +3042,7 @@ mod tests {
         let two = "\\begin{proof}\n\\end{proof}";
         shared.fill(two, &LineIndex::new(two));
         let mut names = Vec::new();
-        shared.visit(0..2, false, &mut |_, _, toks| {
+        let _ = shared.visit(0..2, false, &mut |_, _, toks| {
             names.push(toks[0].name.clone());
             ControlFlow::Continue(())
         });
@@ -2657,7 +3082,7 @@ mod tests {
                 for l in listed {
                     let text = self.line(l).unwrap();
                     let toks = env_toks(&text, &mut |n| Rc::from(n));
-                    if f(l, leading_ws(&text), &toks).is_break() {
+                    if f(l, indent_of(&text), &toks).is_break() {
                         return;
                     }
                 }
@@ -2812,6 +3237,10 @@ mod tests {
             backspace("$\\left\\{|\\right\\}$").as_deref(),
             Some("$\\left\\|$")
         );
+        assert_eq!(
+            backspace("$\\left\\|‸\\right\\|$").as_deref(),
+            Some("$\\left\\‸$")
+        );
         // Not a pair: Backspace as usual.
         assert_eq!(backspace("a {x|}"), None);
         assert_eq!(backspace("a \\{|}"), None);
@@ -2921,9 +3350,19 @@ mod tests {
             enter(doc).as_deref(),
             Some("\\begin{itemize}\n  \\item first\n    more\n  \\item |\n\\end{itemize}\n")
         );
-        // A nested environment inside the item is skipped.
+        // A nested environment inside the item is skipped; `description` inserts `\item[|] `.
         let doc = "\\begin{description}\n  \\item[A] x\n  \\begin{proof}\n  \\end{proof}\n  done|\n\\end{description}\n";
-        assert!(enter(doc).unwrap().contains("done\n  \\item |\n"));
+        assert!(enter(doc).unwrap().contains("done\n  \\item[|] \n"));
+        assert_eq!(
+            enter("\\begin{description}|\n").as_deref(),
+            Some("\\begin{description}\n  \\item[|] \n\\end{description}\n")
+        );
+        // Empty `\item[|]` in `description` leaves the list.
+        let doc = "\\begin{description}\n  \\item[A] x\n  \\item[|] \n\\end{description}\nNext";
+        assert_eq!(
+            enter(doc).as_deref(),
+            Some("\\begin{description}\n  \\item[A] x\n\\end{description}\n|\nNext")
+        );
         // Not in a list, in math, in a comment, before an `\item`, or switched off.
         assert_eq!(enter("\\begin{proof}\n  text|\n\\end{proof}\n"), None);
         assert_eq!(

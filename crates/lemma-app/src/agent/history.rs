@@ -30,6 +30,7 @@
 //! entry recorded before it).
 
 use crate::document::DocRef;
+use crate::fsutil::{path_hash, unix_now, write_atomic};
 use crate::hooks::HookId;
 use crate::review_ui;
 use crate::window::WindowState;
@@ -44,9 +45,9 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Why a snapshot was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,33 +218,41 @@ struct Store {
     /// The newest written entry's `(hash, reason)` per file (kept by the job runner).
     newest: RefCell<HashMap<PathBuf, (u64, HistoryReason)>>,
     /// When each file last got (or was queued) a save entry.
-    last_save: RefCell<HashMap<PathBuf, u64>>,
+    last_save: RefCell<HashMap<PathBuf, Instant>>,
+    /// Overrides `history.min_interval_s` for this window (tests).
+    min_interval_override: Cell<Option<Duration>>,
     /// Saves within the interval: the newest text, written when the interval is over.
     waiting: RefCell<HashMap<PathBuf, (String, glib::SourceId)>>,
     jobs: async_channel::Sender<Job>,
     /// The other end of `jobs`, for [`Store::close`]: it writes what is still queued itself.
     queue: async_channel::Receiver<Job>,
     /// How many jobs that take the index's lock (writes and collections) the jobs thread is
-    /// running now.
-    busy: Arc<AtomicUsize>,
+    /// running now, paired with a condvar notified when it drops to 0.
+    busy: Arc<(Mutex<usize>, Condvar)>,
     saved_hook: Cell<Option<HookId>>,
 }
 
 /// Counts a job of the jobs thread in [`Store::busy`] until it ends.
-struct Busy(Arc<AtomicUsize>);
+struct Busy(Arc<(Mutex<usize>, Condvar)>);
 
 impl Busy {
     /// Counted from here, on the main thread, so that a close never misses it.
     fn start(store: &Weak<Store>) -> Option<Self> {
         let busy = store.upgrade()?.busy.clone();
-        busy.fetch_add(1, Ordering::SeqCst);
+        let mut count = busy.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        drop(count);
         Some(Self(busy))
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut count = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.1.notify_all();
+        }
     }
 }
 
@@ -260,12 +269,6 @@ fn store_of(state: &WindowState) -> Option<Rc<Store>> {
     })
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn next_group_id(unix: u64) -> u64 {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -275,10 +278,7 @@ fn next_group_id(unix: u64) -> u64 {
 
 /// The history directory of the project at `root`.
 pub fn project_dir(history_dir: &Path, root: &Path) -> PathBuf {
-    history_dir.join(format!(
-        "{:016x}",
-        fnv1a64(&[root.as_os_str().as_encoded_bytes()])
-    ))
+    history_dir.join(path_hash(root))
 }
 
 /// Called once per window after the agent controller exists (see the module docs).
@@ -289,10 +289,11 @@ pub fn install(state: &Rc<WindowState>) {
         dir: RefCell::new(None),
         newest: RefCell::new(HashMap::new()),
         last_save: RefCell::new(HashMap::new()),
+        min_interval_override: Cell::new(None),
         waiting: RefCell::new(HashMap::new()),
         jobs,
         queue: queue.clone(),
-        busy: Arc::default(),
+        busy: Arc::new((Mutex::new(0), Condvar::new())),
         saved_hook: Cell::new(None),
     });
     STORES.with(|s| {
@@ -349,11 +350,7 @@ pub fn all_entries(state: &Rc<WindowState>) -> impl Future<Output = Vec<HistoryE
             return Vec::new();
         };
         let (reply, answer) = async_channel::bounded(1);
-        if store
-            .jobs
-            .try_send(Job::AllEntries { dir, reply })
-            .is_err()
-        {
+        if store.jobs.try_send(Job::AllEntries { dir, reply }).is_err() {
             return Vec::new();
         }
         answer.recv().await.unwrap_or_default()
@@ -436,11 +433,7 @@ pub fn record(state: &Rc<WindowState>, path: &Path, text: &str, reason: HistoryR
 /// Records a batch of project files together as one grouped event in the project diff history
 /// (e.g. accepting or rejecting changes across one or more files). Files outside the project root
 /// are skipped.
-pub fn record_batch(
-    state: &Rc<WindowState>,
-    files: Vec<(PathBuf, String)>,
-    reason: HistoryReason,
-) {
+pub fn record_batch(state: &Rc<WindowState>, files: Vec<(PathBuf, String)>, reason: HistoryReason) {
     let Some(store) = store_of(state) else {
         return;
     };
@@ -518,6 +511,13 @@ pub fn flush(state: &Rc<WindowState>) -> impl Future<Output = ()> + use<> {
         if store.jobs.try_send(Job::Barrier(done)).is_ok() {
             let _ = wait.recv().await;
         }
+    }
+}
+
+/// Overrides `history.min_interval_s` for this window (tests).
+pub fn set_min_interval(state: &WindowState, delay: Duration) {
+    if let Some(store) = store_of(state) {
+        store.min_interval_override.set(Some(delay));
     }
 }
 
@@ -651,18 +651,21 @@ impl Store {
         {
             return;
         }
-        let now = unix_now();
-        let interval = u64::from(state.config.history.min_interval_s);
+        let now = Instant::now();
+        let interval = self
+            .min_interval_override
+            .get()
+            .unwrap_or_else(|| Duration::from_secs(u64::from(state.config.history.min_interval_s)));
         let last = self.last_save.borrow().get(path).copied();
         match last {
-            Some(last) if now < last.saturating_add(interval) => {
+            Some(last) if now.saturating_duration_since(last) < interval => {
                 let mut waiting = self.waiting.borrow_mut();
                 if let Some((waiting_text, _)) = waiting.get_mut(path) {
                     // The timer is running: it writes the newest text.
                     *waiting_text = text.to_owned();
                     return;
                 }
-                let delay = Duration::from_secs(last.saturating_add(interval) - now);
+                let delay = interval.saturating_sub(now.saturating_duration_since(last));
                 let weak = Rc::downgrade(self);
                 let key = path.to_path_buf();
                 let id = glib::timeout_add_local_once(delay, move || {
@@ -686,7 +689,9 @@ impl Store {
 
     fn write_save(&self, path: &Path, text: String) {
         let unix = unix_now();
-        self.last_save.borrow_mut().insert(path.to_path_buf(), unix);
+        self.last_save
+            .borrow_mut()
+            .insert(path.to_path_buf(), Instant::now());
         self.enqueue(vec![Pending {
             path: path.to_path_buf(),
             text,
@@ -715,9 +720,21 @@ impl Store {
         let deadline = Instant::now() + CLOSE_WAIT;
         // A job the jobs thread runs now ends first (the process may end right after this): a
         // write, or a collection, which holds the index's lock.
-        while self.busy.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        let (lock, cvar) = &*self.busy;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, result) = cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if result.timed_out() {
+                break;
+            }
         }
+        drop(count);
         let mut newest = self.newest.borrow().clone();
         while let Ok(job) = self.queue.try_recv() {
             // The other jobs only read, or collect garbage, which the next window does again.
@@ -863,26 +880,6 @@ fn read_index(dir: &Path) -> std::io::Result<Vec<IndexLine>> {
         .filter_map(|line| serde_json::from_str::<IndexLine>(line).ok())
         .filter(|line| line.entry().is_some())
         .collect())
-}
-
-/// Writes `bytes` to `path` through a private temporary file, flushed to the disk before it is
-/// renamed: after a crash of the machine an object is whole or missing (one left empty would
-/// never be written again, its name being its hash) and the index is the old one or the new.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    crate::fsutil::private_file_options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_data()
-        })
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
 }
 
 /// The lock on a project's index that [`lock_index`] took (none on a file system without locks);
@@ -1625,7 +1622,7 @@ mod tests {
             .write(true)
             .open(&object)
             .unwrap()
-            .set_modified(SystemTime::now() - ORPHAN_AGE * 2)
+            .set_modified(std::time::SystemTime::now() - ORPHAN_AGE * 2)
             .unwrap();
         let newest = open_dir(&dir, u64::MAX, u64::MAX, 200).unwrap();
         assert_eq!(newest.len(), 1);

@@ -29,18 +29,54 @@ use crate::window::WindowState;
 use adw::prelude::*;
 use lemma_agent::{AgentEvent, StopReason};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 /// The tag that tints the region being edited.
 pub const REGION_TAG: &str = "lemma-inline-region";
 /// The CSS class of the inline-edit popover.
 const POPOVER_CSS_CLASS: &str = "lemma-inline-edit";
+/// Prompts remembered per window for Up/Down recall in the inline-edit entry.
+const HISTORY_LEN: usize = 20;
+/// One-click mathematician prompt chips shown below the inline-edit entry.
+const QUICK_CHIPS: &[(&str, &str)] = &[
+    (
+        "Check proof",
+        "Check this proof for logical gaps, missing hypotheses, or edge cases",
+    ),
+    (
+        "Tighten prose",
+        "Tighten the prose for clarity while keeping mathematical notation intact",
+    ),
+    (
+        "Convert to align*",
+        "Convert the math in this region into an align* environment",
+    ),
+    (
+        "Expand steps",
+        "Expand the intermediate steps so the derivation is easier to follow",
+    ),
+];
+
+/// Alternate marks for the Paragraph vs Enclosing `<env>` scope toggle.
+struct ScopeMarks {
+    para_start: gtk::TextMark,
+    para_end: gtk::TextMark,
+    env_start: gtk::TextMark,
+    env_end: gtk::TextMark,
+}
 
 /// One open inline edit.
 struct Session {
     editor: Weak<Editor>,
     popover: gtk::Popover,
+    heading: gtk::Label,
     entry: gtk::Entry,
+    action_button: gtk::Button,
+    chips_row: adw::WrapBox,
+    scope_row: Option<gtk::Box>,
+    scope_marks: Option<ScopeMarks>,
+    status_row: gtk::Box,
     spinner: adw::Spinner,
     status: gtk::Label,
     start: gtk::TextMark,
@@ -55,11 +91,84 @@ struct Session {
     events: RefCell<Vec<super::SignalId>>,
     scroll: RefCell<Option<(glib::WeakRef<gtk::Adjustment>, glib::SignalHandlerId)>>,
     unrealize: RefCell<Option<glib::SignalHandlerId>>,
+    /// Currently recalled index into this window's inline prompt history.
+    recalled: Cell<Option<usize>>,
+    /// Draft text saved before stepping into history with Up.
+    draft: RefCell<String>,
+    /// True while Up/Down recall sets the entry text.
+    recalling: Cell<bool>,
 }
 
 thread_local! {
     static SESSIONS: RefCell<Vec<(glib::WeakRef<adw::ApplicationWindow>, Rc<Session>)>> =
         const { RefCell::new(Vec::new()) };
+    static HISTORIES: RefCell<Vec<(glib::WeakRef<adw::ApplicationWindow>, VecDeque<String>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn remember_prompt(state: &WindowState, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    HISTORIES.with_borrow_mut(|histories| {
+        histories.retain(|(w, _)| w.upgrade().is_some());
+        let list = if let Some((_, list)) = histories
+            .iter_mut()
+            .find(|(w, _)| w.upgrade().as_ref() == Some(&state.window))
+        {
+            list
+        } else {
+            histories.push((state.window.downgrade(), VecDeque::new()));
+            &mut histories.last_mut().expect("just pushed").1
+        };
+        if list.back().is_some_and(|last| last == text) {
+            return;
+        }
+        if list.len() == HISTORY_LEN {
+            list.pop_front();
+        }
+        list.push_back(text.to_owned());
+    });
+}
+
+fn recall_prompt(state: &WindowState, session: &Session, older: bool) -> bool {
+    if session.running.get() {
+        return false;
+    }
+    HISTORIES.with_borrow_mut(|histories| {
+        histories.retain(|(w, _)| w.upgrade().is_some());
+        let Some((_, list)) = histories
+            .iter()
+            .find(|(w, _)| w.upgrade().as_ref() == Some(&state.window))
+        else {
+            return false;
+        };
+        let len = list.len();
+        if len == 0 {
+            return false;
+        }
+        let recalled = session.recalled.get();
+        let next = match (recalled, older) {
+            (None, true) => {
+                session.draft.replace(session.entry.text().to_string());
+                Some(len - 1)
+            }
+            (Some(i), true) if i > 0 => Some(i - 1),
+            (Some(i), false) if i + 1 < len => Some(i + 1),
+            (Some(_), false) => None,
+            _ => return false,
+        };
+        let text = match next {
+            Some(i) => list.get(i).cloned().unwrap_or_default(),
+            None => session.draft.borrow().clone(),
+        };
+        session.recalled.set(next);
+        session.recalling.set(true);
+        session.entry.set_text(&text);
+        session.entry.set_position(-1);
+        session.recalling.set(false);
+        true
+    })
 }
 
 fn current(state: &WindowState) -> Option<Rc<Session>> {
@@ -83,6 +192,7 @@ fn set_session(state: &WindowState, session: Option<Rc<Session>>) {
 
 /// Adds `win.agent-inline-edit` (see the module docs).
 pub fn install(state: &Rc<WindowState>) {
+    crate::build_ui::install_css_once("agent-inline", CSS);
     let action = gio::SimpleAction::new("agent-inline-edit", None);
     let weak = Rc::downgrade(state);
     action.connect_activate(move |_, _| {
@@ -163,9 +273,21 @@ pub fn paragraph_bounds(at: &gtk::TextIter) -> (gtk::TextIter, gtk::TextIter) {
 
 /// Opens the inline-edit popover in `editor` (see the module docs).
 pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
+    crate::build_ui::install_css_once("agent-inline", CSS);
     let Some(controller) = state.agent_controller().cloned() else {
         return;
     };
+    if let Some(old) = current(state) {
+        if old.running.get() {
+            if !old.popover.is_visible() {
+                place(&old);
+                old.popover.popup();
+            }
+            old.entry.grab_focus();
+            return;
+        }
+        close(state, &old, Unparent::Now);
+    }
     if panel::is_busy(&controller) {
         state.toast(&format!(
             "{} is still working on the last request; wait for it or stop it",
@@ -173,17 +295,24 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         ));
         return;
     }
-    if let Some(old) = current(state) {
-        if old.running.get() {
-            state.toast("An inline edit is still running");
-            return;
-        }
-        close(state, &old, Unparent::Now);
-    }
     let buffer = editor.buffer();
-    let (start, end) = buffer
-        .selection_bounds()
-        .unwrap_or_else(|| paragraph_bounds(&buffer.iter_at_mark(&buffer.get_insert())));
+    let selection = buffer.selection_bounds();
+    let (start, end, env_scope) = match selection {
+        Some((s, e)) => (s, e, None),
+        None => {
+            let cursor = buffer.iter_at_mark(&buffer.get_insert());
+            let (ps, pe) = paragraph_bounds(&cursor);
+            let doc = editor.document();
+            let env_scope = crate::editor::pairs::enclosing_env(editor, doc.byte_offset(&cursor))
+                .filter(|span| is_scope_env(&span.name))
+                .and_then(|span| {
+                    let es = doc.iter_at_byte(span.begin.start)?;
+                    let ee = doc.iter_at_byte(span.end.end)?;
+                    Some((span.name, es, ee))
+                });
+            (ps, pe, env_scope)
+        }
+    };
     let start_mark = buffer.create_mark(None, &start, true);
     let end_mark = buffer.create_mark(None, &end, false);
     let tag = region_tag(buffer);
@@ -192,20 +321,86 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     let (a, b) = line_span(&start, &end);
     let name = editor.document().display_name();
     let heading = gtk::Label::builder()
-        .label(if a == b {
-            format!("Edit line {a} of {name} with {}", who(state))
-        } else {
-            format!("Edit lines {a}–{b} of {name} with {}", who(state))
-        })
+        .label(heading_text(a, b, &name, &who(state)))
         .xalign(0.0)
         .build();
     heading.add_css_class("caption-heading");
     heading.add_css_class("dim-label");
+
+    let (scope_row, scope_buttons, scope_marks) =
+        if let Some((env_name, env_start, env_end)) = env_scope {
+            let (ea, eb) = line_span(&env_start, &env_end);
+            let env_label = if ea == eb {
+                format!("Enclosing {env_name} (L{ea})")
+            } else {
+                format!("Enclosing {env_name} (L{ea}–{eb})")
+            };
+            let para_btn = gtk::ToggleButton::builder()
+                .label("Paragraph")
+                .active(true)
+                .build();
+            para_btn.update_property(&[gtk::accessible::Property::Label("Edit paragraph scope")]);
+            let env_btn = gtk::ToggleButton::builder()
+                .label(&env_label)
+                .group(&para_btn)
+                .build();
+            env_btn.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Edit enclosing {env_name} environment"
+            ))]);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("linked");
+            row.add_css_class("lemma-inline-scope");
+            row.set_halign(gtk::Align::Start);
+            row.append(&para_btn);
+            row.append(&env_btn);
+            let marks = ScopeMarks {
+                para_start: buffer.create_mark(None, &start, true),
+                para_end: buffer.create_mark(None, &end, false),
+                env_start: buffer.create_mark(None, &env_start, true),
+                env_end: buffer.create_mark(None, &env_end, false),
+            };
+            (Some(row), Some((para_btn, env_btn)), Some(marks))
+        } else {
+            (None, None, None)
+        };
+
     let entry = gtk::Entry::builder()
         .placeholder_text("Describe the change, then press Enter")
-        .width_chars(42)
+        .width_chars(38)
+        .hexpand(true)
         .activates_default(false)
         .build();
+    entry.update_property(&[gtk::accessible::Property::Label("Inline edit instruction")]);
+    let action_button = gtk::Button::builder()
+        .icon_name("go-up-symbolic")
+        .tooltip_text("Send (Enter)")
+        .valign(gtk::Align::Center)
+        .sensitive(false)
+        .build();
+    action_button.add_css_class("circular");
+    action_button.add_css_class("suggested-action");
+    action_button.update_property(&[gtk::accessible::Property::Label("Send inline edit")]);
+    let entry_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    entry_row.append(&entry);
+    entry_row.append(&action_button);
+
+    let chips_row = adw::WrapBox::builder()
+        .child_spacing(4)
+        .line_spacing(4)
+        .build();
+    chips_row.add_css_class("lemma-inline-chips");
+    let mut chip_buttons: Vec<(gtk::Button, &'static str)> = Vec::with_capacity(QUICK_CHIPS.len());
+    for &(label, prompt) in QUICK_CHIPS {
+        let chip = gtk::Button::builder()
+            .label(label)
+            .tooltip_text(prompt)
+            .build();
+        chip.add_css_class("flat");
+        chip.add_css_class("lemma-inline-chip");
+        chips_row.append(&chip);
+        chip_buttons.push((chip, prompt));
+    }
+
     let spinner = adw::Spinner::new();
     spinner.set_visible(false);
     let status = gtk::Label::builder()
@@ -217,6 +412,7 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     status_row.append(&spinner);
     status_row.append(&status);
+    status_row.set_visible(false);
     let hint = gtk::Label::builder()
         .label("Enter sends · Esc cancels")
         .xalign(0.0)
@@ -224,12 +420,16 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     hint.add_css_class("caption");
     hint.add_css_class("dim-label");
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    content.set_margin_top(4);
-    content.set_margin_bottom(4);
-    content.set_margin_start(4);
-    content.set_margin_end(4);
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(6);
+    content.set_margin_end(6);
     content.append(&heading);
-    content.append(&entry);
+    if let Some(scope_row) = &scope_row {
+        content.append(scope_row);
+    }
+    content.append(&entry_row);
+    content.append(&chips_row);
     content.append(&status_row);
     content.append(&hint);
     let popover = gtk::Popover::builder()
@@ -245,7 +445,13 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     let session = Rc::new(Session {
         editor: Rc::downgrade(editor),
         popover: popover.clone(),
+        heading,
         entry: entry.clone(),
+        action_button: action_button.clone(),
+        chips_row,
+        scope_row,
+        scope_marks,
+        status_row,
         spinner,
         status,
         start: start_mark,
@@ -256,23 +462,95 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         events: RefCell::new(Vec::new()),
         scroll: RefCell::new(None),
         unrealize: RefCell::new(None),
+        recalled: Cell::new(None),
+        draft: RefCell::new(String::new()),
+        recalling: Cell::new(false),
     });
     set_session(state, Some(session.clone()));
 
+    if let Some((para_btn, env_btn)) = scope_buttons {
+        let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+        para_btn.connect_toggled(move |btn| {
+            if btn.is_active()
+                && let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade())
+            {
+                apply_scope(&state, &session, false);
+            }
+        });
+        let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+        env_btn.connect_toggled(move |btn| {
+            if btn.is_active()
+                && let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade())
+            {
+                apply_scope(&state, &session, true);
+            }
+        });
+    }
+    for (chip, prompt) in chip_buttons {
+        let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+        chip.connect_clicked(move |_| {
+            let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade()) else {
+                return;
+            };
+            if session.running.get() {
+                return;
+            }
+            session.entry.set_text(prompt);
+            session.entry.set_position(-1);
+            submit(&state, prompt);
+        });
+    }
+
+    let ses = Rc::downgrade(&session);
+    entry.connect_changed(move |entry| {
+        if let Some(session) = ses.upgrade() {
+            if !session.recalling.get() {
+                session.recalled.set(None);
+            }
+            if !session.running.get() {
+                session
+                    .action_button
+                    .set_sensitive(!entry.text().trim().is_empty());
+            }
+        }
+    });
     let weak = Rc::downgrade(state);
     entry.connect_activate(move |entry| {
         if let Some(state) = weak.upgrade() {
             submit(&state, &entry.text());
         }
     });
+    let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+    action_button.connect_clicked(move |_| {
+        let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade()) else {
+            return;
+        };
+        if session.running.get() {
+            cancel(&state);
+        } else {
+            submit(&state, &session.entry.text());
+        }
+    });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = Rc::downgrade(state);
-    keys.connect_key_pressed(move |_, keyval, _, _| {
-        if keyval == gtk::gdk::Key::Escape
+    let (weak, ses) = (Rc::downgrade(state), Rc::downgrade(&session));
+    keys.connect_key_pressed(move |_, keyval, _, mods| {
+        use gtk::gdk::{Key, ModifierType as M};
+        if keyval == Key::Escape
             && let Some(state) = weak.upgrade()
         {
             cancel(&state);
+            return glib::Propagation::Stop;
+        }
+        let modified = mods.intersects(
+            M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK,
+        );
+        let older = matches!(keyval, Key::Up | Key::KP_Up);
+        if (older || matches!(keyval, Key::Down | Key::KP_Down))
+            && !modified
+            && let (Some(state), Some(session)) = (weak.upgrade(), ses.upgrade())
+            && recall_prompt(&state, &session, older)
+        {
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
@@ -314,6 +592,101 @@ pub fn open(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     entry.grab_focus();
 }
 
+/// Environments that merit a one-click scope toggle ("Paragraph" vs "Enclosing <env>")
+/// when Ctrl+K opens without an explicit selection.
+fn is_scope_env(name: &str) -> bool {
+    let base = name.strip_suffix('*').unwrap_or(name);
+    matches!(
+        base,
+        "proof"
+            | "theorem"
+            | "thm"
+            | "lemma"
+            | "lem"
+            | "proposition"
+            | "prop"
+            | "corollary"
+            | "cor"
+            | "conjecture"
+            | "conj"
+            | "definition"
+            | "defn"
+            | "def"
+            | "remark"
+            | "rem"
+            | "example"
+            | "ex"
+            | "exercise"
+            | "claim"
+            | "fact"
+            | "assumption"
+            | "axiom"
+            | "notation"
+            | "observation"
+            | "problem"
+            | "solution"
+            | "question"
+            | "align"
+            | "alignat"
+            | "equation"
+            | "gather"
+            | "multline"
+            | "flalign"
+            | "eqnarray"
+            | "subequations"
+    )
+}
+
+fn heading_text(a: i32, b: i32, name: &str, agent: &str) -> String {
+    if a == b {
+        format!("Edit line {a} of {name} with {agent}")
+    } else {
+        format!("Edit lines {a}–{b} of {name} with {agent}")
+    }
+}
+
+/// Switches the active inline-edit region between the cursor's paragraph and the enclosing
+/// theorem/proof/math environment, keeping keyboard focus in the instruction entry.
+fn apply_scope(state: &WindowState, session: &Session, use_env: bool) {
+    if session.running.get() {
+        return;
+    }
+    let (Some(editor), Some(marks)) = (session.editor.upgrade(), &session.scope_marks) else {
+        return;
+    };
+    let buffer = editor.buffer();
+    let (target_start_mark, target_end_mark) = if use_env {
+        (&marks.env_start, &marks.env_end)
+    } else {
+        (&marks.para_start, &marks.para_end)
+    };
+    if session.start.is_deleted()
+        || session.end.is_deleted()
+        || target_start_mark.is_deleted()
+        || target_end_mark.is_deleted()
+    {
+        return;
+    }
+    let old_start = buffer.iter_at_mark(&session.start);
+    let old_end = buffer.iter_at_mark(&session.end);
+    if let Some(tag) = buffer.tag_table().lookup(REGION_TAG) {
+        buffer.remove_tag(&tag, &old_start, &old_end);
+    }
+    let new_start = buffer.iter_at_mark(target_start_mark);
+    let new_end = buffer.iter_at_mark(target_end_mark);
+    buffer.move_mark(&session.start, &new_start);
+    buffer.move_mark(&session.end, &new_end);
+    let tag = region_tag(buffer);
+    buffer.apply_tag(&tag, &new_start, &new_end);
+    let (a, b) = line_span(&new_start, &new_end);
+    let name = editor.document().display_name();
+    session
+        .heading
+        .set_label(&heading_text(a, b, &name, &who(state)));
+    place(session);
+    session.entry.grab_focus();
+}
+
 /// Points the popover at the region's last line.
 fn place(session: &Session) {
     let Some(editor) = session.editor.upgrade() else {
@@ -338,17 +711,60 @@ fn place(session: &Session) {
 }
 
 fn region_tag(buffer: &sourceview5::Buffer) -> gtk::TextTag {
+    let accent = adw::StyleManager::default().accent_color_rgba();
+    let bg = gtk::gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.16);
+    let para_bg = gtk::gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.08);
     let table = buffer.tag_table();
     if let Some(tag) = table.lookup(REGION_TAG) {
+        tag.set_background_rgba(Some(&bg));
+        tag.set_paragraph_background_rgba(Some(&para_bg));
         return tag;
     }
     let tag = gtk::TextTag::builder()
         .name(REGION_TAG)
-        .background_rgba(&gtk::gdk::RGBA::new(0.21, 0.52, 0.89, 0.13))
-        .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.21, 0.52, 0.89, 0.07))
+        .background_rgba(&bg)
+        .paragraph_background_rgba(&para_bg)
         .build();
     table.add(&tag);
     tag
+}
+
+fn set_status(session: &Session, text: &str, is_error: bool) {
+    session.status.set_text(text);
+    if is_error {
+        session.status.remove_css_class("dim-label");
+        session.status.add_css_class("error");
+    } else {
+        session.status.remove_css_class("error");
+        session.status.add_css_class("dim-label");
+    }
+    session.status_row.set_visible(!text.is_empty());
+}
+
+fn set_action_running(session: &Session, running: bool) {
+    if running {
+        session
+            .action_button
+            .set_icon_name("media-playback-stop-symbolic");
+        session.action_button.set_tooltip_text(Some("Cancel (Esc)"));
+        session
+            .action_button
+            .update_property(&[gtk::accessible::Property::Label("Cancel inline edit")]);
+        session.action_button.remove_css_class("suggested-action");
+        session.action_button.add_css_class("destructive-action");
+        session.action_button.set_sensitive(true);
+    } else {
+        session.action_button.set_icon_name("go-up-symbolic");
+        session.action_button.set_tooltip_text(Some("Send (Enter)"));
+        session
+            .action_button
+            .update_property(&[gtk::accessible::Property::Label("Send inline edit")]);
+        session.action_button.remove_css_class("destructive-action");
+        session.action_button.add_css_class("suggested-action");
+        session
+            .action_button
+            .set_sensitive(!session.entry.text().trim().is_empty());
+    }
 }
 
 /// 1-based first and last line of `[start, end)` (a region ending at a line start does not
@@ -424,15 +840,21 @@ pub fn submit(state: &Rc<WindowState>, instruction: &str) {
     follow_turn(state, &session, &controller);
     session.error.replace(None);
     session.running.set(true);
+    session.popover.set_autohide(false);
     // Read-only rather than insensitive: an insensitive entry loses the focus without a
     // focus-out, and GtkText then warns from its cursor blink ("did not receive a focus-out
     // event"); the entry also keeps the focus, so Esc still reaches the popover.
     session.entry.set_editable(false);
+    session.chips_row.set_visible(false);
+    if let Some(scope_row) = &session.scope_row {
+        scope_row.set_sensitive(false);
+    }
+    set_action_running(&session, true);
     session.spinner.set_visible(true);
-    session
-        .status
-        .set_text(&format!("{} is editing…", who(state)));
-    if !panel::send_prompt(state, blocks, origin) {
+    set_status(&session, &format!("{} is editing…", who(state)), false);
+    if panel::send_prompt(state, blocks, origin) {
+        remember_prompt(state, instruction);
+    } else {
         let busy = format!("{} is busy; try again when it has finished", who(state));
         finish(state, &session, Some(&busy));
     }
@@ -493,16 +915,18 @@ fn follow_turn(state: &Rc<WindowState>, session: &Rc<Session>, controller: &Rc<A
         match event {
             AgentEvent::ToolCall { title, kind, .. } => {
                 let (name, _) = panel::tool_display(title, kind);
-                session.status.set_text(&format!("{name}…"));
+                set_status(&session, &format!("{name}…"), false);
             }
             AgentEvent::Permission { .. } => {
-                session
-                    .status
-                    .set_text("Waiting for your answer in the agent panel");
+                set_status(
+                    &session,
+                    "Waiting for your answer in the agent panel",
+                    false,
+                );
             }
             AgentEvent::Error(message) => {
                 let message = super::markdown::without_nul(message).into_owned();
-                session.status.set_text(&message);
+                set_status(&session, &message, true);
                 session.error.replace(Some(message));
             }
             AgentEvent::TurnEnded(reason) => {
@@ -553,6 +977,7 @@ fn follow_turn(state: &Rc<WindowState>, session: &Rc<Session>, controller: &Rc<A
 /// and lets the user try again.
 fn finish(state: &Rc<WindowState>, session: &Rc<Session>, error: Option<&str>) {
     session.running.set(false);
+    session.popover.set_autohide(true);
     session.spinner.set_visible(false);
     if let Some(controller) = state.agent_controller() {
         for id in session.events.take() {
@@ -561,11 +986,16 @@ fn finish(state: &Rc<WindowState>, session: &Rc<Session>, error: Option<&str>) {
     }
     match error {
         Some(message) => {
-            session
-                .status
-                .set_text(&super::markdown::without_nul(message));
+            let clean = super::markdown::without_nul(message);
+            set_status(session, &clean, true);
             session.entry.set_editable(true);
+            session.chips_row.set_visible(true);
+            if let Some(scope_row) = &session.scope_row {
+                scope_row.set_sensitive(true);
+            }
+            set_action_running(session, false);
             if !session.popover.is_visible() {
+                state.toast(&clean);
                 close(state, session, Unparent::Now);
             }
         }
@@ -587,6 +1017,7 @@ pub fn cancel(state: &Rc<WindowState>) {
         controller.cancel();
     }
     session.running.set(false);
+    session.popover.set_autohide(true);
     // Esc arrives inside the popover's key handling: unparent it afterwards.
     close(state, &session, Unparent::Later);
 }
@@ -637,6 +1068,18 @@ fn close(state: &WindowState, session: &Rc<Session>, unparent: Unparent) {
             }
             buffer.delete_mark(&session.start);
             buffer.delete_mark(&session.end);
+        }
+        if let Some(marks) = &session.scope_marks {
+            for mark in [
+                &marks.para_start,
+                &marks.para_end,
+                &marks.env_start,
+                &marks.env_end,
+            ] {
+                if !mark.is_deleted() {
+                    buffer.delete_mark(mark);
+                }
+            }
         }
     }
     let popover = session.popover.clone();
@@ -692,9 +1135,33 @@ fn close(state: &WindowState, session: &Rc<Session>, unparent: Unparent) {
     }
 }
 
+const CSS: &str = "
+.lemma-inline-chip { min-height: 22px; padding: 1px 8px; border-radius: 999px; font-size: 0.84em; border: 1px solid var(--border-color); background-color: alpha(currentColor, 0.04); }
+.lemma-inline-chip:hover { background-color: alpha(currentColor, 0.10); border-color: color-mix(in srgb, var(--accent-color) 55%, var(--border-color)); }
+.lemma-inline-scope button { min-height: 24px; padding: 1px 8px; font-size: 0.84em; }
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_env_detection_and_heading() {
+        for env in ["proof", "theorem", "lemma", "align", "align*", "equation*"] {
+            assert!(is_scope_env(env), "{env}");
+        }
+        for env in ["document", "itemize", "figure", "table", "abstract"] {
+            assert!(!is_scope_env(env), "{env}");
+        }
+        assert_eq!(
+            heading_text(5, 5, "main.tex", "Claude"),
+            "Edit line 5 of main.tex with Claude"
+        );
+        assert_eq!(
+            heading_text(5, 12, "main.tex", "Claude"),
+            "Edit lines 5–12 of main.tex with Claude"
+        );
+    }
 
     #[test]
     fn prompt_text() {

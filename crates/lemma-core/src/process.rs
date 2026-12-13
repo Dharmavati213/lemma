@@ -1,8 +1,21 @@
-//! Starting programs: without a console window on Windows, and (on Windows) as a [`Job`] that can
-//! be stopped as a whole, the counterpart of a Unix process group.
+//! Starting programs: without a console window on Windows, as a [`Job`] / Unix process group,
+//! and [`run_with_timeout`] for bounded, pipe-deadlock-free execution with optional cancellation.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::{self, Read, Write};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Cap on captured stdout bytes (excess is still drained so the child never blocks on a full pipe).
+const MAX_STDOUT_BYTES: usize = 16 << 20;
+/// Cap on captured stderr bytes (excess is still drained so the child never blocks on a full pipe).
+const MAX_STDERR_BYTES: usize = 1 << 20;
+/// Interval for checking an external `cancel: Option<&AtomicBool>` while parked on the watchdog
+/// condvar. Unused (zero polling) when `cancel` is `None`.
+const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
 /// `Command::new(program)`. On Windows the program gets no console window: Lemma is a GUI
 /// program, and every console program it starts (latexmk, git, node, …) would otherwise open a
@@ -16,6 +29,258 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         command.creation_flags(windows::NO_WINDOW);
     }
     command
+}
+
+/// Output and termination state returned by [`run_with_timeout`].
+#[derive(Debug)]
+pub struct RunOutput {
+    /// Exit status of the child process, or `None` when timed out or cancelled.
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Runs `cmd` in its own process group (Unix `setpgid(0, 0)`) or job object (Windows
+/// `KILL_ON_JOB_CLOSE`), optionally feeding `stdin` and capturing `stdout`/`stderr` concurrently
+/// inside [`std::thread::scope`] so pipes never deadlock and all I/O threads are joined before
+/// returning.
+///
+/// On timeout or when `cancel` becomes `true`, kills the entire process group / job and reaps
+/// the child process.
+pub fn run_with_timeout(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<RunOutput> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(RunOutput {
+            status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    let (mut child, pgid) = {
+        use std::os::unix::process::CommandExt as _;
+        let child = cmd.process_group(0).spawn()?;
+        let pgid = child.id();
+        (child, pgid)
+    };
+    #[cfg(windows)]
+    let (mut child, job) = windows::Job::spawn(cmd)?;
+
+    let kill_target = || {
+        #[cfg(unix)]
+        kill_process_group(pgid);
+        #[cfg(windows)]
+        job.terminate(1);
+    };
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    struct WatchState {
+        exited: bool,
+        timed_out: bool,
+        cancelled: bool,
+    }
+
+    let watch = (
+        Mutex::new(WatchState {
+            exited: false,
+            timed_out: false,
+            cancelled: false,
+        }),
+        Condvar::new(),
+    );
+
+    thread::scope(|scope| {
+        if let (Some(mut pipe), Some(input)) = (stdin_pipe, stdin)
+            && let Err(e) = thread::Builder::new()
+                .name("lemma-run-stdin".into())
+                .spawn_scoped(scope, move || {
+                    // Child exiting early closes the pipe; that is not an error here.
+                    let _ = pipe.write_all(input);
+                })
+        {
+            kill_target();
+            let _ = child.wait();
+            return Err(e);
+        }
+
+        let stdout_handle = match thread::Builder::new()
+            .name("lemma-run-stdout".into())
+            .spawn_scoped(scope, move || {
+                stdout_pipe.map_or_else(Vec::new, |p| read_capped_and_drain(p, MAX_STDOUT_BYTES))
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                kill_target();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let stderr_handle = match thread::Builder::new()
+            .name("lemma-run-stderr".into())
+            .spawn_scoped(scope, move || {
+                stderr_pipe.map_or_else(Vec::new, |p| read_capped_and_drain(p, MAX_STDERR_BYTES))
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                kill_target();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let deadline = Instant::now().checked_add(timeout);
+        let watch_ref = &watch;
+        let kill_ref = &kill_target;
+        if let Err(e) = thread::Builder::new()
+            .name("lemma-run-watch".into())
+            .spawn_scoped(scope, move || {
+                let (lock, cvar) = watch_ref;
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !state.exited {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        state.cancelled = true;
+                        kill_ref();
+                        break;
+                    }
+                    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                    if remaining == Some(Duration::ZERO) {
+                        state.timed_out = true;
+                        kill_ref();
+                        break;
+                    }
+                    let wait_for = match (cancel.is_some(), remaining) {
+                        (true, Some(rem)) => Some(rem.min(CANCEL_CHECK_INTERVAL)),
+                        (true, None) => Some(CANCEL_CHECK_INTERVAL),
+                        (false, rem) => rem,
+                    };
+                    state = match wait_for {
+                        Some(dur) => {
+                            cvar.wait_timeout(state, dur)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .0
+                        }
+                        None => cvar
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    };
+                }
+            })
+        {
+            kill_target();
+            let _ = child.wait();
+            return Err(e);
+        }
+
+        #[cfg(unix)]
+        let (wait_res, timed_out, cancelled) = {
+            // Wait without reaping so the zombie reserves `pgid` until the watchdog sees `exited`.
+            wait_pid_no_reap(pgid);
+            let (timed_out, cancelled) = {
+                let (lock, cvar) = &watch;
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.exited = true;
+                cvar.notify_all();
+                (state.timed_out, state.cancelled)
+            };
+            let wait_res = child.wait();
+            (wait_res, timed_out, cancelled)
+        };
+
+        #[cfg(windows)]
+        let (wait_res, timed_out, cancelled) = {
+            let wait_res = child.wait();
+            let (timed_out, cancelled) = {
+                let (lock, cvar) = &watch;
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.exited = true;
+                cvar.notify_all();
+                (state.timed_out, state.cancelled)
+            };
+            (wait_res, timed_out, cancelled)
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        let status = if timed_out || cancelled {
+            None
+        } else {
+            Some(wait_res?)
+        };
+        Ok(RunOutput {
+            status,
+            stdout,
+            stderr,
+            timed_out,
+            cancelled,
+        })
+    })
+}
+
+fn read_capped_and_drain(mut pipe: impl Read, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = pipe.by_ref().take(cap as u64).read_to_end(&mut out);
+    let _ = io::copy(&mut pipe, &mut io::sink());
+    out
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) {
+    if let Ok(pgid) = libc::pid_t::try_from(pgid)
+        && pgid > 1
+    {
+        // SAFETY: killpg only sends a signal to the child's own process group (process_group(0)).
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_pid_no_reap(pid: u32) {
+    let id = pid as libc::id_t;
+    // SAFETY: a zeroed siginfo_t is valid for waitid to populate; WNOWAIT leaves the child
+    // unreaped so its PID/PGID cannot be recycled before the watchdog observes `exited = true`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        while libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        ) == -1
+        {
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -200,11 +465,11 @@ mod windows {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
+    #[cfg(windows)]
     #[test]
     fn a_job_ends_the_process_and_its_children() {
         // cmd waits for its child, ping; terminating the job ends both.
@@ -222,5 +487,70 @@ mod tests {
         assert!(!job.has_processes(), "every process in the job ended");
         let _ = child.wait();
         assert!(!is_running(u32::MAX - 3));
+    }
+
+    #[test]
+    fn run_with_timeout_reports_missing_binary() {
+        let mut cmd = command("lemma-no-such-binary-for-test");
+        let err = run_with_timeout(&mut cmd, None, Duration::from_secs(2), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn run_with_timeout_pre_cancelled_does_not_spawn() {
+        let cancel = AtomicBool::new(true);
+        let mut cmd = command("lemma-no-such-binary-for-test");
+        let out = run_with_timeout(&mut cmd, None, Duration::from_secs(2), Some(&cancel)).unwrap();
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(out.status.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_captures_stdin_stdout_stderr_and_exit_code() {
+        let mut cmd = command("sh");
+        cmd.args(["-c", "cat; echo err-line >&2; exit 7"]);
+        let input = vec![b'x'; 256 * 1024]; // larger than a 64 KiB OS pipe buffer
+        let out = run_with_timeout(&mut cmd, Some(&input), Duration::from_secs(5), None).unwrap();
+        assert!(!out.timed_out);
+        assert!(!out.cancelled);
+        assert_eq!(out.status.and_then(|s| s.code()), Some(7));
+        assert_eq!(out.stdout, input);
+        assert_eq!(out.stderr, b"err-line\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_kills_process_group_on_timeout() {
+        let mut cmd = command("sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let started = Instant::now();
+        let out = run_with_timeout(&mut cmd, None, Duration::from_millis(150), None).unwrap();
+        assert!(out.timed_out);
+        assert!(!out.cancelled);
+        assert!(out.status.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_stops_promptly_on_cancel() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(80));
+                cancel.store(true, Ordering::Release);
+            });
+            let mut cmd = command("sh");
+            cmd.args(["-c", "sleep 30 & sleep 30"]);
+            let out =
+                run_with_timeout(&mut cmd, None, Duration::from_secs(10), Some(&cancel)).unwrap();
+            assert!(out.cancelled);
+            assert!(!out.timed_out);
+            assert!(out.status.is_none());
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

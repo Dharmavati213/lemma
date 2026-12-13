@@ -92,14 +92,14 @@
 //! when the agent answers "authentication required". A failure is remembered for
 //! [`last_result`], like [`detect_pi`]'s.
 
+use crate::fsutil::program_file;
 use lemma_config::{AgentBackend, AgentCfg, Paths};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The npm package of the Claude ACP adapter.
 pub const ADAPTER_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
@@ -800,11 +800,6 @@ fn prefer_mise_latest(path: &Path, installs: &Path) -> PathBuf {
     }
 }
 
-/// The program `path` names (see [`crate::fsutil::program_file`]).
-fn program_file(path: &Path) -> Option<PathBuf> {
-    crate::fsutil::program_file(path)
-}
-
 /// Writes `agent.node` and `agent.claude` into the config file (created if missing), keeping the
 /// rest of its text. Nothing happens when the file exists but is not a regular file. A config
 /// that is a symlink (into a dotfiles repository) is written where it points, with the target's
@@ -834,33 +829,8 @@ fn store_paths(config: &Path, node: &Path, claude: &Path) -> Result<(), String> 
     let text = lemma_config::set_string(&text, "agent", "claude", &utf8(claude)?)?;
     let dir = config.parent().ok_or("the config file has no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".config.toml.lemma-{}", std::process::id()));
-    // Private until it has the file's own permissions (the configuration may hold keys in an
-    // agent's `env`), and on the disk before it replaces the file.
-    let written = crate::fsutil::private_file_options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            use std::io::Write as _;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    if let Some(permissions) = permissions
-        && let Err(e) = std::fs::set_permissions(&tmp, permissions)
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    std::fs::rename(&tmp, config).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    crate::fsutil::write_atomic_with_permissions(config, text.as_bytes(), permissions)
+        .map_err(|e| e.to_string())
 }
 
 /// The installed adapter's version under the npm prefix `adapter_dir` (`None` when it is not
@@ -921,30 +891,14 @@ fn version_in_claude_layout(path: &Path) -> Option<String> {
 
 /// Runs `program args`, returning its stdout when it exits with success within `timeout`.
 fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = lemma_core::process::command(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    status.success().then_some(out)
+    let mut cmd = lemma_core::process::command(program);
+    cmd.args(args);
+    let output = lemma_core::process::run_with_timeout(&mut cmd, None, timeout, None).ok()?;
+    if output.status.is_some_and(|s| s.success()) {
+        String::from_utf8(output.stdout).ok()
+    } else {
+        None
+    }
 }
 
 /// `x.y.z` (each part digits only) as numbers.
@@ -1391,6 +1345,14 @@ mod tests {
         let toolchain = detect_in(&AgentCfg::default(), &paths, &env).unwrap();
         assert_eq!(toolchain.claude_version, None);
         assert!(!toolchain.needs_claude_update());
+        // Output larger than the 64 KiB OS pipe buffer does not deadlock.
+        let noisy = home.script(
+            "bin/noisy",
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'x'; printf ' 2.1.296\\n'",
+        );
+        let out = run_with_timeout(&noisy, &[], Duration::from_secs(5)).unwrap();
+        assert!(out.len() > 64 * 1024);
+        assert!(out.ends_with(" 2.1.296\n"));
     }
 
     #[test]

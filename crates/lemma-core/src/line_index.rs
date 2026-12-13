@@ -350,23 +350,16 @@ mod tests {
             run in prop::collection::vec((0usize..6, 0usize..4, text()), 1..24),
             down in any::<bool>(),
         ) {
-            let floor = |t: &str, mut i: usize| {
-                i = i.min(t.len());
-                while !t.is_char_boundary(i) {
-                    i -= 1;
-                }
-                i
-            };
             let mut text = start;
             let mut idx = LineIndex::new(&text);
             let mut pos = if down { text.len() } else { 0 };
             for (gap, len, insert) in run {
                 let e = if down {
-                    let b = floor(&text, pos.saturating_sub(gap));
-                    TextEdit { range: floor(&text, b.saturating_sub(len))..b, text: insert }
+                    let b = text.floor_char_boundary(pos.saturating_sub(gap));
+                    TextEdit { range: text.floor_char_boundary(b.saturating_sub(len))..b, text: insert }
                 } else {
-                    let a = floor(&text, pos + gap);
-                    TextEdit { range: a..floor(&text, a + len), text: insert }
+                    let a = text.floor_char_boundary(pos + gap);
+                    TextEdit { range: a..text.floor_char_boundary(a + len), text: insert }
                 };
                 pos = if down { e.range.start } else { e.range.start + e.text.len() };
                 let fresh_before = LineIndex::new(&text);

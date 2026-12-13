@@ -62,7 +62,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -399,22 +398,38 @@ mod imp {
                     &graphene::Rect::new(BAR_X, top, BAR_WIDTH, (bottom - top).max(1.0)),
                 );
             }
-            for (wanted, y) in [(deleted_above, top), (deleted_below, bottom)] {
-                if wanted {
-                    let builder = gsk::PathBuilder::new();
-                    builder.move_to(0.0, y - WEDGE_HEIGHT / 2.0);
-                    builder.line_to(WEDGE_WIDTH, y);
-                    builder.line_to(0.0, y + WEDGE_HEIGHT / 2.0);
-                    builder.close();
-                    snapshot.append_fill(
-                        &builder.to_path(),
-                        gsk::FillRule::Winding,
-                        &colors.deleted,
-                    );
-                }
+            if deleted_above || deleted_below {
+                with_wedge_path(|path| {
+                    for (wanted, y) in [(deleted_above, top), (deleted_below, bottom)] {
+                        if wanted {
+                            snapshot.save();
+                            snapshot.translate(&graphene::Point::new(0.0, y));
+                            snapshot.append_fill(path, gsk::FillRule::Winding, &colors.deleted);
+                            snapshot.restore();
+                        }
+                    }
+                });
             }
         }
     }
+}
+
+/// Unit deleted-line wedge path centred vertically at `y = 0`, cached once per UI thread.
+fn with_wedge_path<R>(f: impl FnOnce(&gsk::Path) -> R) -> R {
+    thread_local! {
+        static PATH: std::cell::OnceCell<gsk::Path> = const { std::cell::OnceCell::new() };
+    }
+    PATH.with(|cell| {
+        let path = cell.get_or_init(|| {
+            let builder = gsk::PathBuilder::new();
+            builder.move_to(0.0, -WEDGE_HEIGHT / 2.0);
+            builder.line_to(WEDGE_WIDTH, 0.0);
+            builder.line_to(0.0, WEDGE_HEIGHT / 2.0);
+            builder.close();
+            builder.to_path()
+        });
+        f(path)
+    })
 }
 
 glib::wrapper! {
@@ -506,66 +521,14 @@ fn run_git(command: &mut std::process::Command) -> Result<(bool, Vec<u8>), NoAns
 }
 
 /// Runs `command` and collects its standard output, for at most `timeout`: `None` when it ran
-/// longer (or its output stayed open longer, held by a process it started), in which case it is
-/// killed together with every process it started (its process group on Unix, its job on
-/// Windows). Blocking.
+/// longer, in which case it is killed together with every process it started (its process group
+/// on Unix, its job on Windows). Blocking.
 fn output_within(
     command: &mut std::process::Command,
     timeout: Duration,
 ) -> std::io::Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
-    use std::io::Read as _;
-    let deadline = Instant::now() + timeout;
-    command.stdout(Stdio::piped());
-    #[cfg(unix)]
-    let mut child = {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0).spawn()?
-    };
-    #[cfg(windows)]
-    let (mut child, job) = lemma_core::process::Job::spawn(command)?;
-    // Read on a thread of its own, so that a large output never fills the pipe while this one
-    // waits: the end of the output comes when every process that holds the pipe has ended.
-    let stdout = child.stdout.take();
-    let (sender, read) = std::sync::mpsc::channel();
-    let reader = std::thread::Builder::new()
-        .name("git-output".into())
-        .spawn(move || {
-            let mut out = Vec::new();
-            if let Some(mut stdout) = stdout {
-                let _ = stdout.read_to_end(&mut out);
-            }
-            let _ = sender.send(out);
-        });
-    // Without a reader (no thread to be had), nothing is read: the command is stopped below.
-    let out = reader.ok().and_then(|_| read.recv_timeout(timeout).ok());
-    let status = if out.is_some() {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                _ => break None,
-            }
-        }
-    } else {
-        None
-    };
-    if let (Some(status), Some(out)) = (status, out) {
-        return Ok(Some((status, out)));
-    }
-    #[cfg(unix)]
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    job.terminate(1);
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(None)
+    let output = lemma_core::process::run_with_timeout(command, None, timeout, None)?;
+    Ok(output.status.map(|status| (status, output.stdout)))
 }
 
 /// `git -C dir` with the precautions of [`git`], ready for its arguments.
@@ -578,9 +541,7 @@ fn git_command(dir: &Path) -> std::process::Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "none")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .env("GIT_ALLOW_PROTOCOL", "none");
     command
 }
 
@@ -643,10 +604,9 @@ fn resolve_head(top: &Path) -> Result<Option<String>, NoAnswer> {
     Ok((ok && !oid.is_empty()).then_some(oid))
 }
 
-/// The base text of a file (see [`Base`]), on the jobs thread.
 /// `rel` as git names a path in a tree (`HEAD:<path>`): with `/` between the directories, also
 /// on Windows, where git takes no `\` there. (On Unix a `\` is part of a file name.)
-pub(crate) fn git_path(rel: &str) -> String {
+fn git_path(rel: &str) -> String {
     if cfg!(windows) {
         rel.replace('\\', "/")
     } else {
@@ -654,6 +614,7 @@ pub(crate) fn git_path(rel: &str) -> String {
     }
 }
 
+/// The base text of a file (see [`Base`]), on the jobs thread.
 fn read_base(top: &Path, rel: &str, head: Option<&str>, charset: Option<&str>) -> Base {
     if let Some(head) = head {
         match git(top, &["cat-file", "blob", &format!("{head}:./{rel}")]) {

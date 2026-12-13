@@ -96,14 +96,12 @@ const FILL_MAX_ROWS: usize = 64;
 const FILL_FRAME_WAIT: Duration = Duration::from_millis(30);
 
 const CSS: &str = "
-.lemma-search-controls { padding: 8px 8px 4px 8px; }
+.lemma-search-controls { padding: 8px 8px 6px 8px; }
 .lemma-search-replace { margin-top: 6px; }
-button.lemma-search-option { min-width: 30px; min-height: 26px; padding: 0 5px; }
-button.lemma-search-option label { font-weight: 700; font-size: 0.9em; }
-.lemma-search-status { margin: 2px 12px 4px 12px; }
+.lemma-search-status { margin: 2px 6px 4px 12px; }
 listview.lemma-search-results > row { padding: 2px 8px; }
 .lemma-search-file { margin-top: 4px; }
-.lemma-search-current { box-shadow: inset 2px 0 @accent_color; }
+.lemma-search-current { box-shadow: inset 2px 0 var(--accent-color); }
 .lemma-search-file-name { font-weight: 700; }
 ";
 
@@ -241,12 +239,82 @@ impl Rows {
         Some((self.starts[f] + 1, removed, added))
     }
 
+    /// Folds or unfolds every file in one pass; returns `(removed, added)` when any changed.
+    fn set_all_collapsed(&mut self, collapsed: bool) -> Option<(u32, u32)> {
+        let mut changed = false;
+        let old_total = self.total;
+        let mut at = 0u32;
+        for (file, start) in self.files.iter().zip(&mut self.starts) {
+            *start = at;
+            if file.collapsed.get() != collapsed {
+                file.collapsed.set(collapsed);
+                changed = true;
+            }
+            at += Self::rows_of(file);
+        }
+        self.total = at;
+        changed.then_some((old_total, at))
+    }
+
+    fn all_collapsed(&self) -> bool {
+        !self.files.is_empty() && self.files.iter().all(|f| f.collapsed.get())
+    }
+
     fn position_of(&self, file: &Rc<FileEntry>, line: Option<usize>) -> Option<u32> {
         let f = self.files.iter().position(|e| Rc::ptr_eq(e, file))?;
         match line {
             None => Some(self.starts[f]),
             Some(l) if file.collapsed.get() || l >= file.shown.get() => None,
             Some(l) => Some(self.starts[f] + 1 + l as u32),
+        }
+    }
+
+    /// The next (`forward`) or previous `(file, line_index)` after `current`, wrapping across
+    /// files; `None` when no file has any line matches.
+    fn step_line(
+        &self,
+        current: Option<&(Rc<FileEntry>, usize)>,
+        forward: bool,
+    ) -> Option<(Rc<FileEntry>, usize)> {
+        let cur = current.and_then(|(file, line)| {
+            let f = self.files.iter().position(|e| Rc::ptr_eq(e, file))?;
+            (*line < self.files[f].lines.len()).then_some((f, *line))
+        });
+        match (cur, forward) {
+            (Some((f, l)), true) => {
+                if l + 1 < self.files[f].lines.len() {
+                    return Some((self.files[f].clone(), l + 1));
+                }
+                for i in (f + 1..self.files.len()).chain(0..=f) {
+                    if !self.files[i].lines.is_empty() {
+                        return Some((self.files[i].clone(), 0));
+                    }
+                }
+                None
+            }
+            (Some((f, l)), false) => {
+                if l > 0 {
+                    return Some((self.files[f].clone(), l - 1));
+                }
+                for i in (0..f).rev().chain((f..self.files.len()).rev()) {
+                    let len = self.files[i].lines.len();
+                    if len > 0 {
+                        return Some((self.files[i].clone(), len - 1));
+                    }
+                }
+                None
+            }
+            (None, true) => self
+                .files
+                .iter()
+                .find(|f| !f.lines.is_empty())
+                .map(|f| (f.clone(), 0)),
+            (None, false) => self
+                .files
+                .iter()
+                .rev()
+                .find(|f| !f.lines.is_empty())
+                .map(|f| (f.clone(), f.lines.len() - 1)),
         }
     }
 }
@@ -516,7 +584,9 @@ pub struct Panel {
     replace_revealer: gtk::Revealer,
     replace: gtk::Entry,
     replace_button: gtk::Button,
+    status_bar: gtk::Box,
     status: gtk::Label,
+    collapse_all: gtk::Button,
     /// The results; under `covers` while it shows a status page (the list stays allocated,
     /// so it creates widgets only for the rows on screen).
     results: gtk::Box,
@@ -586,6 +656,25 @@ pub fn ensure(state: &Rc<WindowState>) -> Rc<Panel> {
 /// Called once per window after the M2 install hooks: the page is built the first time it is
 /// shown (nothing is created for windows that never search).
 pub fn install(state: &Rc<WindowState>) {
+    for (name, label, forward) in [
+        ("search-next", "Next Search Result", true),
+        ("search-prev", "Previous Search Result", false),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let weak = Rc::downgrade(state);
+        action.connect_activate(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                step_result(&state, forward);
+            }
+        });
+        state.window.add_action(&action);
+        crate::app::describe_action(
+            &format!("win.{name}"),
+            label,
+            crate::app::ShortcutGroup::Navigation,
+            None,
+        );
+    }
     let stack = &state.sidebar.stack;
     if stack.visible_child_name().as_deref() == Some(PAGE_SEARCH) {
         ensure(state);
@@ -599,6 +688,14 @@ pub fn install(state: &Rc<WindowState>) {
             ensure(&state);
         }
     });
+}
+
+/// Steps to the next (`forward`) or previous project search result, wrapping across files.
+pub fn step_result(state: &Rc<WindowState>, forward: bool) {
+    match panel(state) {
+        Some(panel) => panel.step_result(forward),
+        None => state.toast("No search results"),
+    }
 }
 
 /// `win.project-search` (Ctrl+Shift+F): shows the page and focuses the query, prefilled with
@@ -659,7 +756,7 @@ pub async fn run_demo(state: Rc<WindowState>) -> Result<(), String> {
         panel
             .active
             .replace(Some((row.file.clone(), row.line.unwrap_or(0))));
-        panel.restyle();
+        panel.update_active_class();
     }
     // The focus stays in the query, as after typing it (in a narrow window the sidebar is an
     // overlay that closes when the focus leaves it).
@@ -677,32 +774,48 @@ impl Panel {
             .hexpand(true)
             .build();
         query.update_property(&[gtk::accessible::Property::Label("Search in project")]);
-        let option = |markup: &str, tooltip: &str| {
-            let label = gtk::Label::builder().use_markup(true).label(markup).build();
-            gtk::ToggleButton::builder()
+        let option = |markup: &str, tooltip: &str, a11y: &str| {
+            let label = gtk::Label::builder()
+                .use_markup(true)
+                .label(markup)
+                .css_classes(["caption-heading"])
+                .build();
+            let button = gtk::ToggleButton::builder()
                 .child(&label)
                 .tooltip_text(tooltip)
-                .css_classes(["flat", "lemma-search-option"])
                 .valign(gtk::Align::Center)
-                .build()
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(a11y)]);
+            button
         };
-        let case = option("Aa", "Match Case (Alt+C)");
-        let word = option("<u>ab</u>", "Match Whole Word (Alt+W)");
-        let regex = option(".*", "Use Regular Expression (Alt+R)");
+        let case = option("Aa", "Match Case (Alt+C)", "Match Case");
+        let word = option("<u>ab</u>", "Match Whole Word (Alt+W)", "Match Whole Word");
+        let regex = option(
+            ".*",
+            "Use Regular Expression (Alt+R)",
+            "Use Regular Expression",
+        );
+        let option_group = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked"])
+            .valign(gtk::Align::Center)
+            .build();
+        option_group.append(&case);
+        option_group.append(&word);
+        option_group.append(&regex);
         let replace_toggle = gtk::ToggleButton::builder()
             .icon_name("edit-find-replace-symbolic")
             .tooltip_text("Replace (Ctrl+H)")
             .css_classes(["flat"])
             .valign(gtk::Align::Center)
             .build();
+        replace_toggle.update_property(&[gtk::accessible::Property::Label("Replace")]);
         let options = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(2)
-            .margin_top(4)
+            .spacing(6)
+            .margin_top(6)
             .build();
-        options.append(&case);
-        options.append(&word);
-        options.append(&regex);
+        options.append(&option_group);
         let spacer = gtk::Box::builder().hexpand(true).build();
         options.append(&spacer);
         options.append(&replace_toggle);
@@ -720,13 +833,18 @@ impl Panel {
             )
             .sensitive(false)
             .build();
-        let replace_row = gtk::Box::builder()
+        let replace_actions = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::End)
+            .build();
+        replace_actions.append(&replace_button);
+        let replace_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
             .spacing(6)
             .css_classes(["lemma-search-replace"])
             .build();
         replace_row.append(&replace);
-        replace_row.append(&replace_button);
+        replace_row.append(&replace_actions);
         let replace_revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideDown)
             .reveal_child(false)
@@ -743,9 +861,26 @@ impl Panel {
 
         let status = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["caption", "dim-label", "lemma-search-status"])
+            .css_classes(["caption", "dim-label"])
             .build();
+        let collapse_all = gtk::Button::builder()
+            .icon_name("pan-up-symbolic")
+            .tooltip_text("Collapse All Files")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        collapse_all.update_property(&[gtk::accessible::Property::Label("Collapse All Files")]);
+        let status_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .css_classes(["lemma-search-status"])
+            .visible(false)
+            .build();
+        status_bar.append(&status);
+        status_bar.append(&collapse_all);
         let model = ResultsModel::default();
         let selection = gtk::NoSelection::new(Some(model.clone()));
         let factory = gtk::SignalListItemFactory::new();
@@ -762,7 +897,6 @@ impl Panel {
             .child(&list)
             .build();
         let results = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        results.append(&status);
         results.append(&scroller);
 
         let status_page = |icon: &str, title: &str, description: &str| {
@@ -770,7 +904,7 @@ impl Panel {
                 .icon_name(icon)
                 .title(title)
                 .description(description)
-                .css_classes(["compact", "dim-label"])
+                .css_classes(["compact"])
                 .vexpand(true)
                 .build()
         };
@@ -797,6 +931,7 @@ impl Panel {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&controls);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        root.append(&status_bar);
         root.append(&overlay);
 
         let panel = Rc::new(Self {
@@ -810,7 +945,9 @@ impl Panel {
             replace_revealer,
             replace,
             replace_button,
+            status_bar,
             status,
+            collapse_all,
             results,
             covers,
             none_page,
@@ -951,6 +1088,13 @@ impl Panel {
                 panel.start_replace_all();
             }
         });
+        let weak = Rc::downgrade(self);
+        self.collapse_all.connect_clicked(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                let all_collapsed = panel.model.with_rows(|rows| rows.all_collapsed());
+                panel.set_all_collapsed(!all_collapsed);
+            }
+        });
         // Escape in the replace entry goes back to the editor; Ctrl+Enter replaces.
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
@@ -980,16 +1124,27 @@ impl Panel {
                 panel.activate(position);
             }
         });
-        // Escape in the list goes back to the query.
+        // Escape in the list goes back to the query; Left/Right collapse/expand file rows.
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, mods| {
             let Some(panel) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if key == gdk::Key::Escape && mods.is_empty() {
-                panel.query.grab_focus();
-                return glib::Propagation::Stop;
+            if mods.is_empty() {
+                match key {
+                    gdk::Key::Escape => {
+                        panel.query.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Left | gdk::Key::KP_Left if panel.fold_focused_row(true) => {
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right | gdk::Key::KP_Right if panel.fold_focused_row(false) => {
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
             }
             glib::Propagation::Proceed
         });
@@ -1217,12 +1372,44 @@ impl Panel {
             }
             Some(line) => {
                 self.active.replace(Some((row.file.clone(), line)));
-                self.restyle();
+                self.update_active_class();
                 if let Some(state) = self.state.upgrade() {
                     glib::spawn_future_local(go_to(state, row));
                 }
             }
         }
+    }
+
+    /// Jumps to the next (`forward`) or previous search result across files, wrapping around.
+    pub fn step_result(self: &Rc<Self>, forward: bool) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let next = {
+            let active = self.active.borrow();
+            self.model
+                .with_rows(|rows| rows.step_line(active.as_ref(), forward))
+        };
+        let Some((file, line)) = next else {
+            state.toast("No search results");
+            return;
+        };
+        if file.is_collapsed() {
+            self.set_collapsed(&file, false);
+        }
+        self.active.replace(Some((file.clone(), line)));
+        self.update_active_class();
+        if let Some(pos) = self.position_of(&file, Some(line)) {
+            self.list
+                .scroll_to(pos, gtk::ListScrollFlags::NONE, None::<gtk::ScrollInfo>);
+        }
+        glib::spawn_future_local(go_to(
+            state,
+            Row {
+                file,
+                line: Some(line),
+            },
+        ));
     }
 
     /// Folds or unfolds `file`.
@@ -1237,6 +1424,90 @@ impl Panel {
             if let Some(header) = self.position_of(file, None) {
                 self.model.items_changed(header, 1, 1);
             }
+        }
+        self.update_collapse_button();
+    }
+
+    /// Folds or unfolds every listed file at once.
+    pub fn set_all_collapsed(&self, collapsed: bool) {
+        let change = self
+            .model
+            .with_rows(|rows| rows.set_all_collapsed(collapsed));
+        if let Some((removed, added)) = change {
+            self.model.items_changed(0, removed, added);
+        }
+        self.update_collapse_button();
+    }
+
+    fn update_collapse_button(&self) {
+        let (has_files, all_collapsed) = self
+            .model
+            .with_rows(|rows| (!rows.files.is_empty(), rows.all_collapsed()));
+        self.collapse_all.set_visible(has_files);
+        if has_files {
+            let (icon, label) = if all_collapsed {
+                ("pan-down-symbolic", "Expand All Files")
+            } else {
+                ("pan-up-symbolic", "Collapse All Files")
+            };
+            self.collapse_all.set_icon_name(icon);
+            self.collapse_all.set_tooltip_text(Some(label));
+            self.collapse_all
+                .update_property(&[gtk::accessible::Property::Label(label)]);
+        }
+        self.status_bar
+            .set_visible(has_files || !self.status.text().is_empty());
+    }
+
+    fn set_status(&self, text: &str) {
+        self.status.set_text(text);
+        self.status_bar
+            .set_visible(!text.is_empty() || self.collapse_all.is_visible());
+    }
+
+    /// Handles Left (`collapse = true`) and Right (`collapse = false`) on the focused list row.
+    fn fold_focused_row(&self, collapse: bool) -> bool {
+        let Some(focus) = self.list.root().and_then(|root| root.focus()) else {
+            return false;
+        };
+        let row = self.bound.borrow().iter().find_map(|weak| {
+            let item = weak.upgrade()?;
+            let widget = item.child()?;
+            let focused = widget.parent().as_ref() == Some(&focus)
+                || widget == focus
+                || focus.is_ancestor(&widget);
+            if !focused {
+                return None;
+            }
+            item.item()
+                .and_downcast::<glib::BoxedAnyObject>()
+                .map(|b| b.borrow::<Row>().clone())
+        });
+        let Some(row) = row else {
+            return false;
+        };
+        match row.line {
+            None => {
+                if row.file.is_collapsed() != collapse {
+                    self.set_collapsed(&row.file, collapse);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(_) if collapse => {
+                if let Some(header) = self.position_of(&row.file, None) {
+                    self.list.scroll_to(
+                        header,
+                        gtk::ListScrollFlags::FOCUS,
+                        None::<gtk::ScrollInfo>,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(_) => false,
         }
     }
 
@@ -1309,7 +1580,7 @@ impl Panel {
             root_dir,
         }));
         self.update_template();
-        self.status.set_text("Searching…");
+        self.set_status("Searching…");
         self.update_replace_button();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1374,7 +1645,7 @@ impl Panel {
             }
             (current.files, current.matches)
         };
-        self.status.set_text(&format!(
+        self.set_status(&format!(
             "Searching… {} in {}",
             count(matches_total, "result", "results"),
             count(files_total, "file", "files")
@@ -1449,6 +1720,7 @@ impl Panel {
             || self.model.with_rows(|rows| rows.last_missing() > 0);
         if !more {
             self.update_replace_button();
+            self.update_collapse_button();
             return;
         }
         // The next step: after the next frame while filling the screen (the list lays the new
@@ -1513,7 +1785,7 @@ impl Panel {
             self.none_page
                 .set_description(Some(&format!("Nothing matches “{pattern}” in {searched}")));
             self.show_page("none");
-            self.status.set_text("");
+            self.set_status("");
         } else {
             self.show_page("results");
             let mut text = if summary.capped {
@@ -1533,9 +1805,9 @@ impl Panel {
             if skipped > 0 {
                 text.push_str(&format!(" · {} skipped", count(skipped, "file", "files")));
             }
-            self.status.set_text(&text);
+            self.set_status(&text);
             self.status.set_tooltip_text(Some(&format!(
-                "{} searched{}{}",
+                "{} searched{}{}{}",
                 count(summary.files_searched, "file", "files"),
                 if summary.skipped_large > 0 {
                     format!(
@@ -1553,9 +1825,18 @@ impl Panel {
                 } else {
                     String::new()
                 },
+                if summary.unreadable > 0 {
+                    format!(
+                        ", {} could not be read",
+                        count(summary.unreadable, "file", "files")
+                    )
+                } else {
+                    String::new()
+                },
             )));
         }
         self.update_replace_button();
+        self.update_collapse_button();
     }
 
     fn clear_results(&self) {
@@ -1567,7 +1848,8 @@ impl Panel {
         if removed > 0 {
             self.model.items_changed(0, removed, 0);
         }
-        self.status.set_text("");
+        self.collapse_all.set_visible(false);
+        self.set_status("");
         self.status.set_tooltip_text(None);
     }
 
@@ -1747,7 +2029,36 @@ impl Panel {
         )
     }
 
-    /// Binds the rows on screen again (style, preview or active row changed).
+    /// Updates only the `.lemma-search-current` class across bound rows (avoids recomputing
+    /// Pango markup for ~200 rows on every row click).
+    fn update_active_class(&self) {
+        let active = self.active.borrow();
+        for weak in self.bound.borrow().iter() {
+            let Some(item) = weak.upgrade() else {
+                continue;
+            };
+            let Some(widget) = item.child() else {
+                continue;
+            };
+            let is_active = item
+                .item()
+                .and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|b| {
+                    let row = b.borrow::<Row>();
+                    row.line.is_some()
+                        && active
+                            .as_ref()
+                            .is_some_and(|(f, l)| Rc::ptr_eq(f, &row.file) && Some(*l) == row.line)
+                });
+            if is_active {
+                widget.add_css_class("lemma-search-current");
+            } else {
+                widget.remove_css_class("lemma-search-current");
+            }
+        }
+    }
+
+    /// Binds the rows on screen again (style or preview changed).
     fn restyle(&self) {
         let items: Vec<gtk::ListItem> = self
             .bound
@@ -2228,7 +2539,7 @@ fn visit_includes(
         let found = names
             .iter()
             .flat_map(|n| [root_dir.join(n), dir.join(n)])
-            .map(|p| lexical(&p))
+            .map(|p| crate::fsutil::clean_path(&p))
             .find(|p| index.files.contains_key(p) || index.bibs.contains_key(p));
         if let Some(found) = found {
             if index.bibs.contains_key(&found) {
@@ -2240,21 +2551,6 @@ fn visit_includes(
             }
         }
     }
-}
-
-/// `path` with `.` and `..` folded (no file system access; index keys are canonical).
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// The build output directory, which the walk leaves out (see [`output_dir`]).
@@ -2278,8 +2574,8 @@ fn output_dir(outdir: &str, base: &Path) -> Option<PathBuf> {
     if outdir.is_empty() {
         return None;
     }
-    let dir = lexical(&base.join(outdir));
-    (dir != lexical(base)).then_some(dir)
+    let dir = crate::fsutil::clean_path(&base.join(outdir));
+    (dir != crate::fsutil::clean_path(base)).then_some(dir)
 }
 
 #[cfg(test)]
@@ -2406,7 +2702,21 @@ mod tests {
         assert_eq!(rows.position_of(&a, Some(0)), None);
         assert_eq!(rows.set_collapsed(0, true), None);
         assert_eq!(rows.set_collapsed(0, false), Some((1, 0, 3)));
+        // Step forward/backward across files with wrapping.
+        let first = rows.step_line(None, true).unwrap();
+        assert!(Rc::ptr_eq(&first.0, &a) && first.1 == 0);
+        let at_a2 = (a.clone(), 2);
+        let across = rows.step_line(Some(&at_a2), true).unwrap();
+        assert!(Rc::ptr_eq(&across.0, &b) && across.1 == 0);
+        let at_b1 = (b.clone(), 1);
+        let wrapped = rows.step_line(Some(&at_b1), true).unwrap();
+        assert!(Rc::ptr_eq(&wrapped.0, &a) && wrapped.1 == 0);
+        let back_wrap = rows.step_line(Some(&first), false).unwrap();
+        assert!(Rc::ptr_eq(&back_wrap.0, &b) && back_wrap.1 == 1);
+        let back_across = rows.step_line(Some(&across), false).unwrap();
+        assert!(Rc::ptr_eq(&back_across.0, &a) && back_across.1 == 2);
         assert_eq!(rows.clear(), 7);
+        assert!(rows.step_line(None, true).is_none());
     }
 
     #[test]
@@ -2447,7 +2757,7 @@ mod tests {
             ("a.tex".to_owned(), String::new())
         );
         assert_eq!(
-            lexical(Path::new("/a/b/../c/./d.tex")),
+            crate::fsutil::clean_path(Path::new("/a/b/../c/./d.tex")),
             PathBuf::from("/a/c/d.tex")
         );
     }

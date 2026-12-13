@@ -44,70 +44,57 @@ fn accented(accent: char, base: char) -> Option<char> {
 /// other control words disappear, `~` is a space and whitespace collapses.
 pub(crate) fn detex(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         match c {
-            '{' | '}' => i += 1,
-            '~' => {
-                out.push(' ');
-                i += 1;
-            }
+            '{' | '}' => {}
+            '~' => out.push(' '),
             '\\' => {
-                i += 1;
-                let Some(&next) = chars.get(i) else { break };
+                let Some(next) = rest.chars().next() else {
+                    break;
+                };
                 if next.is_ascii_alphabetic() {
-                    let start = i;
-                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                    let word: String = chars[start..i].iter().collect();
-                    let accent = word.chars().next().filter(|_| word.len() == 1);
+                    let word_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                    let word = &rest[..word_len];
+                    rest = &rest[word_len..];
+                    let accent = (word.len() == 1).then(|| word.as_bytes()[0] as char);
                     if let Some(a) = accent.filter(|a| "cvuHrk".contains(*a))
-                        && let Some((base, used)) = accent_argument(&chars[i..])
+                        && let Some((base, after)) = accent_argument(rest)
                         && let Some(letter) = accented(a, base)
                     {
                         out.push(letter);
-                        i += used;
+                        rest = after;
                     } else if let Some((_, letter)) = LETTERS.iter().find(|(w, _)| *w == word) {
                         out.push_str(letter);
-                        while chars.get(i) == Some(&' ') {
-                            i += 1;
-                        }
+                        rest = rest.trim_start_matches(' ');
                     }
                 } else if "'`^\"~=.".contains(next) {
-                    i += 1;
-                    if let Some((base, used)) = accent_argument(&chars[i..]) {
+                    rest = &rest[next.len_utf8()..];
+                    if let Some((base, after)) = accent_argument(rest) {
                         out.push(accented(next, base).unwrap_or(base));
-                        i += used;
+                        rest = after;
                     }
                 } else {
                     // `\&`, `\%`, `\_`, `\$`, `\ `: the character itself.
                     out.push(next);
-                    i += 1;
+                    rest = &rest[next.len_utf8()..];
                 }
             }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
+            _ => out.push(c),
         }
     }
     collapse_whitespace(&out)
 }
 
-/// The letter an accent applies to: `e`, `{e}`, ` e` or `{\i}`; returns it and the chars used.
-fn accent_argument(rest: &[char]) -> Option<(char, usize)> {
-    let mut i = 0;
-    while rest.get(i) == Some(&' ') {
-        i += 1;
-    }
-    match rest.get(i)? {
+/// The letter an accent applies to: `e`, `{e}`, ` e` or `{\i}`; returns it and the remaining slice.
+fn accent_argument(rest: &str) -> Option<(char, &str)> {
+    let rest = rest.trim_start_matches(' ');
+    match rest.chars().next()? {
         '{' => {
-            let close = rest[i..].iter().position(|&c| c == '}')? + i;
-            let inner: String = rest[i + 1..close].iter().collect();
-            let base = match inner.trim() {
+            let close = rest.find('}')?;
+            let inner = rest[1..close].trim();
+            let base = match inner {
                 "\\i" => 'i',
                 "\\j" => 'j',
                 s => {
@@ -118,23 +105,31 @@ fn accent_argument(rest: &[char]) -> Option<(char, usize)> {
                     }
                 }
             };
-            Some((base, close + 1))
+            Some((base, &rest[close + 1..]))
         }
         '\\' => {
             // `\'\i`
-            match rest.get(i + 1)? {
-                'i' => Some(('i', i + 2)),
-                'j' => Some(('j', i + 2)),
+            let after_bs = &rest[1..];
+            match after_bs.chars().next()? {
+                'i' => Some(('i', &after_bs[1..])),
+                'j' => Some(('j', &after_bs[1..])),
                 _ => None,
             }
         }
-        &c if c.is_alphabetic() => Some((c, i + 1)),
+        c if c.is_alphabetic() => Some((c, &rest[c.len_utf8()..])),
         _ => None,
     }
 }
 
 fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Splits `s` at ` and ` outside braces.

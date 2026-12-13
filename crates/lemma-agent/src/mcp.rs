@@ -35,7 +35,7 @@
 //! error instead of dropping the connection (which would cost the CLI its lemma tools for the
 //! rest of the session).
 
-use super::{EditorRequest, ToolCall, ToolContent, ToolReply};
+use super::{EditorRequest, ToolCall, ToolContent, ToolReply, lock};
 use crate::transport::{self, Listener, Stream};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -50,7 +50,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -121,14 +121,19 @@ pub struct Timeouts {
     /// `compile`: the build timeout plus [`COMPILE_GRACE`]. `render_page` gets this plus
     /// [`RENDER_GRACE`].
     pub compile: Duration,
+    /// How long a new connection may take to send its token line ([`HANDSHAKE_TIMEOUT`] by
+    /// default).
+    pub handshake: Duration,
 }
 
 impl Timeouts {
-    /// [`TOOL_TIMEOUT`] for the tools, `build + COMPILE_GRACE` for `compile`.
+    /// [`TOOL_TIMEOUT`] for the tools, `build + COMPILE_GRACE` for `compile`, and
+    /// [`HANDSHAKE_TIMEOUT`] for the token handshake.
     pub fn for_build_timeout(build: Duration) -> Self {
         Self {
             tool: TOOL_TIMEOUT,
             compile: build.saturating_add(COMPILE_GRACE),
+            handshake: HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -564,10 +569,7 @@ fn preview(v: &Value) -> String {
     if s.len() <= MAX {
         return s;
     }
-    let mut end = MAX;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(MAX);
     format!("{}…", &s[..end])
 }
 
@@ -813,10 +815,6 @@ pub(crate) fn next_call_id() -> u64 {
     NEXT_CALL.fetch_add(1, Ordering::Relaxed)
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Compares in time that depends only on the lengths, not on where the inputs differ.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
@@ -1033,11 +1031,11 @@ fn bind_socket(socket: &Path) -> io::Result<Listener> {
 /// State shared by the server handle, the accept thread and the connection threads.
 struct Shared {
     token: Box<[u8]>,
-    /// [`HANDSHAKE_TIMEOUT`] (shorter in unit tests).
-    handshake_timeout: Duration,
     tools: async_channel::Sender<ToolCall>,
     timeouts: Mutex<Timeouts>,
     stopping: AtomicBool,
+    /// Signalled once the accept thread has left its `accept()` loop (wakes `stop`).
+    accept_done: (Mutex<bool>, Condvar),
     /// A handle on each live connection, so that `stop` can shut it down.
     conns: Mutex<HashMap<u64, Stream>>,
     /// The connections that have not sent their token line yet, oldest first.
@@ -1150,10 +1148,10 @@ impl McpServer {
         fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(unbind)?;
         let shared = Arc::new(Shared {
             token: token.into_bytes().into_boxed_slice(),
-            handshake_timeout: HANDSHAKE_TIMEOUT,
             tools,
             timeouts: Mutex::new(timeouts),
             stopping: AtomicBool::new(false),
+            accept_done: (Mutex::new(false), Condvar::new()),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(VecDeque::new()),
         });
@@ -1197,6 +1195,12 @@ impl McpServer {
     /// Returns within about [`POLL_SLICE`].
     pub fn stop(&self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
+        // Close `tools` when it is bounded (waking any thread blocked in `send_blocking`) or when
+        // this server is its only sender (avoiding closing an unbounded sender reused across
+        // restarts).
+        if self.shared.tools.capacity().is_some() || self.shared.tools.sender_count() == 1 {
+            self.shared.tools.close();
+        }
         let listener = lock(&self.listener).clone();
         #[cfg(unix)]
         if let Some(listener) = &listener {
@@ -1218,11 +1222,17 @@ impl McpServer {
             if let Some(address) = listener.as_ref().and_then(|l| l.local_addr().ok()) {
                 let _ = Stream::connect_timeout(&address, Duration::from_secs(1));
             }
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while !accept.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(2));
-            }
-            if !accept.is_finished() && file_id(&self.socket) == self.socket_id {
+            let done = {
+                let guard = lock(&self.shared.accept_done.0);
+                let (guard, _) = self
+                    .shared
+                    .accept_done
+                    .1
+                    .wait_timeout_while(guard, Duration::from_millis(500), |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard
+            };
+            if !done && file_id(&self.socket) == self.socket_id {
                 // Fallback for kernels where shutdown() does not wake accept().
                 let _ = transport::connect(&self.socket);
             }
@@ -1248,83 +1258,97 @@ impl Drop for McpServer {
     }
 }
 
+struct NotifyAcceptDone<'a>(&'a Shared);
+
+impl Drop for NotifyAcceptDone<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.accept_done.0) = true;
+        self.0.accept_done.1.notify_all();
+    }
+}
+
 fn accept_loop(shared: &Arc<Shared>, listener: &Listener) {
     let mut next_conn = 0u64;
     let mut threads: Vec<JoinHandle<()>> = Vec::new();
     let mut consecutive_errors = 0u32;
-    loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(_) if shared.stopping() => break,
-            Err(e) => {
-                match e.kind() {
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
-                    io::ErrorKind::InvalidInput => {
-                        tracing::error!("mcp: the listening socket was shut down: {e}");
+    {
+        let _notify = NotifyAcceptDone(shared);
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(_) if shared.stopping() => break,
+                Err(e) => {
+                    match e.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
+                        io::ErrorKind::InvalidInput => {
+                            tracing::error!("mcp: the listening socket was shut down: {e}");
+                            break;
+                        }
+                        _ => {}
+                    }
+                    consecutive_errors += 1;
+                    tracing::warn!("mcp: accept failed: {e}");
+                    if consecutive_errors > 100 {
+                        tracing::error!("mcp: giving up accepting connections");
                         break;
                     }
-                    _ => {}
+                    // E.g. out of file descriptors: back off instead of spinning.
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
-                consecutive_errors += 1;
-                tracing::warn!("mcp: accept failed: {e}");
-                if consecutive_errors > 100 {
-                    tracing::error!("mcp: giving up accepting connections");
-                    break;
-                }
-                // E.g. out of file descriptors: back off instead of spinning.
-                thread::sleep(Duration::from_millis(50));
-                continue;
+            };
+            consecutive_errors = 0;
+            if shared.stopping() {
+                break;
             }
-        };
-        consecutive_errors = 0;
-        if shared.stopping() {
-            break;
-        }
-        threads.retain(|t| !t.is_finished());
-        if threads.len() >= MAX_CONNECTIONS {
-            // Connections that never send their token would otherwise keep the agent's bridge
-            // out until their handshake times out. A displaced one ends within moments; the
-            // second bound keeps the threads in check while it does. (Windows takes up to
-            // `POLL_SLICE` to end one, so a flood of them can reach that bound: the bridge, turned
-            // away before it is answered, connects again.)
-            if threads.len() >= 2 * MAX_CONNECTIONS || !shared.displace_oldest_pending() {
-                tracing::warn!("mcp: too many connections; closing a new one");
-                continue;
-            }
-            tracing::warn!("mcp: too many connections; closed the oldest one without its token");
-        }
-        let Ok(handle) = stream.try_clone() else {
-            continue;
-        };
-        let id = next_conn;
-        next_conn += 1;
-        lock(&shared.conns).insert(id, handle);
-        lock(&shared.pending).push_back(id);
-        // `stop` sets the flag before it shuts the registered connections down, so either it
-        // saw this one or we see the flag here.
-        if shared.stopping() {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-        let conn_shared = Arc::clone(shared);
-        let spawned = thread::Builder::new()
-            .name(format!("mcp-conn-{id}"))
-            .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    serve_connection(&conn_shared, stream, id)
-                }));
-                if result.is_err() {
-                    tracing::error!("mcp: connection {id} panicked");
+            threads.retain(|t| !t.is_finished());
+            if threads.len() >= MAX_CONNECTIONS {
+                // Connections that never send their token would otherwise keep the agent's bridge
+                // out until their handshake times out. A displaced one ends within moments; the
+                // second bound keeps the threads in check while it does. (Windows takes up to
+                // `POLL_SLICE` to end one, so a flood of them can reach that bound: the bridge, turned
+                // away before it is answered, connects again.)
+                if threads.len() >= 2 * MAX_CONNECTIONS || !shared.displace_oldest_pending() {
+                    tracing::warn!("mcp: too many connections; closing a new one");
+                    continue;
                 }
-                conn_shared.end_handshake(id);
-                lock(&conn_shared.conns).remove(&id);
-            });
-        match spawned {
-            Ok(t) => threads.push(t),
-            Err(e) => {
-                tracing::warn!("mcp: cannot start a connection thread: {e}");
-                shared.end_handshake(id);
-                if let Some(s) = lock(&shared.conns).remove(&id) {
-                    let _ = s.shutdown(Shutdown::Both);
+                tracing::warn!(
+                    "mcp: too many connections; closed the oldest one without its token"
+                );
+            }
+            let Ok(handle) = stream.try_clone() else {
+                continue;
+            };
+            let id = next_conn;
+            next_conn += 1;
+            lock(&shared.conns).insert(id, handle);
+            lock(&shared.pending).push_back(id);
+            // `stop` sets the flag before it shuts the registered connections down, so either it
+            // saw this one or we see the flag here.
+            if shared.stopping() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            let conn_shared = Arc::clone(shared);
+            let spawned = thread::Builder::new()
+                .name(format!("mcp-conn-{id}"))
+                .spawn(move || {
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        serve_connection(&conn_shared, stream, id)
+                    }));
+                    if result.is_err() {
+                        tracing::error!("mcp: connection {id} panicked");
+                    }
+                    conn_shared.end_handshake(id);
+                    lock(&conn_shared.conns).remove(&id);
+                });
+            match spawned {
+                Ok(t) => threads.push(t),
+                Err(e) => {
+                    tracing::warn!("mcp: cannot start a connection thread: {e}");
+                    shared.end_handshake(id);
+                    if let Some(s) = lock(&shared.conns).remove(&id) {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
                 }
             }
         }
@@ -1443,11 +1467,12 @@ fn serve_connection(shared: &Arc<Shared>, stream: Stream, id: u64) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
+    let handshake = lock(&shared.timeouts).handshake;
     let mut reader = BufReader::with_capacity(
         64 << 10,
         ConnReader {
             stream: read_half,
-            deadline: Some(Instant::now() + shared.handshake_timeout),
+            deadline: Some(Instant::now() + handshake),
             id,
             shared: Arc::clone(shared),
         },
@@ -1681,35 +1706,24 @@ fn start_tool_call(
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tracing::debug!("mcp: call {call}: {name}");
     // Sent from this thread, so the editor sees calls in the order the client made them.
-    let mut pending = ToolCall {
+    let pending = ToolCall {
         call,
         req,
         reply: reply_tx,
     };
-    loop {
-        match shared.tools.try_send(pending) {
-            Ok(()) => break,
-            Err(async_channel::TrySendError::Closed(_)) => {
-                conn.send(&success(
-                    id,
-                    reply_to_json(&error_reply(
-                        "the editor is not accepting tool calls (the agent is stopping)",
-                    )),
-                ));
-                return;
-            }
-            Err(async_channel::TrySendError::Full(back)) => {
-                if shared.stopping() {
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    conn.send(&success(id, reply_to_json(&error_reply(TIMEOUT_TEXT))));
-                    return;
-                }
-                pending = back;
-                thread::sleep(Duration::from_millis(5));
-            }
+    if shared.stopping() {
+        return;
+    }
+    if shared.tools.send_blocking(pending).is_err() {
+        if !shared.stopping() {
+            conn.send(&success(
+                id,
+                reply_to_json(&error_reply(
+                    "the editor is not accepting tool calls (the agent is stopping)",
+                )),
+            ));
         }
+        return;
     }
     let key = id.to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -1780,20 +1794,32 @@ fn wait_for_reply(
     cancelled: &AtomicBool,
     stopping: &AtomicBool,
 ) -> Waited {
+    let abandoned = || cancelled.load(Ordering::SeqCst) || stopping.load(Ordering::SeqCst);
     loop {
+        if abandoned() {
+            return Waited::Abandoned;
+        }
         let now = Instant::now();
         if now >= deadline {
             // A reply that raced with the deadline still counts.
             return rx.try_recv().map_or(Waited::TimedOut, Waited::Reply);
         }
         match rx.recv_timeout((deadline - now).min(POLL_SLICE)) {
-            Ok(reply) => return Waited::Reply(reply),
-            Err(RecvTimeoutError::Disconnected) => return Waited::Dropped,
-            Err(RecvTimeoutError::Timeout) => {
-                if cancelled.load(Ordering::SeqCst) || stopping.load(Ordering::SeqCst) {
-                    return Waited::Abandoned;
-                }
+            Ok(reply) => {
+                return if abandoned() {
+                    Waited::Abandoned
+                } else {
+                    Waited::Reply(reply)
+                };
             }
+            Err(RecvTimeoutError::Disconnected) => {
+                return if abandoned() {
+                    Waited::Abandoned
+                } else {
+                    Waited::Dropped
+                };
+            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -1934,16 +1960,17 @@ mod tests {
         assert!(a > 0 && b > a);
     }
 
-    fn test_shared(
-        handshake_timeout: Duration,
-    ) -> (Arc<Shared>, async_channel::Receiver<ToolCall>) {
+    fn test_shared(handshake: Duration) -> (Arc<Shared>, async_channel::Receiver<ToolCall>) {
         let (tx, rx) = async_channel::unbounded();
         let shared = Arc::new(Shared {
             token: b"secret-token".to_vec().into_boxed_slice(),
-            handshake_timeout,
             tools: tx,
-            timeouts: Mutex::new(Timeouts::default()),
+            timeouts: Mutex::new(Timeouts {
+                handshake,
+                ..Timeouts::default()
+            }),
             stopping: AtomicBool::new(false),
+            accept_done: (Mutex::new(false), Condvar::new()),
             conns: Mutex::new(HashMap::new()),
             // Connection 0, as the accept loop registers it.
             pending: Mutex::new(VecDeque::from([0])),

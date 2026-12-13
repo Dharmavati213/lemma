@@ -25,8 +25,8 @@ Options:
                           pairs or templates
   --apply-as-agent JSON   apply the edits in JSON as if an agent made them
   --build                 build the document (as F5 does) and wait for the result
-  --sidebar PAGE          show a sidebar page at the end: outline, changes, problems or
-                          search
+  --sidebar PAGE          show a sidebar page at the end: files, outline, changes,
+                          problems or search
   --restore-session       restore the project's session (without FILE, reopen the last
                           one) in a scripted run too
   --agent-scenario JSON   run lemma-fake-agent with this scenario instead of Claude
@@ -57,7 +57,7 @@ pub enum Demo {
 
 impl Demo {
     /// Every demo, in `--help` order.
-    pub const ALL: [Demo; 13] = [
+    const ALL: [Demo; 13] = [
         Self::Review,
         Self::Pdf,
         Self::Agent,
@@ -100,6 +100,7 @@ impl Demo {
 /// A sidebar page selected with `--sidebar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarPage {
+    Files,
     Outline,
     Changes,
     Problems,
@@ -109,6 +110,7 @@ pub enum SidebarPage {
 impl SidebarPage {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "files" => Self::Files,
             "outline" => Self::Outline,
             "changes" => Self::Changes,
             "problems" => Self::Problems,
@@ -120,6 +122,7 @@ impl SidebarPage {
     /// The name accepted by `--sidebar`, which is also the page's name in the sidebar stack.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Files => "files",
             Self::Outline => "outline",
             Self::Changes => "changes",
             Self::Problems => "problems",
@@ -305,16 +308,16 @@ fn ends_in_separator(path: &Path) -> bool {
 
 /// The line of a `+LINE` argument (`+42`).
 fn plus_line(text: &str) -> Option<u32> {
-    number(text.strip_prefix('+')?)
+    parse_positive_u32(text.strip_prefix('+')?)
 }
 
 /// A line or column number: digits only. Counting starts at 1 (0 is taken as 1), and a number
 /// too large for a `u32` is the end.
-fn number(digits: &str) -> Option<u32> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+pub(crate) fn parse_positive_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(digits.parse::<u32>().unwrap_or(u32::MAX).max(1))
+    Some(s.parse::<u32>().unwrap_or(u32::MAX).max(1))
 }
 
 /// A FILE argument: `FILE`, or `FILE:LINE` / `FILE:LINE:COLUMN` when no file has that very name
@@ -337,9 +340,9 @@ fn file_arg(arg: OsString) -> FileArg {
 /// `FILE:LINE` or `FILE:LINE:COLUMN` split into its parts; `None` for anything else.
 fn split_place(text: &str) -> Option<(&str, u32, Option<u32>)> {
     let (rest, last) = text.rsplit_once(':')?;
-    let last = number(last)?;
+    let last = parse_positive_u32(last)?;
     if let Some((path, line)) = rest.rsplit_once(':')
-        && let Some(line) = number(line)
+        && let Some(line) = parse_positive_u32(line)
         && !path.is_empty()
     {
         return Some((path, line, Some(last)));
@@ -657,6 +660,7 @@ mod tests {
     #[test]
     fn every_sidebar_page() {
         for p in [
+            SidebarPage::Files,
             SidebarPage::Outline,
             SidebarPage::Changes,
             SidebarPage::Problems,
@@ -664,7 +668,8 @@ mod tests {
         ] {
             assert_eq!(run(&["--sidebar", p.name()]).sidebar, Some(p));
         }
-        use crate::window::{PAGE_CHANGES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_SEARCH};
+        use crate::window::{PAGE_CHANGES, PAGE_FILES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_SEARCH};
+        assert_eq!(SidebarPage::Files.name(), PAGE_FILES);
         assert_eq!(SidebarPage::Outline.name(), PAGE_OUTLINE);
         assert_eq!(SidebarPage::Changes.name(), PAGE_CHANGES);
         assert_eq!(SidebarPage::Problems.name(), PAGE_PROBLEMS);

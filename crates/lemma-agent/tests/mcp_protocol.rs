@@ -5,9 +5,9 @@
 mod mcp_support;
 
 use lemma_agent::mcp::{
-    self, COMPILE_GRACE, LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS, RENDER_GRACE, SERVER_NAME,
-    TOOL_NAMES, TOOL_TIMEOUT, Timeouts, VERSION, base64, handle_basic, parse_tool_call,
-    reply_to_json, tool_definitions,
+    self, COMPILE_GRACE, HANDSHAKE_TIMEOUT, LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS,
+    RENDER_GRACE, SERVER_NAME, TOOL_NAMES, TOOL_TIMEOUT, Timeouts, VERSION, base64, handle_basic,
+    parse_tool_call, reply_to_json, tool_definitions,
 };
 use lemma_agent::{EditorRequest, ToolContent, ToolReply};
 use serde_json::{Value, json};
@@ -886,8 +886,10 @@ fn compile_gets_the_build_timeout_plus_twenty_seconds_and_render_page_ten_more()
     let default = Timeouts::default();
     assert_eq!(default.tool, Duration::from_secs(30));
     assert_eq!(default.compile, Duration::from_secs(200));
+    assert_eq!(default.handshake, HANDSHAKE_TIMEOUT);
     let t = Timeouts::for_build_timeout(Duration::from_secs(60));
     assert_eq!(t.compile, Duration::from_secs(80));
+    assert_eq!(t.handshake, HANDSHAKE_TIMEOUT);
     assert_eq!(
         t.for_request(&EditorRequest::Compile),
         Duration::from_secs(80)
@@ -914,6 +916,7 @@ fn compile_gets_the_build_timeout_plus_twenty_seconds_and_render_page_ten_more()
     let short = Timeouts {
         tool: Duration::from_secs(60),
         compile: Duration::from_secs(5),
+        ..Timeouts::default()
     };
     assert_eq!(
         short.for_request(&EditorRequest::RenderPage { page: 1 }),

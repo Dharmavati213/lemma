@@ -151,6 +151,56 @@ priority = 2000
 description = "gather"
 
 [[snippet]]
+trigger = "gats"
+body = '''
+\begin{gather*}
+  $0
+\end{gather*}'''
+line_begin = true
+priority = 2000
+description = "gather*"
+
+[[snippet]]
+trigger = "alid"
+body = '''
+\begin{aligned}
+  $0
+\end{aligned}'''
+line_begin = true
+priority = 2000
+description = "aligned"
+
+[[snippet]]
+trigger = "pmat"
+body = '''
+\begin{pmatrix}
+  $0
+\end{pmatrix}'''
+line_begin = true
+priority = 2000
+description = "pmatrix"
+
+[[snippet]]
+trigger = "bmat"
+body = '''
+\begin{bmatrix}
+  $0
+\end{bmatrix}'''
+line_begin = true
+priority = 2000
+description = "bmatrix"
+
+[[snippet]]
+trigger = "tcd"
+body = '''
+\begin{tikzcd}
+  $0
+\end{tikzcd}'''
+line_begin = true
+priority = 2000
+description = "tikzcd"
+
+[[snippet]]
 trigger = "beg"
 body = '''
 \begin{$1}
@@ -340,6 +390,20 @@ context = "math"
 description = "\\mathcal"
 
 [[snippet]]
+trigger = "scr"
+body = '\mathscr{$1}$0'
+auto = true
+context = "math"
+description = "\\mathscr"
+
+[[snippet]]
+trigger = "op"
+body = '\operatorname{$1}$0'
+auto = true
+context = "math"
+description = "\\operatorname"
+
+[[snippet]]
 trigger = "bb"
 body = '\mathbb{$1}$0'
 auto = true
@@ -429,6 +493,14 @@ context = "math"
 word_trig = false
 description = "\\left| … \\right|"
 
+[[snippet]]
+trigger = "lr<"
+body = '\left\langle $1 \right\rangle$0'
+auto = true
+context = "math"
+word_trig = false
+description = "\\left\\langle … \\right\\rangle"
+
 # Arrows, relations, symbols
 
 [[snippet]]
@@ -462,6 +534,30 @@ auto = true
 context = "math"
 word_trig = false
 description = "\\geq"
+
+[[snippet]]
+trigger = "!="
+body = '\neq'
+auto = true
+context = "math"
+word_trig = false
+description = "\\neq"
+
+[[snippet]]
+trigger = "~="
+body = '\cong'
+auto = true
+context = "math"
+word_trig = false
+description = "\\cong"
+
+[[snippet]]
+trigger = "..."
+body = '\dots'
+auto = false
+context = "math"
+word_trig = false
+description = "\\dots"
 
 [[snippet]]
 trigger = "map"
@@ -504,6 +600,20 @@ body = '\times'
 auto = true
 context = "math"
 description = "\\times"
+
+[[snippet]]
+trigger = "ox"
+body = '\otimes'
+auto = true
+context = "math"
+description = "\\otimes"
+
+[[snippet]]
+trigger = "o+"
+body = '\oplus'
+auto = true
+context = "math"
+description = "\\oplus"
 
 [[snippet]]
 trigger = "AA"
@@ -618,3 +728,141 @@ if_undefined = '\mathbb{K}'
 auto = true
 context = "math"
 description = "𝕂"
+
+[[snippet]]
+trigger = "FF"
+body = '\F'
+if_undefined = '\mathbb{F}'
+auto = true
+context = "math"
+description = "𝔽"
+
+# Greek letters (`;`-prefixed so they never collide with words or macros)
+
+[[snippet]]
+trigger = ";a"
+body = '\alpha'
+auto = true
+context = "math"
+word_trig = false
+description = "α"
+
+[[snippet]]
+trigger = ";b"
+body = '\beta'
+auto = true
+context = "math"
+word_trig = false
+description = "β"
+
+[[snippet]]
+trigger = ";g"
+body = '\gamma'
+auto = true
+context = "math"
+word_trig = false
+description = "γ"
+
+[[snippet]]
+trigger = ";d"
+body = '\delta'
+auto = true
+context = "math"
+word_trig = false
+description = "δ"
+
+[[snippet]]
+trigger = ";e"
+body = '\varepsilon'
+auto = true
+context = "math"
+word_trig = false
+description = "ε"
+
+[[snippet]]
+trigger = ";l"
+body = '\lambda'
+auto = true
+context = "math"
+word_trig = false
+description = "λ"
+
+[[snippet]]
+trigger = ";m"
+body = '\mu'
+auto = true
+context = "math"
+word_trig = false
+description = "μ"
+
+[[snippet]]
+trigger = ";p"
+body = '\pi'
+auto = true
+context = "math"
+word_trig = false
+description = "π"
+
+[[snippet]]
+trigger = ";s"
+body = '\sigma'
+auto = true
+context = "math"
+word_trig = false
+description = "σ"
+
+[[snippet]]
+trigger = ";f"
+body = '\varphi'
+auto = true
+context = "math"
+word_trig = false
+description = "φ"
+
+[[snippet]]
+trigger = ";w"
+body = '\omega'
+auto = true
+context = "math"
+word_trig = false
+description = "ω"
+
+[[snippet]]
+trigger = ";G"
+body = '\Gamma'
+auto = true
+context = "math"
+word_trig = false
+description = "Γ"
+
+[[snippet]]
+trigger = ";D"
+body = '\Delta'
+auto = true
+context = "math"
+word_trig = false
+description = "Δ"
+
+[[snippet]]
+trigger = ";L"
+body = '\Lambda'
+auto = true
+context = "math"
+word_trig = false
+description = "Λ"
+
+[[snippet]]
+trigger = ";S"
+body = '\Sigma'
+auto = true
+context = "math"
+word_trig = false
+description = "Σ"
+
+[[snippet]]
+trigger = ";O"
+body = '\Omega'
+auto = true
+context = "math"
+word_trig = false
+description = "Ω"

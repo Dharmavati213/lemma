@@ -34,7 +34,6 @@
 use super::pdf_controller::PdfController;
 use super::pdf_view::{PageRect, PdfView};
 use super::{detach, sidebar};
-use crate::build_ui::install_css_once;
 use crate::window::WindowState;
 use adw::prelude::*;
 use gtk::gdk;
@@ -43,10 +42,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
-
-const CSS: &str = "
-.lemma-pdf-search-bar .lemma-pdf-search-count { font-feature-settings: 'tnum'; }
-";
 
 /// The search of one window's PDF pane (registered with the controller).
 pub struct Search {
@@ -65,6 +60,8 @@ pub struct Search {
     last_id: Cell<u64>,
     /// The number of matches of each page with matches (their rectangles are in the view).
     counts: RefCell<BTreeMap<u32, usize>>,
+    /// Running sum of `counts` values.
+    total: Cell<usize>,
     /// The page the search started on and the top of the view on it (bp), for choosing the
     /// first current match.
     origin: Cell<(u32, f64)>,
@@ -163,8 +160,7 @@ impl Search {
         let top = match self.view.anchor() {
             Some(a) if a.page == page => self
                 .view
-                .layout()
-                .and_then(|l| l.page_size(page))
+                .page_size(page)
                 .map_or(0.0, |(_, h)| a.frac.max(0.0) * h),
             _ => 0.0,
         };
@@ -197,6 +193,7 @@ impl Search {
             self.send(PdfCmd::CancelSearch);
         }
         self.counts.borrow_mut().clear();
+        self.total.set(0);
         self.view.clear_search_matches();
     }
 
@@ -235,7 +232,8 @@ impl Search {
             }
         };
         self.view.set_search_matches(page, matches);
-        self.counts.borrow_mut().insert(page, n);
+        let prev = self.counts.borrow_mut().insert(page, n).unwrap_or(0);
+        self.total.set(self.total.get() + n - prev);
         if self.view.current_match().is_some() {
             self.refresh_count();
         } else if !rerun {
@@ -289,6 +287,7 @@ impl Search {
             let waiting = query.kept.filter(|_| query.rerun && !query.done);
             let kept = current.or(waiting).filter(|_| rebuilt);
             self.counts.borrow_mut().clear();
+            self.total.set(0);
             self.view.clear_search_matches();
             self.run(&query.text, rerun, kept);
         }
@@ -343,13 +342,17 @@ impl Search {
     /// Updates the "3 of 17" label, the spinner, the entry's error style and the buttons.
     fn refresh_count(&self) {
         let query = self.query.borrow().clone();
-        let counts = self.counts.borrow();
-        let total: usize = counts.values().sum();
+        let total = self.total.get();
         let searching = query.as_ref().is_some_and(|q| !q.done);
-        let ordinal = self
-            .view
-            .current_match()
-            .map(|(page, index)| counts.range(..page).map(|(_, n)| n).sum::<usize>() + index + 1);
+        let ordinal = self.view.current_match().map(|(page, index)| {
+            self.counts
+                .borrow()
+                .range(..page)
+                .map(|(_, n)| n)
+                .sum::<usize>()
+                + index
+                + 1
+        });
         let text = match (&query, total) {
             (None, _) => String::new(),
             (Some(_), 0) if searching => String::new(),
@@ -383,6 +386,7 @@ impl Search {
 
     /// Closing the bar ends the search.
     fn closed(&self) {
+        self.vim_style.set(false);
         self.reset();
         self.refresh_count();
         if self.view.is_mapped() {
@@ -441,13 +445,30 @@ fn search_of(state: &WindowState) -> Option<Rc<Search>> {
     state.pdf.get()?.search().cloned()
 }
 
-/// Called once per window after the M2 install hooks: builds the search bar below the PDF
-/// toolbar and registers it with the controller.
+/// Called once per window after the M2 install hooks: registers view shortcuts and hooks the
+/// toolbar search button so the search bar widgets are created lazily on first show.
 pub fn install(state: &Rc<WindowState>) {
     let Some(pdf) = state.pdf.get() else {
         return;
     };
-    install_css_once("pdf-search", CSS);
+    let view = pdf.view().clone();
+    install_view_keys(state, &view);
+    let weak = Rc::downgrade(state);
+    pdf.search_button().connect_toggled(move |button| {
+        if button.is_active()
+            && let Some(state) = weak.upgrade()
+        {
+            ensure(&state);
+        }
+    });
+}
+
+/// Builds the search bar on first use and registers it with the controller.
+fn ensure(state: &Rc<WindowState>) -> Option<Rc<Search>> {
+    let pdf = state.pdf.get()?;
+    if let Some(existing) = pdf.search() {
+        return Some(existing.clone());
+    }
     let view = pdf.view().clone();
     let entry = gtk::SearchEntry::builder()
         .placeholder_text("Search in PDF")
@@ -464,17 +485,23 @@ pub fn install(state: &Rc<WindowState>) {
         .height_request(16)
         .visible(false)
         .build();
-    let nav_button = |icon: &str, tooltip: &str| {
-        gtk::Button::builder()
+    let nav_button = |icon: &str, tooltip: &str, a11y: &str| {
+        let button = gtk::Button::builder()
             .icon_name(icon)
             .tooltip_text(tooltip)
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .sensitive(false)
-            .build()
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(a11y)]);
+        button
     };
-    let previous = nav_button("go-up-symbolic", "Previous Match (Shift+Enter)");
-    let next = nav_button("go-down-symbolic", "Next Match (Enter)");
+    let previous = nav_button(
+        "go-up-symbolic",
+        "Previous Match (Shift+Enter)",
+        "Previous Match",
+    );
+    let next = nav_button("go-down-symbolic", "Next Match (Enter)", "Next Match");
     let case_sensitive = gtk::CheckButton::with_mnemonic("Match _Case");
     let whole_words = gtk::CheckButton::with_mnemonic("_Whole Words");
     let options_box = gtk::Box::builder()
@@ -490,6 +517,14 @@ pub fn install(state: &Rc<WindowState>) {
         .css_classes(["flat"])
         .popover(&gtk::Popover::builder().child(&options_box).build())
         .build();
+    options.update_property(&[gtk::accessible::Property::Label("Search Options")]);
+    let nav = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .valign(gtk::Align::Center)
+        .css_classes(["linked"])
+        .build();
+    nav.append(&previous);
+    nav.append(&next);
     let row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(4)
@@ -497,8 +532,7 @@ pub fn install(state: &Rc<WindowState>) {
     row.append(&entry);
     row.append(&spinner);
     row.append(&count);
-    row.append(&previous);
-    row.append(&next);
+    row.append(&nav);
     row.append(&options);
     let bar = gtk::SearchBar::builder()
         .child(&row)
@@ -507,15 +541,10 @@ pub fn install(state: &Rc<WindowState>) {
         .build();
     bar.connect_entry(&entry);
     pdf.content().insert_child_after(&bar, Some(pdf.toolbar()));
-    pdf.search_button()
-        .bind_property("active", &bar, "search-mode-enabled")
-        .bidirectional()
-        .sync_create()
-        .build();
 
     let search = Rc::new(Search {
         state: Rc::downgrade(state),
-        view: view.clone(),
+        view,
         bar: bar.clone(),
         entry: entry.clone(),
         count,
@@ -527,6 +556,7 @@ pub fn install(state: &Rc<WindowState>) {
         query: RefCell::new(None),
         last_id: Cell::new(0),
         counts: RefCell::new(BTreeMap::new()),
+        total: Cell::new(0),
         origin: Cell::new((0, 0.0)),
         vim_style: Cell::new(false),
     });
@@ -541,7 +571,12 @@ pub fn install(state: &Rc<WindowState>) {
             }
         });
     }
-    install_view_keys(state, &view);
+    pdf.search_button()
+        .bind_property("active", &bar, "search-mode-enabled")
+        .bidirectional()
+        .sync_create()
+        .build();
+    Some(search)
 }
 
 fn connect(
@@ -696,13 +731,13 @@ pub fn show(state: &Rc<WindowState>) {
 
 /// Opens the search bar with the focus in its entry (`vim_style`: opened with `/`).
 fn open_search(state: &Rc<WindowState>, vim_style: bool) {
-    let Some(search) = search_of(state) else {
-        return;
-    };
     if state.pdf.get().is_some_and(|p| p.pdf().is_none()) {
         state.toast("There is no PDF to search yet; build with F5");
         return;
     }
+    let Some(search) = ensure(state) else {
+        return;
+    };
     if detach::is_detached(state) {
         detach::present(state);
     } else {
@@ -723,7 +758,7 @@ fn open_search(state: &Rc<WindowState>, vim_style: bool) {
 
 /// Searches for `text` at once (opens the bar, sets the entry, starts without its delay).
 pub fn search_now(state: &Rc<WindowState>, text: &str) {
-    let Some(search) = search_of(state) else {
+    let Some(search) = ensure(state) else {
         return;
     };
     search.bar.set_search_mode(true);
@@ -773,7 +808,7 @@ pub fn status(state: &WindowState) -> Option<Status> {
         open: s.bar.is_search_mode(),
         query: query.as_ref().map(|q| q.text.clone()),
         done: query.as_ref().is_some_and(|q| q.done),
-        total: counts.values().sum(),
+        total: s.total.get(),
         current: s
             .view
             .current_match()

@@ -3,15 +3,16 @@
 
 use super::scan::{self, LabelInfo};
 use super::{display_path, label_in_document};
-use crate::editor::hover::HoverContent;
+use crate::editor::goto::{self, GotoTarget};
+use crate::editor::hover::{self, HoverContent};
 use crate::window::WindowState;
 use gtk::prelude::*;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// Source lines a reference hover shows.
-pub const SOURCE_LINES: u32 = 3;
+/// Source lines a reference hover shows (capped by the enclosing environment's `\end`).
+const SOURCE_LINES: u32 = 8;
 /// Most source lines of an equation whose PDF region a reference hover shows.
 const CROP_LINES: u32 = 12;
 /// Longest source line shown, in characters (longer ones end in "…").
@@ -22,11 +23,13 @@ const MAX_READ: u64 = 8 << 20;
 const CSS: &str = "
 .lemma-hover-box { margin: 2px 2px; }
 .lemma-hover-code { font-family: monospace; font-size: 0.9em; padding: 6px 9px;
-                    border-radius: 6px; background-color: alpha(currentColor, 0.07); }
+                    border-radius: 6px; background-color: alpha(currentColor, 0.07);
+                    border: 1px solid var(--border-color); }
 .lemma-hover-crop { border-radius: 4px; }
 .lemma-hover-crop-frame { border-radius: 6px; padding: 6px 2px; background-color: white;
-                          box-shadow: 0 0 0 1px alpha(currentColor, 0.1); }
-.lemma-hover-crop-frame.dark { background-color: rgb(41, 41, 41); }
+                          box-shadow: 0 0 0 1px var(--border-color); }
+.lemma-hover-crop-frame.dark { background-color: var(--card-bg-color); }
+.lemma-hover-hint:hover { text-decoration: underline; }
 .lemma-hover-missing image { color: var(--warning-color); }
 popover.lemma-references > contents { padding: 0; }
 .lemma-references-title { margin: 10px 12px 4px 12px; }
@@ -41,21 +44,7 @@ popover.lemma-rename > contents { padding: 10px 12px; }
 
 /// Adds the styles of the hovers and popovers to the display (once).
 pub(super) fn install_css() {
-    thread_local! {
-        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if DONE.with(|d| d.replace(true)) {
-        return;
-    }
-    if let Some(display) = gtk::gdk::Display::default() {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    crate::build_ui::install_css_once("labels-hovers", CSS);
 }
 
 fn escape(text: &str) -> String {
@@ -86,6 +75,109 @@ fn caption(text: &str) -> gtk::Label {
         .can_focus(false)
         .css_classes(["caption", "dim-label"])
         .build()
+}
+
+/// A clickable dim action label for hover footers (`can_focus(false)`, pointer cursor).
+fn footer_action(
+    state: &Rc<WindowState>,
+    label_text: &str,
+    on_click: impl Fn(&Rc<WindowState>) + 'static,
+) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(label_text)
+        .xalign(0.0)
+        .can_focus(false)
+        .css_classes(["caption", "dim-label", "lemma-hover-hint"])
+        .build();
+    label.set_cursor_from_name(Some("pointer"));
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let weak_state = Rc::downgrade(state);
+    let weak_label = label.downgrade();
+    click.connect_pressed(move |gesture, n_press, _, _| {
+        if n_press != 1 {
+            return;
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let Some(state) = weak_state.upgrade() else {
+            return;
+        };
+        if let Some(widget) = weak_label.upgrade()
+            && let Some(popover) = widget
+                .ancestor(gtk::Popover::static_type())
+                .and_then(|p| p.downcast::<gtk::Popover>().ok())
+            && let Some(view) = popover
+                .parent()
+                .and_then(|p| p.downcast::<crate::editor::TexView>().ok())
+        {
+            // Move cursor onto the hovered label so pointer-triggered clicks act on it.
+            if let Some((range, _)) = hover::shown_range(&view)
+                && let Some(editor) = state.editors().into_iter().find(|e| e.view() == &view)
+            {
+                editor.place_cursor_at(range.start);
+            }
+            hover::hide(&view);
+        }
+        on_click(&state);
+    });
+    label.add_controller(click);
+    label
+}
+
+/// Footer row for jumpable hovers: location on the left, clickable jump hint on the right.
+fn jumpable_footer(
+    state: &Rc<WindowState>,
+    location_text: &str,
+    target: Option<GotoTarget>,
+) -> gtk::Box {
+    let row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .can_focus(false)
+        .build();
+    let place = caption(location_text);
+    place.set_hexpand(true);
+    let hint = gtk::Label::builder()
+        .label("Ctrl+Click or F12 to jump")
+        .xalign(1.0)
+        .can_focus(false)
+        .css_classes(["caption", "dim-label", "lemma-hover-hint"])
+        .build();
+    if let Some(target) = target {
+        row.set_cursor_from_name(Some("pointer"));
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let weak_state = Rc::downgrade(state);
+        let weak_row = row.downgrade();
+        click.connect_pressed(move |gesture, n_press, _, _| {
+            if n_press != 1 {
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(row) = weak_row.upgrade()
+                && let Some(popover) = row
+                    .ancestor(gtk::Popover::static_type())
+                    .and_then(|p| p.downcast::<gtk::Popover>().ok())
+                && let Some(view) = popover
+                    .parent()
+                    .and_then(|p| p.downcast::<crate::editor::TexView>().ok())
+            {
+                hover::hide(&view);
+            }
+            if let Some(state) = weak_state.upgrade() {
+                let target = target.clone();
+                glib::spawn_future_local(async move {
+                    if let Err(e) = goto::navigate(&state, target).await {
+                        state.toast(&e);
+                    }
+                });
+            }
+        });
+        row.add_controller(click);
+    }
+    row.append(&place);
+    row.append(&hint);
+    row
 }
 
 /// Source lines as a code block: common indentation removed, long lines cut.
@@ -164,12 +256,7 @@ fn document_lines(state: &WindowState, path: &Path, range: Range<u32>) -> Option
 /// The lines `range` of the file at `path`, read on a worker thread.
 async fn read_lines(path: PathBuf, range: Range<u32>) -> Option<Vec<String>> {
     gio::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_READ {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = crate::fsutil::read_regular_bounded(&path, MAX_READ)?;
         Some(
             text.lines()
                 .skip(range.start as usize)
@@ -249,9 +336,11 @@ pub(super) fn reference(state: &Rc<WindowState>, name: &str) -> HoverContent {
         return undefined_reference(state, name);
     };
     // The project index may lag behind the text Lemma has: move the lines to the label.
+    let mut label_offset = None;
     if let Some(doc) = state.workspace.get(&path)
         && let Some(offset) = label_in_document(&doc, name, Some(label_line))
     {
+        label_offset = Some(offset);
         let now = doc.line_index().line_of(offset);
         let shift = i64::from(now) - i64::from(label_line);
         let moved = |l: u32| u32::try_from(i64::from(l) + shift).unwrap_or(0);
@@ -261,19 +350,65 @@ pub(super) fn reference(state: &Rc<WindowState>, name: &str) -> HoverContent {
     }
     let heading = heading(&info, title.as_deref());
     let footer = footer(state, &info, &path, label_line);
+    let target = super::resolve::label_target(state, name);
     // Only for a label of the last build (a newer one has no place in the PDF yet).
     let crop = info
         .number
         .as_ref()
         .and_then(|_| super::crop::request(state, &path, typeset, info.page.as_deref()));
+    let eq_render = crop.is_none() && info.equation && state.config.preview.math_hover;
+    let eq_path = path.clone();
+    let state_for_footer = state.clone();
     with_lines(state, &path, lines, move |lines| {
         let content = vbox();
         content.append(&markup_label(&heading));
         let code = code_block(&lines);
         content.append(&code);
-        content.append(&caption(&footer));
+        content.append(&jumpable_footer(&state_for_footer, &footer, target));
         if let Some(crop) = crop {
             super::crop::show_when_ready(crop, &content, &code);
+        } else if eq_render {
+            let weak_state = Rc::downgrade(&state_for_footer);
+            let weak_content = content.downgrade();
+            let weak_code = code.downgrade();
+            glib::spawn_future_local(async move {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                let Some(pic) = crate::editor::math_preview::render_equation(
+                    &state,
+                    &eq_path,
+                    &lines,
+                    label_offset,
+                )
+                .await
+                else {
+                    return;
+                };
+                let (Some(content), Some(code)) = (weak_content.upgrade(), weak_code.upgrade())
+                else {
+                    return;
+                };
+                pic.set_margin_top(4);
+                pic.set_margin_bottom(4);
+                pic.set_margin_start(4);
+                pic.set_margin_end(4);
+                content.insert_child_after(&pic, code.prev_sibling().as_ref());
+                code.set_visible(false);
+                if let Some(popover) = content
+                    .ancestor(gtk::Popover::static_type())
+                    .and_then(|p| p.downcast::<gtk::Popover>().ok())
+                    && popover.is_visible()
+                {
+                    if let Some(tex_view) = popover
+                        .parent()
+                        .and_then(|p| p.downcast::<crate::editor::TexView>().ok())
+                    {
+                        hover::refit(&tex_view);
+                    }
+                    popover.present();
+                }
+            });
         }
         content.upcast()
     })
@@ -296,7 +431,8 @@ fn undefined_reference(state: &WindowState, name: &str) -> HoverContent {
     }
 }
 
-/// The hover of `\label{name}` itself: its number, page and how often it is used.
+/// The hover of `\label{name}` itself: its number, page, how often it is used, duplicate
+/// warning with conflicting locations, and clickable Find References / Rename actions.
 pub(super) fn label(state: &Rc<WindowState>, name: &str) -> HoverContent {
     let index = state.workspace.index.borrow();
     let uses: usize = index
@@ -312,12 +448,17 @@ pub(super) fn label(state: &Rc<WindowState>, name: &str) -> HoverContent {
             label.title.clone(),
         )
     });
-    let duplicates = index
+    let duplicate_places: Vec<(PathBuf, u32)> = index
         .files
-        .values()
-        .flat_map(|f| f.labels.iter())
-        .filter(|l| l.name == name)
-        .count();
+        .iter()
+        .flat_map(|(path, file)| {
+            file.labels
+                .iter()
+                .filter(|l| l.name == name)
+                .map(|l| (path.clone(), l.line))
+        })
+        .collect();
+    let duplicates = duplicate_places.len();
     drop(index);
     let used = match uses {
         0 => "Not referenced anywhere".to_owned(),
@@ -337,11 +478,124 @@ pub(super) fn label(state: &Rc<WindowState>, name: &str) -> HoverContent {
         }
     }
     if duplicates > 1 {
-        content.append(&caption(&format!(
-            "Defined {duplicates} times in the project"
-        )));
+        let mut places: Vec<String> = duplicate_places
+            .iter()
+            .take(3)
+            .map(|(p, l)| location(state, p, *l))
+            .collect();
+        if duplicates > 3 {
+            places.push(format!("+{} more", duplicates - 3));
+        }
+        let warn_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .can_focus(false)
+            .build();
+        let icon = gtk::Image::builder()
+            .icon_name("dialog-warning-symbolic")
+            .valign(gtk::Align::Start)
+            .build();
+        icon.add_css_class("warning");
+        let warn_text = caption(&format!(
+            "Defined {duplicates} times: {}",
+            places.join(", ")
+        ));
+        warn_text.remove_css_class("dim-label");
+        warn_text.add_css_class("warning");
+        warn_row.append(&icon);
+        warn_row.append(&warn_text);
+        content.append(&warn_row);
     }
+    let actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .can_focus(false)
+        .build();
+    if uses > 0 {
+        let refs_label = match uses {
+            1 => "Show 1 reference (Shift+F12)".to_owned(),
+            n => format!("Show {n} references (Shift+F12)"),
+        };
+        actions.append(&footer_action(state, &refs_label, |state| {
+            super::references::find_references(state);
+        }));
+    }
+    actions.append(&footer_action(state, "Rename (F2)", |state| {
+        super::rename::rename_label(state);
+    }));
+    content.append(&actions);
     HoverContent::Widget(content.upcast())
+}
+
+/// Formats bibliographic venue / volume / pages / arXiv / DOI metadata for a citation hover.
+fn bib_metadata_line(entry: &lemma_syntax::BibEntry) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut pub_part = String::new();
+    if let Some(venue) = entry
+        .venue
+        .as_deref()
+        .map(scan::detex)
+        .filter(|s| !s.is_empty())
+    {
+        pub_part.push_str(&venue);
+    }
+    if let Some(vol) = entry
+        .volume
+        .as_deref()
+        .map(scan::detex)
+        .filter(|s| !s.is_empty())
+    {
+        if !pub_part.is_empty() {
+            pub_part.push_str(", ");
+        }
+        pub_part.push_str(&format!("vol. {vol}"));
+    }
+    if let Some(pages) = entry
+        .pages
+        .as_deref()
+        .map(scan::detex)
+        .filter(|s| !s.is_empty())
+    {
+        if !pub_part.is_empty() {
+            pub_part.push_str(", ");
+        }
+        pub_part.push_str(&format!("pp. {pages}"));
+    }
+    if !pub_part.is_empty() {
+        parts.push(pub_part);
+    }
+    if let Some(eprint) = entry
+        .eprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let prefix = entry
+            .archive_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("arXiv");
+        let mut s = format!("{prefix}:{eprint}");
+        if let Some(cls) = entry
+            .primary_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !eprint.contains(c))
+        {
+            s.push_str(&format!(" [{cls}]"));
+        }
+        parts.push(s);
+    }
+    if let Some(doi) = entry
+        .doi
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("doi:{doi}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The hover of the citation key `key`.
@@ -363,14 +617,17 @@ pub(super) fn citation(state: &Rc<WindowState>, key: &str) -> HoverContent {
         if let Some(title) = &entry.title {
             markup.push_str(&format!("\n<i>{}</i>", escape(&scan::detex(title))));
         }
+        let meta = bib_metadata_line(entry);
+        let footer_text = format!("{} · {}", entry.kind, location(state, path, entry.line));
+        drop(index);
+        let target = super::resolve::entry_target(state, key);
         let content = vbox();
         content.set_spacing(4);
         content.append(&markup_label(&markup));
-        content.append(&caption(&format!(
-            "{} · {}",
-            entry.kind,
-            location(state, path, entry.line)
-        )));
+        if let Some(meta) = meta {
+            content.append(&caption(&meta));
+        }
+        content.append(&jumpable_footer(state, &footer_text, target));
         return HoverContent::Widget(content.upcast());
     }
     let named: Vec<PathBuf> = index
@@ -414,6 +671,8 @@ pub(super) fn user_macro(state: &Rc<WindowState>, name: &str) -> Option<HoverCon
         escape(&kind)
     );
     let place = location(state, &path, line);
+    let target = super::resolve::macro_target(state, name);
+    let state_for_footer = state.clone();
     // The definition as written (up to a few lines, while its braces are open).
     let name = name.to_owned();
     Some(with_lines(state, &path, line..line + 4, move |lines| {
@@ -421,7 +680,7 @@ pub(super) fn user_macro(state: &Rc<WindowState>, name: &str) -> Option<HoverCon
         let content = vbox();
         content.append(&markup_label(&heading));
         content.append(&code_block(&lines));
-        content.append(&caption(&place));
+        content.append(&jumpable_footer(&state_for_footer, &place, target));
         content.upcast()
     }))
 }

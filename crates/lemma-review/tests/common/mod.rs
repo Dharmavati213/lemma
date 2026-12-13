@@ -88,7 +88,7 @@ impl Session {
 
     /// Alt+U.
     pub fn undo_review(&mut self) -> Option<UndoAction> {
-        let action = self.review.undo_review_action(&self.text);
+        let action = self.review.undo_last_review_action(&self.text);
         if let Some(UndoAction::Edits(edits)) = &action {
             let edits = edits.clone();
             self.edits(&edits, Origin::Review);

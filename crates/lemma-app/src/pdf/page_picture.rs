@@ -37,6 +37,8 @@ mod imp {
         pub(super) fixed_width: Cell<Option<i32>>,
         pub(super) resized: RefCell<Option<Rc<ResizedFn>>>,
         pub(super) allocated_width: Cell<i32>,
+        pub(super) device_scale: Cell<f64>,
+        surface_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
     }
 
     impl Default for PagePicture {
@@ -50,6 +52,8 @@ mod imp {
                 fixed_width: Cell::new(None),
                 resized: RefCell::new(None),
                 allocated_width: Cell::new(0),
+                device_scale: Cell::new(1.0),
+                surface_handler: RefCell::new(None),
             }
         }
     }
@@ -74,6 +78,30 @@ mod imp {
     }
 
     impl WidgetImpl for PagePicture {
+        fn realize(&self) {
+            self.parent_realize();
+            let obj = self.obj();
+            let Some(surface) = obj.native().and_then(|n| n.surface()) else {
+                return;
+            };
+            self.device_scale.set(surface.scale());
+            let weak = obj.downgrade();
+            let handler = surface.connect_scale_notify(move |surface| {
+                if let Some(picture) = weak.upgrade() {
+                    picture.imp().device_scale.set(surface.scale());
+                    picture.queue_draw();
+                }
+            });
+            self.surface_handler.replace(Some((surface, handler)));
+        }
+
+        fn unrealize(&self) {
+            if let Some((surface, handler)) = self.surface_handler.take() {
+                surface.disconnect(handler);
+            }
+            self.parent_unrealize();
+        }
+
         fn request_mode(&self) -> gtk::SizeRequestMode {
             gtk::SizeRequestMode::HeightForWidth
         }
@@ -121,55 +149,65 @@ mod imp {
             }
             let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
             let dark = self.dark.get();
-            let paper = if dark {
-                let paper = lemma_pdf::dark::PAPER;
-                gdk::RGBA::new(paper, paper, paper, 1.0)
-            } else {
-                gdk::RGBA::WHITE
-            };
-            snapshot.append_color(&paper, &bounds);
-            // A texture of the other mode than the one shown is recoloured.
-            let recolour = (dark != self.texture_dark.get()).then(|| {
-                if dark {
-                    geometry::dark_color_transform()
-                } else {
-                    geometry::light_color_transform()
-                }
-            });
-            if let Some((matrix, offset)) = recolour {
-                snapshot.push_color_matrix(
-                    &graphene::Matrix::from_float(matrix),
-                    &graphene::Vec4::from_float(offset),
-                );
-            }
-            if let Some(texture) = self.texture.borrow().as_ref() {
-                let (pw, ph) = self.page_size.get();
-                let (rx, ry, rw, _) = self.region.get().unwrap_or((0.0, 0.0, pw, ph));
-                if rw > 0.0 && pw > 0.0 {
-                    let s = w / rw;
-                    let target = graphene::Rect::new(
-                        (-rx * s) as f32,
-                        (-ry * s) as f32,
-                        (pw * s) as f32,
-                        (ph * s) as f32,
-                    );
-                    let scale = obj
-                        .native()
-                        .and_then(|n| n.surface())
-                        .map_or(1.0, |s| s.scale());
-                    let shrink = f64::from(texture.width()) > pw * s * scale * 1.25;
-                    let filter = if shrink {
-                        gsk::ScalingFilter::Trilinear
+            let (pw, ph) = self.page_size.get();
+            let region = self.region.get();
+            let (rx, ry, rw, _) = region.unwrap_or((0.0, 0.0, pw, ph));
+            if let Some(texture) = self.texture.borrow().as_ref()
+                && rw > 0.0
+                && pw > 0.0
+            {
+                let s = w / rw;
+                let (target, clip) = match region {
+                    None => (bounds, false),
+                    Some(_) => (
+                        graphene::Rect::new(
+                            (-rx * s) as f32,
+                            (-ry * s) as f32,
+                            (pw * s) as f32,
+                            (ph * s) as f32,
+                        ),
+                        true,
+                    ),
+                };
+                // A texture of the other mode than the one shown is recoloured.
+                let recolour = (dark != self.texture_dark.get()).then(|| {
+                    if dark {
+                        geometry::dark_color_transform()
                     } else {
-                        gsk::ScalingFilter::Linear
-                    };
+                        geometry::light_color_transform()
+                    }
+                });
+                if let Some((matrix, offset)) = recolour {
+                    snapshot.push_color_matrix(
+                        &graphene::Matrix::from_float(matrix),
+                        &graphene::Vec4::from_float(offset),
+                    );
+                }
+                let scale = self.device_scale.get().max(1.0);
+                let shrink = f64::from(texture.width()) > pw * s * scale * 1.25;
+                let filter = if shrink {
+                    gsk::ScalingFilter::Trilinear
+                } else {
+                    gsk::ScalingFilter::Linear
+                };
+                if clip {
                     snapshot.push_clip(&bounds);
-                    snapshot.append_scaled_texture(texture, filter, &target);
+                }
+                snapshot.append_scaled_texture(texture, filter, &target);
+                if clip {
                     snapshot.pop();
                 }
-            }
-            if recolour.is_some() {
-                snapshot.pop();
+                if recolour.is_some() {
+                    snapshot.pop();
+                }
+            } else {
+                let paper = if dark {
+                    let paper = lemma_pdf::dark::PAPER;
+                    gdk::RGBA::new(paper, paper, paper, 1.0)
+                } else {
+                    gdk::RGBA::WHITE
+                };
+                snapshot.append_color(&paper, &bounds);
             }
         }
     }
@@ -242,12 +280,13 @@ impl PagePicture {
     /// Shows the page in dark mode, as the PDF view does.
     pub fn set_dark(&self, dark: bool) {
         if self.imp().dark.replace(dark) != dark {
+            if dark {
+                self.add_css_class("dark-pages");
+            } else {
+                self.remove_css_class("dark-pages");
+            }
             self.queue_draw();
         }
-    }
-
-    pub fn is_dark(&self) -> bool {
-        self.imp().dark.get()
     }
 
     /// A fixed width in logical pixels, or `None` to fill the width the parent gives.

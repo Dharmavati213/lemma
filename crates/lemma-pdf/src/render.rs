@@ -15,16 +15,16 @@ use crate::{PageKey, Rendered, ThumbReq, Thumbnail};
 
 /// Pages whose full bitmap would be larger than this many bytes are rendered in tiles (see
 /// [`tile_grid`]).
-pub const TILE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const TILE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bitmap of one tile takes at most about this many bytes: a band is as many rows of the page
 /// as fit in it (and all the bands of a page are equally tall).
-pub const TILE_BYTES: usize = 4 * 1024 * 1024;
+const TILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A tiled page at most this many device pixels wide is cut into full-width bands. A wider one
 /// (zoomed far in) is cut into tiles of about 1024² instead: its view shows only part of its
 /// width, and bands that wide would mostly lie beside the view.
-pub const MAX_TILE_WIDTH: i32 = 4096;
+const MAX_TILE_WIDTH: i32 = 4096;
 
 /// The largest column width of a page wider than [`MAX_TILE_WIDTH`]: with [`TILE_BYTES`] a tile,
 /// its tiles are about square.
@@ -104,11 +104,10 @@ fn must_tile(size_bp: (f64, f64), scale_q: u16) -> bool {
 }
 
 /// `(columns, rows)` of the tile grid when a page of `size_bp` at `scale_q` must be tiled: its
-/// bitmap would exceed [`TILE_THRESHOLD_BYTES`] or cairo's size limit. `None` means one bitmap for
-/// the page.
+/// bitmap would exceed 16 MiB or cairo's size limit. `None` means one bitmap for the page.
 ///
-/// The tiles are full-width bands of at most about [`TILE_BYTES`] (one column), unless the page
-/// is wider than [`MAX_TILE_WIDTH`]; see [`tile_size`].
+/// The tiles are full-width bands of at most about 4 MiB (one column), unless the page is wider
+/// than 4096 px; see [`tile_size`].
 pub fn tile_grid(size_bp: (f64, f64), scale_q: u16) -> Option<(u16, u16)> {
     must_tile(size_bp, scale_q).then(|| {
         let g = grid(size_bp, scale_q);
@@ -207,6 +206,11 @@ impl std::fmt::Display for RenderError {
 /// poppler loses at a larger scale stays lost.
 const THIN_STROKE_SCALE: f64 = 2.6;
 
+/// Small thumbnails at or below this width (device pixels) skip the extra thin-stroke passes:
+/// at sidebar thumbnail sizes the extra rasterisations cost up to 3× with negligible visual gain,
+/// while wider previews (e.g. link previews) still restore thin strokes.
+const SMALL_THUMB_MAX_WIDTH: i32 = 200;
+
 /// How poppler draws a page into a bitmap (see [`page_image`]).
 #[derive(Clone, Copy)]
 enum Pass {
@@ -280,19 +284,52 @@ fn restore_strokes(screen: &mut [u8], unadjusted: &[u8], hairline: &[u8], row: u
         hairline.as_chunks::<4>().0,
     );
     let pixels = screen.len().min(unadjusted.len()).min(hairline.len());
+    if pixels == 0 {
+        return;
+    }
     let row = row.max(1);
-    let more = |i: usize| alpha(&hairline[i]) > alpha(&screen[i]);
-    let lost: Vec<usize> = (0..pixels)
-        .filter(|&i| alpha(&unadjusted[i]) > alpha(&screen[i]) && more(i))
-        .filter(|&i| {
-            let x = i % row;
-            let beside = (x > 0 && more(i - 1)) || (x + 1 < row && i + 1 < pixels && more(i + 1));
-            let above_or_below = (i >= row && more(i - row)) || (i + row < pixels && more(i + row));
-            beside && above_or_below
-        })
-        .collect();
-    for i in lost {
-        screen[i] = hairline[i];
+    // Original `hairline[i].alpha > screen[i].alpha` for the previous row, stored as one bit per
+    // pixel so we can mutate `screen` in place without losing the above-neighbor predicate or
+    // allocating a `Vec<usize>` of pixel indices. 64 words cover up to 4096 pixels per row
+    // (`MAX_TILE_WIDTH`) on the stack.
+    let words = row.div_ceil(64);
+    let mut stack_bits = [0u64; 64];
+    let mut heap_bits = Vec::new();
+    let prev_more: &mut [u64] = if words <= stack_bits.len() {
+        &mut stack_bits[..words]
+    } else {
+        heap_bits.resize(words, 0);
+        &mut heap_bits
+    };
+
+    let mut row_start = 0;
+    while row_start < pixels {
+        let row_len = row.min(pixels - row_start);
+        let mut left_more = false;
+        let mut cur_more = alpha(&hairline[row_start]) > alpha(&screen[row_start]);
+        for x in 0..row_len {
+            let i = row_start + x;
+            let next_more = x + 1 < row_len && alpha(&hairline[i + 1]) > alpha(&screen[i + 1]);
+            let word = x >> 6;
+            let bit = 1u64 << (x & 63);
+            let above = (prev_more[word] & bit) != 0;
+            if cur_more {
+                prev_more[word] |= bit;
+            } else {
+                prev_more[word] &= !bit;
+            }
+            if cur_more
+                && alpha(&unadjusted[i]) > alpha(&screen[i])
+                && (left_more || next_more)
+                && (above
+                    || (i + row < pixels && alpha(&hairline[i + row]) > alpha(&screen[i + row])))
+            {
+                screen[i] = hairline[i];
+            }
+            left_more = cur_more;
+            cur_more = next_more;
+        }
+        row_start += row;
     }
 }
 
@@ -317,10 +354,11 @@ fn page_image(
     page: &poppler::Page,
     size: (i32, i32),
     scale: f64,
+    restore_thin_strokes: bool,
     transform: &dyn Fn(&cairo::Context),
 ) -> Result<cairo::ImageSurface, RenderError> {
     let mut surface = draw(page, size, transform, Pass::Screen)?;
-    if scale < THIN_STROKE_SCALE {
+    if restore_thin_strokes && scale < THIN_STROKE_SCALE {
         let mut unadjusted = draw(page, size, transform, Pass::Unadjusted)?;
         let unadjusted = unadjusted.data()?;
         if lost_ink(&surface.data()?, &unadjusted) {
@@ -357,7 +395,7 @@ pub(crate) fn render(page: &poppler::Page, key: PageKey) -> Result<Rendered, Ren
         return Err(RenderError::EmptyTile);
     }
     let s = scale_of(key.scale_q);
-    let mut surface = page_image(page, (width, height), s, &|cr| {
+    let mut surface = page_image(page, (width, height), s, true, &|cr| {
         cr.translate(-f64::from(x), -f64::from(y));
         cr.scale(s, s);
     })?;
@@ -397,7 +435,10 @@ pub(crate) fn render_thumbnail(
     let height = height_for_width(size, req.width.max(1));
     let mut surface = if size.0 > 0.0 && size.1 > 0.0 {
         let (sx, sy) = (f64::from(width) / size.0, f64::from(height) / size.1);
-        page_image(page, (width, height), sx.min(sy), &|cr| cr.scale(sx, sy))?
+        let restore = width > SMALL_THUMB_MAX_WIDTH;
+        page_image(page, (width, height), sx.min(sy), restore, &|cr| {
+            cr.scale(sx, sy);
+        })?
     } else {
         let blank = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
         lay_paper(&blank)?;

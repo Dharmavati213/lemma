@@ -4,21 +4,21 @@ use crate::query::Matcher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Extensions of the files found by walking the project directory (the project graph's files
 /// and the live documents are searched whatever their extension).
-pub const EXTENSIONS: &[&str] = &["tex", "bib", "sty", "cls", "md"];
+const EXTENSIONS: &[&str] = &["tex", "bib", "sty", "cls", "md"];
 
 /// Batches the channel holds before the search thread waits for the receiver.
 const CHANNEL_CAPACITY: usize = 4;
-/// How often a search thread waiting for room in the channel checks it (and cancellation).
-const SEND_RETRY: Duration = Duration::from_millis(2);
 
 /// What a search looks through, in this order: `files`, then the files under `root` with one
-/// of the [`EXTENSIONS`], then the remaining `live` documents. Each file is searched once.
+/// of the searched extensions (`.tex`, `.bib`, `.sty`, `.cls`, `.md`), then the remaining `live`
+/// documents. Each file is searched once.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     /// The directory to walk (breadth first, each directory in name order), skipping hidden
@@ -133,46 +133,174 @@ pub enum Event {
     Done(Summary),
 }
 
-/// Starts searches; the latest one wins. Cloning shares the "latest" (one `Searcher` per
-/// search box).
-#[derive(Clone, Debug, Default)]
+/// Shared synchronization state between [`Searcher`]/[`Search`] handles and the worker thread.
+struct Core {
+    generation: AtomicU64,
+    state: Mutex<WorkerState>,
+    wake: Condvar,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct WorkerState {
+    /// Latest queued job waiting for the worker thread (latest wins).
+    pending: Option<Job>,
+    /// Sender of the job currently executing on the worker thread so cancellation can close it
+    /// immediately to wake a blocked `send_blocking`.
+    running_tx: Option<async_channel::Sender<Event>>,
+    shutdown: bool,
+}
+
+/// Owns the persistent `"lemma-search"` worker thread for one [`Searcher`] (shared across clones
+/// and live [`Search`] handles so temporary `Searcher::new().start(...).wait()` keeps the worker
+/// alive until the search finishes, then joins it on `Drop`).
+#[derive(Debug)]
+struct Shared {
+    core: Arc<Core>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            core: Arc::new(Core {
+                generation: AtomicU64::new(0),
+                state: Mutex::new(WorkerState::default()),
+                wake: Condvar::new(),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Lazily spawns the single persistent `"lemma-search"` worker thread.
+    fn ensure_thread(&self) -> bool {
+        let mut slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return true;
+        }
+        let core = Arc::clone(&self.core);
+        match std::thread::Builder::new()
+            .name("lemma-search".into())
+            .spawn(move || worker_loop(core))
+        {
+            Ok(handle) => {
+                *slot = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.core.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut st = self
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.shutdown = true;
+            if let Some(pending) = st.pending.take() {
+                pending.tx.close();
+            }
+            if let Some(tx) = st.running_tx.take() {
+                tx.close();
+            }
+        }
+        self.core.wake.notify_one();
+        if let Some(handle) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Starts searches; the latest one wins. Cloning shares the same persistent worker thread and
+/// "latest" generation (one `Searcher` per search box).
+#[derive(Clone, Debug)]
 pub struct Searcher {
-    generation: Arc<AtomicU64>,
+    shared: Arc<Shared>,
+}
+
+impl Default for Searcher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Searcher {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            shared: Arc::new(Shared::new()),
+        }
     }
 
-    /// Starts searching `scope` with `matcher` on a new thread, cancelling the search this
-    /// searcher started before. The results stream through [`Search::events`].
+    /// Starts searching `scope` with `matcher` on this searcher's persistent worker thread,
+    /// cancelling the search this searcher started before. The results stream through
+    /// [`Search::events`].
     pub fn start(&self, matcher: Matcher, scope: Scope, limits: Limits) -> Search {
-        let id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = self.shared.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = async_channel::bounded(CHANNEL_CAPACITY);
-        let generation = self.generation.clone();
-        let job = Job {
-            id,
-            generation: generation.clone(),
-            matcher,
-            scope,
-            limits,
-            tx,
-        };
-        // A thread that cannot start drops the sender: the channel closes without `Done`.
-        let _ = std::thread::Builder::new()
-            .name("lemma-search".into())
-            .spawn(move || job.run());
+        if self.shared.ensure_thread() {
+            let job = Job {
+                id,
+                core: Arc::clone(&self.shared.core),
+                matcher,
+                scope,
+                limits,
+                tx,
+            };
+            let mut st = self
+                .shared
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(old) = st.pending.replace(job) {
+                old.tx.close();
+            }
+            if let Some(running_tx) = st.running_tx.take() {
+                running_tx.close();
+            }
+            drop(st);
+            self.shared.core.wake.notify_one();
+        }
+        // If the worker thread could not start, `tx` is dropped here and `rx` closes without `Done`.
         Search {
             id,
-            generation,
             events: rx,
+            shared: Arc::clone(&self.shared),
         }
     }
 
     /// Cancels the running search, if any.
     pub fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.core.generation.fetch_add(1, Ordering::SeqCst);
+        let mut st = self
+            .shared
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = st.pending.take() {
+            old.tx.close();
+        }
+        if let Some(running_tx) = st.running_tx.take() {
+            running_tx.close();
+        }
     }
 }
 
@@ -180,8 +308,10 @@ impl Searcher {
 #[derive(Debug)]
 pub struct Search {
     id: u64,
-    generation: Arc<AtomicU64>,
+    /// Declared before `shared` so dropping a `Search` closes its channel before `Shared::drop`
+    /// joins the worker thread.
     events: async_channel::Receiver<Event>,
+    shared: Arc<Shared>,
 }
 
 impl Search {
@@ -194,17 +324,20 @@ impl Search {
 
     /// True while no later search of the same [`Searcher`] started and it was not cancelled.
     pub fn is_current(&self) -> bool {
-        self.generation.load(Ordering::SeqCst) == self.id
+        self.shared.core.generation.load(Ordering::SeqCst) == self.id
     }
 
     /// Cancels this search (if it is still the current one).
     pub fn cancel(&self) {
-        let _ = self.generation.compare_exchange(
-            self.id,
-            self.id + 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        if self
+            .shared
+            .core
+            .generation
+            .compare_exchange(self.id, self.id + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.events.close();
+        }
     }
 
     /// Waits for the whole result (blocking): the files in order, and the summary unless the
@@ -222,9 +355,31 @@ impl Search {
     }
 }
 
+fn worker_loop(core: Arc<Core>) {
+    loop {
+        let job = {
+            let mut st = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.running_tx = None;
+            loop {
+                if let Some(job) = st.pending.take() {
+                    st.running_tx = Some(job.tx.clone());
+                    break job;
+                }
+                if st.shutdown {
+                    return;
+                }
+                st = core.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let tx = job.tx.clone();
+        job.run();
+        tx.close();
+    }
+}
+
 struct Job {
     id: u64,
-    generation: Arc<AtomicU64>,
+    core: Arc<Core>,
     matcher: Matcher,
     scope: Scope,
     limits: Limits,
@@ -244,26 +399,16 @@ struct Run<'a> {
 
 impl Job {
     fn cancelled(&self) -> bool {
-        self.generation.load(Ordering::Relaxed) != self.id
+        self.core.generation.load(Ordering::Relaxed) != self.id
     }
 
-    /// Sends `event`, waiting while the channel is full (the receiver is behind). False when
-    /// the search was cancelled meanwhile or the receiver is gone: a cancelled search never
-    /// waits on a receiver that stopped reading.
-    fn send(&self, mut event: Event) -> bool {
-        loop {
-            if self.cancelled() {
-                return false;
-            }
-            match self.tx.try_send(event) {
-                Ok(()) => return true,
-                Err(async_channel::TrySendError::Closed(_)) => return false,
-                Err(async_channel::TrySendError::Full(back)) => {
-                    event = back;
-                    std::thread::sleep(SEND_RETRY);
-                }
-            }
+    /// Sends `event`, blocking while the channel is full (the receiver is behind). Wakes
+    /// immediately and returns `false` when the receiver drops/closes or the search is cancelled.
+    fn send(&self, event: Event) -> bool {
+        if self.cancelled() {
+            return false;
         }
+        self.tx.send_blocking(event).is_ok()
     }
 
     fn run(self) {
@@ -442,7 +587,7 @@ impl Run<'_> {
 }
 
 /// True when `path` has one of the [`EXTENSIONS`] (any case).
-pub fn has_search_extension(path: &Path) -> bool {
+fn has_search_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
@@ -473,7 +618,7 @@ fn read(path: &Path, max_bytes: u64) -> Result<String, Skip> {
 }
 
 /// `bytes` as text: UTF-8 when valid, else ISO-8859-15.
-pub fn decode(bytes: Vec<u8>) -> String {
+fn decode(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => e.into_bytes().iter().map(|&b| latin9(b)).collect(),
@@ -504,8 +649,8 @@ fn line_match(text: &str, hits: &crate::query::LineHits, line_bytes: usize) -> L
         (0, line.len())
     } else {
         // Some context before the first match, then as much as fits.
-        let start = floor_char(line, first.start.saturating_sub(line_bytes / 8));
-        let end = ceil_char(line, (start + line_bytes).max(first.end));
+        let start = line.floor_char_boundary(first.start.saturating_sub(line_bytes / 8));
+        let end = line.ceil_char_boundary((start + line_bytes).max(first.end));
         (start, end)
     };
     let ranges = hits
@@ -527,18 +672,77 @@ fn line_match(text: &str, hits: &crate::query::LineHits, line_bytes: usize) -> L
     }
 }
 
-fn floor_char(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Query;
 
-fn ceil_char(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while !s.is_char_boundary(i) {
-        i += 1;
+    #[test]
+    fn persistent_worker_reuses_one_thread_and_wakes_on_cancel_while_full() {
+        let searcher = Searcher::new();
+        // Lazy spawn: no worker thread exists before the first search.
+        assert!(searcher.shared.thread.lock().unwrap().is_none());
+
+        let matcher = Query::plain("needle").matcher().unwrap();
+        let make_scope = |n: usize| Scope {
+            live: (0..n)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("/mem/f{i}.tex")),
+                        Arc::from("needle\n"),
+                    )
+                })
+                .collect(),
+            ..Scope::default()
+        };
+        let limits = Limits {
+            batch_lines: 1,
+            ..Limits::default()
+        };
+
+        // First search spawns the worker thread.
+        let (files, summary) = searcher
+            .start(matcher.clone(), make_scope(2), limits.clone())
+            .wait();
+        assert_eq!(files.len(), 2);
+        assert!(summary.is_some());
+        let thread_id = searcher
+            .shared
+            .thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("worker spawned")
+            .thread()
+            .id();
+
+        // Start a search that produces far more batches than CHANNEL_CAPACITY and leave it unread
+        // so the worker blocks on `tx.send_blocking(event)`.
+        let blocked = searcher.start(matcher.clone(), make_scope(32), limits.clone());
+        // Wait until the bounded channel is full.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while blocked.events().len() < CHANNEL_CAPACITY && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        // Superseding with a new search must close the old channel and wake `send_blocking`
+        // immediately, even while `blocked` is still alive and unread.
+        let (files, summary) = searcher.start(matcher, make_scope(1), limits).wait();
+        assert_eq!(files.len(), 1);
+        assert!(summary.is_some());
+        assert_eq!(
+            searcher
+                .shared
+                .thread
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("same worker")
+                .thread()
+                .id(),
+            thread_id
+        );
+        drop(blocked);
+        // Dropping `searcher` signals shutdown and joins the worker thread cleanly.
+        drop(searcher);
     }
-    i
 }

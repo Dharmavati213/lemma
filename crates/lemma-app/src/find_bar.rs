@@ -71,10 +71,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 const CSS: &str = "
-.lemma-find-bar .lemma-find-count { font-feature-settings: 'tnum'; margin: 0 4px; }
+.lemma-find-bar .lemma-find-count { margin: 0 4px; }
 .lemma-find-bar .lemma-find-replace { margin-top: 6px; }
-.lemma-find-bar button.lemma-find-option { min-width: 30px; min-height: 26px; padding: 0 5px; }
-.lemma-find-bar button.lemma-find-option label { font-weight: 700; font-size: 0.9em; }
 ";
 
 /// The entries' smallest width in characters (the rows wrap before they get narrower).
@@ -100,6 +98,11 @@ pub struct FindBar {
     replace_all: gtk::Button,
     /// The query and the toggles, shared by the searches of every tab.
     settings: sourceview5::SearchSettings,
+    /// Logical query as typed by the user (distinct from `settings.search_text()` when TeX
+    /// control-word boundary matching synthesizes an internal regex).
+    query: RefCell<Option<String>>,
+    /// True while Whole Word is matching a TeX control word (`\alpha`) via an internal regex.
+    tex_word_mode: Cell<bool>,
     /// The search in the active editor while the bar is shown.
     target: RefCell<Option<Target>>,
     /// The replace toggle is set from code: the focus stays.
@@ -251,23 +254,68 @@ impl Drop for Target {
     }
 }
 
+type BarSlot = (Weak<WindowState>, RefCell<Option<Rc<FindBar>>>);
+
 thread_local! {
-    static BARS: RefCell<Vec<Rc<FindBar>>> = const { RefCell::new(Vec::new()) };
+    static BARS: RefCell<Vec<BarSlot>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The find bar of `state`'s window.
-pub fn bar(state: &WindowState) -> Option<Rc<FindBar>> {
+/// The find bar of `state`'s window, if it has already been built (does not construct it).
+fn existing_bar(state: &WindowState) -> Option<Rc<FindBar>> {
     BARS.with_borrow_mut(|bars| {
-        bars.retain(|b| b.state.strong_count() > 0);
+        bars.retain(|(s, _)| s.strong_count() > 0);
         bars.iter()
-            .find(|b| std::ptr::eq(b.state.as_ptr(), state))
-            .cloned()
+            .find(|(s, _)| std::ptr::eq(s.as_ptr(), state))
+            .and_then(|(_, slot)| slot.borrow().clone())
     })
 }
 
-/// Called once per window after the M2 install hooks: puts the (hidden) bar into
-/// `state.find_slot`.
+/// The find bar of `state`'s window, built on demand on first access.
+pub fn bar(state: &WindowState) -> Option<Rc<FindBar>> {
+    let slot_state = BARS.with_borrow_mut(|bars| {
+        bars.retain(|(s, _)| s.strong_count() > 0);
+        let (weak, slot) = bars.iter().find(|(s, _)| std::ptr::eq(s.as_ptr(), state))?;
+        if let Some(existing) = slot.borrow().clone() {
+            return Some(Err(existing));
+        }
+        weak.upgrade().map(Ok)
+    })?;
+    let state_rc = match slot_state {
+        Err(existing) => return Some(existing),
+        Ok(rc) => rc,
+    };
+    let find = build(&state_rc);
+    BARS.with_borrow(|bars| {
+        if let Some((_, slot)) = bars.iter().find(|(s, _)| std::ptr::eq(s.as_ptr(), state)) {
+            *slot.borrow_mut() = Some(find.clone());
+        }
+    });
+    Some(find)
+}
+
+/// Called once per window after the M2 install hooks: registers a lazy slot so the bar widgets
+/// are only built the first time the user opens Find (or a test calls [`bar`]).
 pub fn install(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    BARS.with_borrow_mut(|bars| {
+        bars.retain(|(s, _)| s.strong_count() > 0);
+        bars.push((weak.clone(), RefCell::new(None)));
+    });
+    state.window.connect_destroy(move |_| {
+        BARS.with_borrow_mut(|bars| {
+            bars.retain(|(s, slot)| {
+                let dead = s.strong_count() == 0 || s.ptr_eq(&weak);
+                if dead && let Some(find) = slot.borrow_mut().take() {
+                    let target = find.target.take();
+                    drop(target);
+                }
+                !dead
+            });
+        });
+    });
+}
+
+fn build(state: &Rc<WindowState>) -> Rc<FindBar> {
     install_css_once("find-bar", CSS);
     let entry = gtk::SearchEntry::builder()
         .placeholder_text("Find in File")
@@ -280,48 +328,59 @@ pub fn install(state: &Rc<WindowState>) {
         .css_classes(["dim-label", "numeric", "caption", "lemma-find-count"])
         .visible(false)
         .build();
-    let nav_button = |icon: &str, tooltip: &str| {
-        gtk::Button::builder()
+    let nav_button = |icon: &str, tooltip: &str, a11y: &str| {
+        let button = gtk::Button::builder()
             .icon_name(icon)
             .tooltip_text(tooltip)
             .valign(gtk::Align::Center)
-            .css_classes(["flat"])
             .sensitive(false)
-            .build()
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(a11y)]);
+        button
     };
-    let previous = nav_button("go-up-symbolic", "Previous Match (Shift+F3)");
-    let next = nav_button("go-down-symbolic", "Next Match (F3)");
-    let option = |markup: &str, tooltip: &str| {
-        let label = gtk::Label::builder().use_markup(true).label(markup).build();
-        gtk::ToggleButton::builder()
+    let previous = nav_button(
+        "go-up-symbolic",
+        "Previous Match (Shift+F3)",
+        "Previous Match",
+    );
+    let next = nav_button("go-down-symbolic", "Next Match (F3)", "Next Match");
+    let option = |markup: &str, tooltip: &str, a11y: &str| {
+        let label = gtk::Label::builder()
+            .use_markup(true)
+            .label(markup)
+            .css_classes(["caption-heading"])
+            .build();
+        let button = gtk::ToggleButton::builder()
             .child(&label)
             .tooltip_text(tooltip)
-            .css_classes(["flat", "lemma-find-option"])
             .valign(gtk::Align::Center)
-            .build()
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(a11y)]);
+        button
     };
-    let case = option("Aa", "Match Case (Alt+C)");
-    let word = option("<u>ab</u>", "Match Whole Word (Alt+W)");
-    let regex = option(".*", "Use Regular Expression (Alt+R)");
+    let case = option("Aa", "Match Case (Alt+C)", "Match Case");
+    let word = option("<u>ab</u>", "Match Whole Word (Alt+W)", "Match Whole Word");
+    let regex = option(
+        ".*",
+        "Use Regular Expression (Alt+R)",
+        "Use Regular Expression",
+    );
     let replace_toggle = gtk::ToggleButton::builder()
         .icon_name("edit-find-replace-symbolic")
         .tooltip_text("Replace (Ctrl+H)")
         .css_classes(["flat"])
         .valign(gtk::Align::Center)
         .build();
+    replace_toggle.update_property(&[gtk::accessible::Property::Label("Replace")]);
+    let nav_group = linked_group(&[previous.upcast_ref(), next.upcast_ref()]);
+    let options_group = linked_group(&[case.upcast_ref(), word.upcast_ref(), regex.upcast_ref()]);
     let find_row = wrap_row(&[
         &group(&[
             entry.upcast_ref(),
             count.upcast_ref(),
-            previous.upcast_ref(),
-            next.upcast_ref(),
+            nav_group.upcast_ref(),
         ]),
-        &group(&[
-            case.upcast_ref(),
-            word.upcast_ref(),
-            regex.upcast_ref(),
-            replace_toggle.upcast_ref(),
-        ]),
+        &group(&[options_group.upcast_ref(), replace_toggle.upcast_ref()]),
     ]);
 
     let replace = gtk::Entry::builder()
@@ -366,17 +425,6 @@ pub fn install(state: &Rc<WindowState>) {
     let settings = sourceview5::SearchSettings::builder()
         .wrap_around(true)
         .build();
-    for (toggle, property) in [
-        (&case, "case-sensitive"),
-        (&word, "at-word-boundaries"),
-        (&regex, "regex-enabled"),
-    ] {
-        toggle
-            .bind_property("active", &settings, property)
-            .bidirectional()
-            .sync_create()
-            .build();
-    }
     let find = Rc::new(FindBar {
         state: Rc::downgrade(state),
         bar,
@@ -393,25 +441,19 @@ pub fn install(state: &Rc<WindowState>) {
         replace_one,
         replace_all,
         settings,
+        query: RefCell::new(None),
+        tex_word_mode: Cell::new(false),
         target: RefCell::new(None),
         quiet_toggle: Cell::new(false),
     });
     find.connect_signals(state, &content);
-    BARS.with_borrow_mut(|bars| bars.push(find.clone()));
-    let weak = Rc::downgrade(&find);
-    state.window.connect_destroy(move |_| {
-        if let Some(find) = weak.upgrade() {
-            let target = find.target.take();
-            drop(target);
-            BARS.with_borrow_mut(|bars| bars.retain(|b| !Rc::ptr_eq(b, &find)));
-        }
-    });
+    find
 }
 
 /// Called when `editor`'s tab closes: its search ends, and the bar moves on to the tab shown
 /// next (or closes with the last one).
 pub fn detach(state: &WindowState, editor: &Rc<Editor>) {
-    let Some(find) = bar(state) else {
+    let Some(find) = existing_bar(state) else {
         return;
     };
     let ours = find
@@ -448,7 +490,7 @@ pub fn step(state: &Rc<WindowState>, forward: bool) {
         return;
     }
     find.bar.set_search_mode(true);
-    if find.settings.search_text().is_none() {
+    if find.query.borrow().is_none() {
         find.focus_entry();
         return;
     }
@@ -508,7 +550,7 @@ impl FindBar {
         let weak = Rc::downgrade(self);
         self.entry.connect_activate(move |entry| {
             if let Some(find) = weak.upgrade() {
-                let fresh = find.settings.search_text().as_deref() == Some(entry.text().as_str());
+                let fresh = find.query.borrow().as_deref() == Some(entry.text().as_str());
                 if fresh {
                     find.step(true);
                 } else {
@@ -744,7 +786,7 @@ impl FindBar {
     fn search(&self, force: bool) {
         let text = self.entry.text();
         let query = (!text.is_empty()).then_some(text.as_str());
-        if !force && self.settings.search_text().as_deref() == query {
+        if !force && self.query.borrow().as_deref() == query {
             return;
         }
         if let Some(target) = self.target.borrow().as_ref() {
@@ -752,7 +794,24 @@ impl FindBar {
             target.counted.set(false);
             target.cancel_stepping();
         }
-        self.settings.set_search_text(query);
+        self.query.replace(query.map(str::to_owned));
+        let case_sensitive = self.case.is_active();
+        let whole_word = self.word.is_active();
+        let regex = self.regex.is_active();
+        let tex_word = whole_word && !regex && query.is_some_and(is_tex_control_word);
+        self.tex_word_mode.set(tex_word);
+        self.settings.set_case_sensitive(case_sensitive);
+        if tex_word {
+            let cmd = query.unwrap_or_default();
+            self.settings.set_at_word_boundaries(false);
+            self.settings.set_regex_enabled(true);
+            self.settings
+                .set_search_text(Some(&tex_control_word_pattern(cmd)));
+        } else {
+            self.settings.set_at_word_boundaries(whole_word);
+            self.settings.set_regex_enabled(regex);
+            self.settings.set_search_text(query);
+        }
         self.count.set_text("");
         if let Some((editor, _)) = self.current()
             && let Some(target) = self.target.borrow().as_ref()
@@ -843,7 +902,7 @@ impl FindBar {
         let Some((editor, context)) = self.current() else {
             return;
         };
-        if self.settings.search_text().is_none() {
+        if self.query.borrow().is_none() {
             return;
         }
         self.cancel_pending();
@@ -950,7 +1009,12 @@ impl FindBar {
     /// in GLib's syntax (see the module docs). `None` while the expression is invalid.
     fn replacement(&self) -> Option<String> {
         let text = self.replace.text();
-        if !self.settings.is_regex_enabled() {
+        if self.tex_word_mode.get() {
+            // GtkSourceView is in internal regex mode for TeX control-word boundaries: escape
+            // backslashes so replacements like `\beta` stay literal.
+            return Some(text.replace('\\', "\\\\"));
+        }
+        if !self.regex.is_active() {
             return Some(text.to_string());
         }
         let pattern = self.settings.search_text()?;
@@ -1037,23 +1101,28 @@ impl FindBar {
     /// Updates the "3 of 17" label, the entry's error style and the buttons.
     fn refresh_count(&self) {
         let current = self.current();
-        let query = self.settings.search_text();
+        let query = self.query.borrow().clone();
         let mut error = None;
         let mut total = -1;
         let label = match (&current, &query) {
-            (Some((editor, context)), Some(_)) => match context.regex_error() {
-                Some(e) => {
-                    error = Some(e.message().to_owned());
-                    Some("Invalid expression".to_owned())
+            (Some((editor, context)), Some(_)) => {
+                let regex_err = (!self.tex_word_mode.get())
+                    .then(|| context.regex_error())
+                    .flatten();
+                match regex_err {
+                    Some(e) => {
+                        error = Some(e.message().to_owned());
+                        Some("Invalid expression".to_owned())
+                    }
+                    None => {
+                        total = context.occurrences_count();
+                        let position = self
+                            .match_bounds(editor)
+                            .map_or(-1, |(s, e)| context.occurrence_position(&s, &e));
+                        count_label(total, position)
+                    }
                 }
-                None => {
-                    total = context.occurrences_count();
-                    let position = self
-                        .match_bounds(editor)
-                        .map_or(-1, |(s, e)| context.occurrence_position(&s, &e));
-                    count_label(total, position)
-                }
-            },
+            }
             _ => Some(String::new()),
         };
         if let Some(label) = label
@@ -1062,10 +1131,15 @@ impl FindBar {
             self.count.set_text(&label);
         }
         self.count.set_visible(!self.count.text().is_empty());
-        if error.is_some() || total == 0 {
+        let failed = error.is_some() || total == 0;
+        if failed {
             self.entry.add_css_class("error");
+            self.count.remove_css_class("dim-label");
+            self.count.add_css_class("error");
         } else {
             self.entry.remove_css_class("error");
+            self.count.remove_css_class("error");
+            self.count.add_css_class("dim-label");
         }
         self.entry.set_tooltip_text(error.as_deref());
         let can_find = current.is_some() && query.is_some() && error.is_none() && total != 0;
@@ -1111,9 +1185,9 @@ impl FindBar {
     /// Match Case, Whole Word and Regular Expression.
     pub fn options(&self) -> (bool, bool, bool) {
         (
-            self.settings.is_case_sensitive(),
-            self.settings.is_at_word_boundaries(),
-            self.settings.is_regex_enabled(),
+            self.case.is_active(),
+            self.word.is_active(),
+            self.regex.is_active(),
         )
     }
 
@@ -1146,7 +1220,7 @@ impl FindBar {
         let count = |n: i32| u32::try_from(n).ok();
         Status {
             open: self.bar.is_search_mode(),
-            query: self.settings.search_text().map(|q| q.to_string()),
+            query: self.query.borrow().clone(),
             total: current
                 .as_ref()
                 .and_then(|(_, c)| count(c.occurrences_count())),
@@ -1225,11 +1299,41 @@ fn group(children: &[&gtk::Widget]) -> gtk::Widget {
     group.upcast()
 }
 
+/// Related buttons joined in a native libadwaita `.linked` strip.
+fn linked_group(children: &[&gtk::Widget]) -> gtk::Widget {
+    let group = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .valign(gtk::Align::Center)
+        .css_classes(["linked"])
+        .build();
+    for child in children {
+        group.append(*child);
+    }
+    group.upcast()
+}
+
 fn is_enter(key: gdk::Key) -> bool {
     matches!(
         key,
         gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter
     )
+}
+
+/// True when `query` is a TeX control word (`\alpha`, `\newcommand`, `\@ifstar`), where GTK's
+/// ASCII `\b` word-boundary check fails on the leading backslash.
+fn is_tex_control_word(query: &str) -> bool {
+    query.starts_with('\\')
+        && query.len() > 1
+        && query[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'@')
+}
+
+/// PCRE pattern matching a TeX control word at TeX control-sequence boundaries (`\alpha` matches
+/// `\alpha_1` and `\alpha\beta` but not `\alphabeta` or `\\alpha`).
+fn tex_control_word_pattern(cmd: &str) -> String {
+    let name = &cmd[1..];
+    format!(r"(?<!\\)\\{name}(?![A-Za-z@])")
 }
 
 /// Selects `start..end` in `editor` and scrolls it into view: a line out of sight to the middle
@@ -1415,7 +1519,7 @@ fn replace_every_match(
 
 #[cfg(test)]
 mod tests {
-    use super::count_label;
+    use super::{count_label, is_tex_control_word, tex_control_word_pattern};
 
     #[test]
     fn count_labels() {
@@ -1430,5 +1534,34 @@ mod tests {
             count_label(20_000, 1_234).as_deref(),
             Some("1\u{202f}234 of 20\u{202f}000")
         );
+    }
+
+    #[test]
+    fn tex_control_word_detection_and_pattern() {
+        assert!(is_tex_control_word(r"\alpha"));
+        assert!(is_tex_control_word(r"\@ifstar"));
+        assert!(!is_tex_control_word(r"\"));
+        assert!(!is_tex_control_word(r"\$"));
+        assert!(!is_tex_control_word("alpha"));
+        assert!(!is_tex_control_word(r"\alpha_1"));
+
+        let pat = tex_control_word_pattern(r"\alpha");
+        let re = glib::Regex::new(
+            &pat,
+            glib::RegexCompileFlags::MULTILINE,
+            glib::RegexMatchFlags::empty(),
+        )
+        .expect("valid pattern")
+        .expect("compiled regex");
+        let matches = |s: &str| {
+            let gs = glib::GString::from(s);
+            re.match_full(gs.as_gstr(), 0, glib::RegexMatchFlags::empty())
+                .expect("match_full")
+                .matches()
+        };
+        assert!(matches(r"$\alpha_1$"));
+        assert!(matches(r"$\alpha\beta$"));
+        assert!(!matches(r"$\alphabeta$"));
+        assert!(!matches(r"\\alpha"));
     }
 }

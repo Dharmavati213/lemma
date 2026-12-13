@@ -5,7 +5,6 @@
 pub enum ConfigValue<'a> {
     Bool(bool),
     Int(i64),
-    Float(f64),
     Str(&'a str),
     /// An array of strings (`math_envs`, `word_lists`, `preview.envs`).
     Strings(&'a [String]),
@@ -18,7 +17,6 @@ impl ConfigValue<'_> {
         match self {
             Self::Bool(b) => toml::Value::Boolean(b),
             Self::Int(i) => toml::Value::Integer(i),
-            Self::Float(f) => toml::Value::Float(f),
             Self::Str(s) => toml::Value::String(s.to_owned()),
             Self::Strings(list) => toml::Value::Array(
                 list.iter()
@@ -298,8 +296,6 @@ mod tests {
         assert_eq!(c.lint.disabled, [1, 8]);
         assert!(c.pdf.thumbnails);
         assert!(out.starts_with("# prefs\n"), "comments stay: {out}");
-        let out = set_value("", "x", "f", ConfigValue::Float(1.5)).unwrap();
-        assert_eq!(out, "[x]\nf = 1.5\n");
         // A multi-line array cannot be replaced line by line.
         let src = "[editor]\nmath_envs = [\n  \"a\",\n]\n";
         assert!(set_value(src, "editor", "math_envs", ConfigValue::Strings(&[])).is_err());

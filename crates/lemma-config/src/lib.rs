@@ -29,8 +29,8 @@ mod prompts;
 pub use edit::{ConfigValue, remove_key, set_string, set_value};
 pub use paths::{Paths, expand_tilde};
 pub use prompts::{
-    PromptContext, PromptTemplate, PromptVars, default_prompts, fill_prompt, find_prompt,
-    merge_prompts, parse_prompts,
+    PromptContext, PromptTemplate, PromptVars, default_prompts, find_prompt, merge_prompts,
+    parse_prompts,
 };
 
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,35 @@ pub struct EditorCfg {
     /// seconds after the last change, and when the window loses the focus), so that a crash, a
     /// kill or a logout does not lose it: the document offers it again when it next opens.
     pub recovery: bool,
+    /// Extra pixels of spacing between lines (`0..=12`, clamped).
+    #[serde(deserialize_with = "deserialize_line_spacing")]
+    pub line_spacing: u8,
+    /// Show a vertical right-margin guide at [`Self::right_margin_position`].
+    pub show_right_margin: bool,
+    /// Column of the right-margin guide (`40..=160`, clamped).
+    #[serde(deserialize_with = "deserialize_right_margin_position")]
+    pub right_margin_position: u32,
+}
+
+/// Maximum `[editor] line_spacing` (extra pixels between lines).
+pub const MAX_LINE_SPACING: u8 = 12;
+/// Minimum `[editor] right_margin_position` (columns).
+pub const MIN_RIGHT_MARGIN: u32 = 40;
+/// Maximum `[editor] right_margin_position` (columns).
+pub const MAX_RIGHT_MARGIN: u32 = 160;
+
+fn deserialize_line_spacing<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u8::deserialize(deserializer)?.min(MAX_LINE_SPACING))
+}
+
+fn deserialize_right_margin_position<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u32::deserialize(deserializer)?.clamp(MIN_RIGHT_MARGIN, MAX_RIGHT_MARGIN))
 }
 
 /// `[editor] autosave` (WP5.5): when Lemma saves edited documents without being asked.
@@ -179,6 +208,9 @@ impl Default for EditorCfg {
             renderer: Renderer::Auto,
             autosave: Autosave::Off,
             recovery: true,
+            line_spacing: 0,
+            show_right_margin: false,
+            right_margin_position: 80,
         }
     }
 }
@@ -431,11 +463,6 @@ impl AgentBackend {
             Self::Copilot => "copilot",
             Self::Custom => "custom",
         }
-    }
-
-    /// The backend named `value` in `config.toml`.
-    pub fn from_name(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|b| b.as_str() == value)
     }
 }
 
@@ -764,7 +791,7 @@ pub fn parse(src: &str) -> Result<Config, String> {
 /// The longest `[build] timeout_s` (a week): a longer one is taken as this. The deadlines of a
 /// build, and of the agent's tools that wait for one, add it to the clock, which panics when
 /// the sum is out of the clock's range (`timeout_s = 9223372036854775807`).
-pub const MAX_BUILD_TIMEOUT_S: u64 = 7 * 24 * 60 * 60;
+const MAX_BUILD_TIMEOUT_S: u64 = 7 * 24 * 60 * 60;
 
 #[cfg(test)]
 mod tests {
@@ -1013,6 +1040,41 @@ mod tests {
     }
 
     #[test]
+    fn editor_typography_and_margin_defaults_and_clamping() {
+        let d = Config::default();
+        assert_eq!(d.editor.line_spacing, 0);
+        assert!(!d.editor.show_right_margin);
+        assert_eq!(d.editor.right_margin_position, 80);
+
+        let c = parse(
+            "[editor]\nline_spacing = 4\nshow_right_margin = true\nright_margin_position = 100\n",
+        )
+        .unwrap();
+        assert_eq!(c.editor.line_spacing, 4);
+        assert!(c.editor.show_right_margin);
+        assert_eq!(c.editor.right_margin_position, 100);
+
+        // Out-of-range values clamp to their bounds.
+        let clamped_high =
+            parse("[editor]\nline_spacing = 50\nright_margin_position = 300\n").unwrap();
+        assert_eq!(clamped_high.editor.line_spacing, MAX_LINE_SPACING);
+        assert_eq!(clamped_high.editor.right_margin_position, MAX_RIGHT_MARGIN);
+
+        let clamped_low = parse("[editor]\nright_margin_position = 10\n").unwrap();
+        assert_eq!(clamped_low.editor.right_margin_position, MIN_RIGHT_MARGIN);
+
+        // Wrong types or negative values are errors.
+        assert!(parse("[editor]\nline_spacing = -1\n").is_err());
+        assert!(parse("[editor]\nshow_right_margin = 1\n").is_err());
+        assert!(parse("[editor]\nright_margin_position = -5\n").is_err());
+        assert!(parse("[editor]\nright_margin_position = \"80\"\n").is_err());
+
+        // Round-trips cleanly.
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(parse(&text).unwrap(), c);
+    }
+
+    #[test]
     fn agent_backend_values() {
         let c = Config::default();
         assert_eq!(c.agent.backend, AgentBackend::Claude);
@@ -1024,11 +1086,9 @@ mod tests {
         for backend in AgentBackend::ALL {
             let c = parse(&format!("[agent]\nbackend = \"{}\"\n", backend.as_str())).unwrap();
             assert_eq!(c.agent.backend, backend);
-            assert_eq!(AgentBackend::from_name(backend.as_str()), Some(backend));
         }
         assert!(parse("[agent]\nbackend = \"Pi\"\n").is_err());
         assert!(parse("[agent]\nbackend = \"openai\"\n").is_err());
-        assert_eq!(AgentBackend::from_name("openai"), None);
         assert_eq!(AgentBackend::OpenCode.as_str(), "opencode");
         assert_eq!(
             c.agent.codex_adapter_dir,

@@ -22,7 +22,7 @@
 //! # Windows
 //!
 //! On Windows the key is a generic credential in the user's Credential Manager (target
-//! [`WINDOWS_TARGET`], user name `anthropic-api-key`), read, written and deleted with
+//! `"lemma/anthropic-api-key"`, user name `anthropic-api-key`), read, written and deleted with
 //! `CredReadW`, `CredWriteW` and `CredDeleteW`: no program runs, so nothing can see the key in a
 //! command line. The credential is kept on this computer only (`CRED_PERSIST_LOCAL_MACHINE`).
 //!
@@ -33,7 +33,7 @@
 //! `secret-tool` are passed through [`ApiKey::redact`] as well.
 //!
 //! Every call here blocks until `secret-tool` (or `security`) ends (the keyring may first ask the
-//! user to unlock it), at most [`SECRET_TOOL_TIMEOUT`]: call it off the GTK main thread.
+//! user to unlock it), at most 120 s: call it off the GTK main thread.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -46,13 +46,13 @@ use std::time::{Duration, Instant};
 /// The environment variable checked first.
 pub const ENV_VAR: &str = "ANTHROPIC_API_KEY";
 /// The keyring item's label.
-pub const LABEL: &str = "Lemma Anthropic API key";
+const LABEL: &str = "Lemma Anthropic API key";
 /// The keyring item's attributes, as `secret-tool` arguments.
-pub const ATTRIBUTES: [&str; 4] = ["service", "lemma", "kind", "anthropic-api-key"];
+const ATTRIBUTES: [&str; 4] = ["service", "lemma", "kind", "anthropic-api-key"];
 /// The macOS keychain item's service and account (`security -s … -a …`).
-pub const KEYCHAIN_ITEM: [&str; 4] = ["-s", "lemma", "-a", "anthropic-api-key"];
+const KEYCHAIN_ITEM: [&str; 4] = ["-s", "lemma", "-a", "anthropic-api-key"];
 /// The Windows Credential Manager's target name for the key.
-pub const WINDOWS_TARGET: &str = "lemma/anthropic-api-key";
+const WINDOWS_TARGET: &str = "lemma/anthropic-api-key";
 /// `security`'s exit status when no item matches (`errSecItemNotFound`).
 const SECURITY_NOT_FOUND: i32 = 44;
 /// Where the key is kept, for messages: "the GNOME keyring (secret-tool)", "the macOS
@@ -65,7 +65,7 @@ pub const KEYRING_DESCRIPTION: &str = if cfg!(target_os = "macos") {
     "the GNOME keyring (secret-tool)"
 };
 /// How long one `secret-tool` run may take (an unlock prompt included) before it is killed.
-pub const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Keys longer than this are refused (a real key is about 100 bytes).
 const MAX_KEY_BYTES: usize = 4096;
 
@@ -181,7 +181,7 @@ impl Keyring {
     }
 
     /// The Windows Credential Manager's generic credential `target` (normally
-    /// [`WINDOWS_TARGET`]; see the module docs). Only usable on Windows.
+    /// `"lemma/anthropic-api-key"`; see the module docs). Only usable on Windows.
     pub fn windows_credentials(target: &str) -> Self {
         Self {
             program: PathBuf::from(target),
@@ -368,16 +368,19 @@ impl Keyring {
         }
         let stdout = child.stdout.take().map(reader_thread);
         let stderr = child.stderr.take().map(reader_thread);
-        let status = wait_with_timeout(&mut child, &self.program, SECRET_TOOL_TIMEOUT)?;
+        let status = wait_with_timeout(&mut child, &self.program, SECRET_TOOL_TIMEOUT);
         let collect = |h: Option<thread::JoinHandle<Vec<u8>>>| {
             h.and_then(|h| h.join().ok())
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default()
         };
+        let stdout = collect(stdout);
+        let stderr = collect(stderr);
+        let status = status?;
         Ok(Output {
             status,
-            stdout: collect(stdout),
-            stderr: collect(stderr),
+            stdout,
+            stderr,
         })
     }
 }
@@ -403,8 +406,14 @@ fn wait_with_timeout(
 ) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -580,12 +589,6 @@ pub fn lookup() -> Option<(ApiKey, KeySource)> {
 /// Credential Manager on Windows).
 pub fn store(key: &ApiKey) -> io::Result<()> {
     Keyring::default().store(key)
-}
-
-/// Removes the key from the GNOME keyring (`secret-tool` on `PATH`; the Keychain on macOS, the
-/// Credential Manager on Windows).
-pub fn clear() -> io::Result<()> {
-    Keyring::default().clear()
 }
 
 #[cfg(all(test, windows))]

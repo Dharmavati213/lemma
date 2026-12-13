@@ -25,7 +25,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// Logical pixels per PDF point of the crop.
-pub const DISPLAY_ZOOM: f64 = 1.4;
+const DISPLAY_ZOOM: f64 = 1.4;
 /// The crop's resolution relative to [`DISPLAY_ZOOM`].
 const OVERSAMPLE: f64 = 2.0;
 /// Padding around the boxes, in points (little above: the descenders of the line before a
@@ -40,22 +40,32 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(3);
 /// A source saved at most this long after its PDF counts as the one it was built from.
 const SAME_TIME: Duration = Duration::from_secs(1);
 /// The PDF thread stops this long after the last crop.
-pub const IDLE_STOP: Duration = Duration::from_secs(30);
+const IDLE_STOP: Duration = Duration::from_secs(30);
 
 /// The crop worker of one window.
 struct Worker {
     window: glib::WeakRef<adw::ApplicationWindow>,
-    handle: PdfHandle,
+    handle: RefCell<Option<PdfHandle>>,
     events: async_channel::Receiver<PdfEvent>,
     /// The PDF opened (path, modification stamp) and its generation and page sizes.
     opened: RefCell<Option<Opened>>,
     generation: Cell<u64>,
     /// A crop is being prepared.
     busy: Cell<bool>,
+    /// Waiters notified when `busy` clears.
+    waiters: RefCell<Vec<async_channel::Sender<()>>>,
     idle: RefCell<Option<glib::SourceId>>,
     /// The window's `destroy` handler that stops the worker: it goes with the worker, so the
     /// workers started one after the other (one per spell of hovers) leave none behind.
     destroy: Cell<Option<glib::SignalHandlerId>>,
+}
+
+impl Worker {
+    fn send(&self, cmd: PdfCmd) {
+        if let Some(handle) = self.handle.borrow().as_ref() {
+            handle.send(cmd);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -75,7 +85,9 @@ impl Drop for Worker {
             window.disconnect(handler);
         }
         // The thread lets go of its poppler document before the process may exit.
-        self.handle.shutdown_and_join(Duration::from_secs(2));
+        if let Some(handle) = self.handle.get_mut().take() {
+            handle.shutdown_and_join(Duration::from_secs(2));
+        }
     }
 }
 
@@ -107,11 +119,12 @@ fn start_worker(state: &WindowState) -> Rc<Worker> {
     let (sender, events) = async_channel::unbounded();
     let worker = Rc::new(Worker {
         window: state.window.downgrade(),
-        handle: lemma_pdf::spawn(sender),
+        handle: RefCell::new(Some(lemma_pdf::spawn(sender))),
         events,
         opened: RefCell::new(None),
         generation: Cell::new(0),
         busy: Cell::new(false),
+        waiters: RefCell::new(Vec::new()),
         idle: RefCell::new(None),
         destroy: Cell::new(None),
     });
@@ -136,6 +149,30 @@ fn stop_worker_of(window: &adw::ApplicationWindow) {
         gone
     });
     drop(gone);
+}
+
+/// Detaches the idle crop worker of `window` and joins its thread off the main thread.
+fn stop_worker_in_background(window: &adw::ApplicationWindow) {
+    let gone: Vec<Rc<Worker>> = WORKERS.with_borrow_mut(|workers| {
+        let (gone, kept) = std::mem::take(workers)
+            .into_iter()
+            .partition(|w| w.window.upgrade().as_ref() == Some(window));
+        *workers = kept;
+        gone
+    });
+    for worker in gone {
+        if let Some(idle) = worker.idle.take() {
+            idle.remove();
+        }
+        if let (Some(handler), Some(win)) = (worker.destroy.take(), worker.window.upgrade()) {
+            win.disconnect(handler);
+        }
+        if let Some(handle) = worker.handle.borrow_mut().take() {
+            gio::spawn_blocking(move || {
+                handle.shutdown_and_join(Duration::from_secs(2));
+            });
+        }
+    }
 }
 
 /// Whether the crop worker of `state`'s window runs (tests).
@@ -225,20 +262,25 @@ pub(super) fn show_when_ready(request: CropRequest, content: &gtk::Box, code: &g
         frame.append(&view);
         content.insert_child_after(&frame, code.prev_sibling().as_ref());
         code.set_visible(false);
-        // A popover is sized when it is presented: again, for its new content.
+        // A popover is sized when it is presented: refit its scroller first for the new content.
         if let Some(popover) = content
             .ancestor(gtk::Popover::static_type())
             .and_then(|p| p.downcast::<gtk::Popover>().ok())
             && popover.is_visible()
         {
+            if let Some(tex_view) = popover
+                .parent()
+                .and_then(|p| p.downcast::<crate::editor::TexView>().ok())
+            {
+                crate::editor::hover::refit(&tex_view);
+            }
             popover.present();
         }
     });
 }
 
-/// Whether the crop of the hover whose content holds `view`'s … has settled: shown, or known
-/// not to come (the demo waits for it).
-pub(super) fn settled(_view: &crate::editor::TexView) -> bool {
+/// Whether every pending crop has settled: shown, or known not to come (the demo waits for it).
+pub(super) fn settled() -> bool {
     PENDING.with_borrow_mut(|pending| {
         pending.retain(|(b, _)| b.upgrade().is_some());
         pending.iter().all(|(_, settled)| settled.get())
@@ -254,10 +296,15 @@ struct Crop {
     page: u32,
 }
 
-/// Waits for the worker of `state` to be free; false when a newer request came meanwhile.
+/// Waits for `worker` to be free; false when a newer request came meanwhile.
 async fn take_turn(worker: &Worker, id: u64) -> bool {
     while worker.busy.get() {
-        glib::timeout_future(Duration::from_millis(15)).await;
+        if LATEST.with(Cell::get) != id {
+            return false;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        worker.waiters.borrow_mut().push(tx);
+        let _ = rx.recv().await;
     }
     LATEST.with(Cell::get) == id
 }
@@ -268,24 +315,20 @@ async fn render(request: &CropRequest) -> Option<Crop> {
     if !take_turn(&worker, request.id).await {
         return None;
     }
-    worker.busy.set(true);
-    let crop = render_with(&worker, request).await;
-    worker.busy.set(false);
-    // Stop the thread after a while without crops.
     if let Some(idle) = worker.idle.take() {
         idle.remove();
     }
+    worker.busy.set(true);
+    let crop = render_with(&worker, request).await;
+    worker.busy.set(false);
+    for tx in worker.waiters.borrow_mut().drain(..) {
+        let _ = tx.try_send(());
+    }
+    // Stop the thread off the main thread after a while without crops.
     let window = worker.window.clone();
     let id = glib::timeout_add_local_once(IDLE_STOP, move || {
         if let Some(window) = window.upgrade() {
-            if let Some(worker) = WORKERS.with_borrow(|w| {
-                w.iter()
-                    .find(|w| w.window.upgrade().as_ref() == Some(&window))
-                    .cloned()
-            }) {
-                worker.idle.take();
-            }
-            stop_worker_of(&window);
+            stop_worker_in_background(&window);
         }
     });
     worker.idle.replace(Some(id));
@@ -316,7 +359,7 @@ async fn render_with(worker: &Worker, request: &CropRequest) -> Option<Crop> {
         _ => {
             let generation = worker.generation.get() + 1;
             worker.generation.set(generation);
-            worker.handle.send(PdfCmd::Open {
+            worker.send(PdfCmd::Open {
                 generation,
                 pdf: request.pdf.clone(),
             });
@@ -347,7 +390,7 @@ async fn render_with(worker: &Worker, request: &CropRequest) -> Option<Crop> {
     // The boxes of the environment's lines, on the first page that has any.
     let mut all: Vec<SyncBox> = Vec::new();
     for line in request.lines.clone() {
-        worker.handle.send(PdfCmd::Forward {
+        worker.send(PdfCmd::Forward {
             file: request.source.clone(),
             line: line + 1,
         });
@@ -380,7 +423,7 @@ async fn render_with(worker: &Worker, request: &CropRequest) -> Option<Crop> {
 
 /// The region `(x, y, width, height)` (points, top-left origin) around `boxes` on a page of
 /// `size`: padded, clamped to the page, at most [`MAX_HEIGHT`] tall.
-pub fn region_of(boxes: &[SyncBox], size: (f64, f64)) -> Option<(f64, f64, f64, f64)> {
+fn region_of(boxes: &[SyncBox], size: (f64, f64)) -> Option<(f64, f64, f64, f64)> {
     let page = boxes.first()?.page;
     let on_page = boxes.iter().filter(|b| b.page == page);
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -452,7 +495,7 @@ async fn render_region(
             },
         })
         .collect();
-    worker.handle.send(PdfCmd::Want(wants.clone()));
+    worker.send(PdfCmd::Want(wants.clone()));
     // The tiles copied into one bitmap of the region (both BGRA premultiplied, opaque).
     let row_bytes = rw as usize * 4;
     let mut data = vec![255u8; row_bytes * rh as usize];

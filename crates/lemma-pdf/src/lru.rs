@@ -6,9 +6,9 @@ use std::hash::Hash;
 /// LRU cache bounded by bytes (48 MiB by default for page textures).
 ///
 /// Every value is inserted with its size in bytes, and the sum of the sizes never exceeds the cap after
-/// [`insert`](Self::insert) or [`shrink_to`](Self::shrink_to) returns. `get` and `insert` mark an entry as
+/// [`insert`](Self::insert) or [`set_cap`](Self::set_cap) returns. `get` and `insert` mark an entry as
 /// most recently used; eviction removes the least recently used entries first. All operations are
-/// O(log n).
+/// O(log n) (and O(1) when `get` hits the entry that is already most recently used).
 #[derive(Debug)]
 pub struct ByteLru<K, V> {
     cap: usize,
@@ -65,14 +65,17 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
 
     /// Returns the value for `k` and marks it as most recently used.
     pub fn get(&mut self, k: &K) -> Option<&V> {
-        let tick = self.next_tick();
         let entry = self.entries.get_mut(k)?;
-        let key = self
-            .order
-            .remove(&entry.tick)
-            .expect("every entry has an order slot");
-        self.order.insert(tick, key);
-        entry.tick = tick;
+        if entry.tick != self.tick {
+            self.tick += 1;
+            let tick = self.tick;
+            let key = self
+                .order
+                .remove(&entry.tick)
+                .expect("every entry has an order slot");
+            self.order.insert(tick, key);
+            entry.tick = tick;
+        }
         Some(&entry.value)
     }
 
@@ -88,12 +91,6 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
             }
             keep
         });
-    }
-
-    /// Evicts least recently used entries until at most `cap_bytes` are in use. The configured cap is
-    /// unchanged, so the cache may grow back to it later (used when the PDF pane is hidden).
-    pub fn shrink_to(&mut self, cap_bytes: usize) {
-        self.evict_to(cap_bytes);
     }
 
     /// Changes the cap to `cap_bytes`, evicting least recently used entries until the cache fits it.
@@ -202,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn retain_and_shrink() {
+    fn retain_and_mru_short_circuit() {
         let mut lru = ByteLru::new(100);
         for k in 0..10 {
             lru.insert(k, k, 10);
@@ -210,16 +207,19 @@ mod tests {
         lru.retain(|k| k % 2 == 0);
         assert_eq!(lru.len(), 5);
         assert_eq!(lru.used(), 50);
-        lru.get(&0);
-        lru.shrink_to(20);
+        // Promoting 0 makes it MRU; repeated gets must not churn the tick counter or BTreeMap.
+        assert_eq!(lru.get(&0), Some(&0));
+        let tick_after_first = lru.tick;
+        assert_eq!(lru.get(&0), Some(&0));
+        assert_eq!(lru.get(&0), Some(&0));
+        assert_eq!(lru.tick, tick_after_first);
+        // Evicting down to 20 keeps the two most recently used entries: 8 and 0.
+        assert_eq!(lru.set_cap(20), vec![2, 4, 6]);
         assert_eq!(lru.used(), 20);
-        assert_eq!(lru.cap(), 100);
+        assert_eq!(lru.cap(), 20);
         assert!(lru.get(&0).is_some());
         assert!(lru.get(&8).is_some());
         assert!(lru.get(&2).is_none());
-        // The cap is unchanged, so the cache can grow back.
-        assert!(lru.insert(20, 20, 80).is_empty());
-        assert_eq!(lru.used(), 100);
     }
 
     #[derive(Clone, Debug)]
@@ -227,7 +227,7 @@ mod tests {
         Insert(u8, usize),
         Get(u8),
         Retain(u8),
-        Shrink(usize),
+        SetCap(usize),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -235,14 +235,15 @@ mod tests {
             4 => (0u8..16, 0usize..40).prop_map(|(k, b)| Op::Insert(k, b)),
             3 => (0u8..16).prop_map(Op::Get),
             1 => (1u8..5).prop_map(Op::Retain),
-            1 => (0usize..100).prop_map(Op::Shrink),
+            1 => (0usize..100).prop_map(Op::SetCap),
         ]
     }
 
     proptest! {
         /// Compares against a naive model: a Vec ordered from least to most recently used.
         #[test]
-        fn matches_model_and_never_exceeds_cap(cap in 0usize..100, ops in prop::collection::vec(op(), 1..200)) {
+        fn matches_model_and_never_exceeds_cap(initial_cap in 0usize..100, ops in prop::collection::vec(op(), 1..200)) {
+            let mut cap = initial_cap;
             let mut lru = ByteLru::new(cap);
             let mut model: Vec<(u8, usize)> = Vec::new();
             for op in ops {
@@ -268,11 +269,13 @@ mod tests {
                         model.retain(|e| e.0 % m != 0);
                         lru.retain(|k| k % m != 0);
                     }
-                    Op::Shrink(c) => {
-                        while model.iter().map(|e| e.1).sum::<usize>() > c {
-                            model.remove(0);
+                    Op::SetCap(c) => {
+                        cap = c;
+                        let mut expected = Vec::new();
+                        while model.iter().map(|e| e.1).sum::<usize>() > cap {
+                            expected.push(model.remove(0).0);
                         }
-                        lru.shrink_to(c);
+                        prop_assert_eq!(lru.set_cap(c), expected);
                     }
                 }
                 prop_assert!(lru.used() <= cap);

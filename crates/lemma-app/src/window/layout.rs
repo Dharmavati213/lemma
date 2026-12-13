@@ -2,8 +2,8 @@
 //! actions and signals.
 
 use super::{
-    AgentPane, Header, PAGE_CHANGES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_SEARCH, PdfSidebar, Sidebar,
-    StatusBar,
+    AgentPane, Header, PAGE_CHANGES, PAGE_FILES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_SEARCH,
+    PdfSidebar, Sidebar, StatusBar, WelcomeRecent,
 };
 use adw::prelude::*;
 use std::cell::Cell;
@@ -16,6 +16,13 @@ const MIN_HEIGHT: i32 = 400;
 const EDITOR_SHARE: f64 = 0.55;
 /// Below this window width (in sp) both sidebars become overlays and the left one starts hidden.
 const NARROW_WIDTH_SP: f64 = 1100.0;
+
+/// Keeps headerbar split buttons compact so even a 640 px window with the review summary shown
+/// fits with zero overflow warnings.
+const HEADER_CSS: &str = "\
+headerbar splitbutton > button { min-width: 26px; padding-left: 5px; padding-right: 5px; }
+headerbar splitbutton > menubutton > button { min-width: 16px; padding-left: 1px; padding-right: 1px; }
+";
 
 /// Every widget of a new window.
 pub(super) struct Layout {
@@ -30,26 +37,48 @@ pub(super) struct Layout {
     pub pdf_sidebar: PdfSidebar,
     pub tab_view: adw::TabView,
     pub tab_bar: adw::TabBar,
+    pub tab_overview: adw::TabOverview,
     /// Between the tab bar and the tab view; holds the find bar.
     pub find_slot: adw::Bin,
     /// "empty" (a status page), "opening" (blank, while the first documents open) or "tabs"
     /// (tab bar, find bar and tab view).
     pub editor_stack: gtk::Stack,
+    pub welcome_recent: WelcomeRecent,
     pub status: StatusBar,
 }
 
 /// Builds the window's widget tree (see the diagram in `window.rs`).
 pub(super) fn build(app: &adw::Application) -> Layout {
-    let header = build_header();
+    crate::build_ui::install_css_once("window-header", HEADER_CSS);
+    let (header, pane_separator) = build_header();
     let sidebar = build_sidebar();
     let status = build_status_bar();
     let pdf_sidebar = build_pdf_sidebar();
     let banner = adw::Banner::builder().revealed(false).build();
 
     let tab_view = adw::TabView::builder().vexpand(true).build();
+    let new_tab_button = gtk::Button::builder()
+        .icon_name("tab-new-symbolic")
+        .tooltip_text("Go to File (Ctrl+P)")
+        .action_name("win.quick-open")
+        .css_classes(["flat"])
+        .build();
+    new_tab_button.update_property(&[gtk::accessible::Property::Label("Go to File")]);
+    let tab_button = adw::TabButton::builder()
+        .view(&tab_view)
+        .tooltip_text("View Open Tabs")
+        .build();
+    tab_button
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label("View Open Tabs")]);
+    let tab_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    tab_actions.append(&new_tab_button);
+    tab_actions.append(&tab_button);
     let tab_bar = adw::TabBar::builder()
         .view(&tab_view)
         .autohide(false)
+        .expand_tabs(false)
+        .end_action_widget(&tab_actions)
         .build();
     let find_slot = adw::Bin::new();
     let tabs = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -74,37 +103,60 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         .action_name("win.new-from-template")
         .css_classes(["pill"])
         .build();
-    let empty_actions = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
+    let empty_actions = adw::WrapBox::builder()
+        .child_spacing(10)
+        .line_spacing(10)
+        .align(0.5)
         .halign(gtk::Align::Center)
-        .homogeneous(true)
         .build();
     empty_actions.append(&open_button);
     empty_actions.append(&folder_button);
     empty_actions.append(&template_button);
+    let recent_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let recent_group = adw::PreferencesGroup::builder()
+        .title("Recent Projects")
+        .visible(false)
+        .build();
+    recent_group.add(&recent_list);
+    let (shortcuts_grid, shortcuts) = build_welcome_shortcuts();
+    let welcome_body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .build();
+    welcome_body.append(&empty_actions);
+    welcome_body.append(&recent_group);
+    welcome_body.append(&shortcuts_grid);
+    let welcome_clamp = adw::Clamp::builder()
+        .maximum_size(520)
+        .tightening_threshold(240)
+        .child(&welcome_body)
+        .build();
     let empty = adw::StatusPage::builder()
         .icon_name("text-editor-symbolic")
         .title("No Document Open")
-        .description("Open a LaTeX file (Ctrl+O), a project folder (Ctrl+Shift+O), or start from a template")
-        .child(&empty_actions)
+        .description("Open a LaTeX file, a project folder, or start from a template")
+        .child(&welcome_clamp)
         .build();
+    let welcome_recent = WelcomeRecent {
+        group: recent_group,
+        list: recent_list,
+        open_button,
+        shortcuts,
+    };
     let editor_stack = gtk::Stack::builder()
         .hexpand(true)
-        .width_request(320)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .width_request(280)
         .build();
     editor_stack.add_named(&empty, Some("empty"));
     editor_stack.add_named(&adw::Bin::new(), Some("opening"));
     editor_stack.add_named(&tabs, Some("tabs"));
 
-    let pdf_pane = adw::Bin::builder()
-        .child(&placeholder(
-            "view-paged-symbolic",
-            "No PDF Yet",
-            "Build with F5 to see the preview here.",
-        ))
-        .width_request(260)
-        .build();
+    let pdf_pane = adw::Bin::builder().width_request(200).build();
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&editor_stack)
@@ -112,17 +164,11 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         .resize_start_child(true)
         .resize_end_child(true)
         .shrink_start_child(false)
-        .shrink_end_child(false)
+        .shrink_end_child(true)
         .build();
     set_initial_split(&paned);
 
-    let agent_slot = adw::Bin::builder()
-        .child(&placeholder(
-            "chat-message-new-symbolic",
-            "Agent",
-            "The agent panel arrives in a later milestone.",
-        ))
-        .build();
+    let agent_slot = adw::Bin::new();
     let agent_split = adw::OverlaySplitView::builder()
         .sidebar(&agent_slot)
         .content(&paned)
@@ -139,8 +185,33 @@ pub(super) fn build(app: &adw::Application) -> Layout {
     toolbar.add_top_bar(&banner);
     toolbar.set_content(Some(&sidebar.split));
     toolbar.add_bottom_bar(&status.bar);
+    // Keep `toasts.child()` as `ToolbarView` so `agent::watcher` and `recovery` can attach their
+    // top bars directly; `TabOverview` wraps `toasts` as the top-level window content.
+    // Bind `tab_overview` to `tab_view` lazily only while open so closed windows and normal
+    // editing never allocate or snapshot `AdwTabThumbnail` textures against a torn-down renderer.
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&toolbar));
+    let tab_overview = adw::TabOverview::builder()
+        .enable_search(true)
+        .enable_new_tab(true)
+        .child(&toasts)
+        .build();
+    let overview_ref = tab_overview.downgrade();
+    let view_ref = tab_view.downgrade();
+    tab_button.connect_clicked(move |_| {
+        if let (Some(overview), Some(view)) = (overview_ref.upgrade(), view_ref.upgrade()) {
+            overview.set_view(Some(&view));
+            overview.set_open(true);
+        }
+    });
+    tab_overview.connect_open_notify(|overview| {
+        if !overview.is_open() {
+            overview.set_view(None);
+        }
+    });
+    tab_overview.connect_unrealize(|overview| {
+        overview.set_view(None);
+    });
 
     let (width, height) = initial_size();
     let window = adw::ApplicationWindow::builder()
@@ -150,14 +221,14 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         .default_height(height)
         .width_request(MIN_WIDTH)
         .height_request(MIN_HEIGHT)
-        .content(&toasts)
+        .content(&tab_overview)
         .build();
     let agent = AgentPane {
         split: agent_split,
         slot: agent_slot,
         controller: std::cell::OnceCell::new(),
     };
-    add_narrow_breakpoint(&window, &sidebar, &agent);
+    add_narrow_breakpoint(&window, &sidebar, &agent, &pane_separator);
     Layout {
         window,
         toasts,
@@ -170,29 +241,81 @@ pub(super) fn build(app: &adw::Application) -> Layout {
         pdf_sidebar,
         tab_view,
         tab_bar,
+        tab_overview,
         find_slot,
         editor_stack,
+        welcome_recent,
         status,
     }
 }
 
-fn build_header() -> Header {
+fn build_welcome_shortcuts() -> (adw::WrapBox, Vec<(&'static str, adw::ShortcutLabel)>) {
+    const ITEMS: [(&str, &str); 6] = [
+        ("Open File", "app.open"),
+        ("Open Folder", "win.open-folder"),
+        ("New File", "win.new-file"),
+        ("Go to File", "win.quick-open"),
+        ("Command Palette", "win.command-palette"),
+        ("Keyboard Shortcuts", "win.shortcuts"),
+    ];
+    let wrap = adw::WrapBox::builder()
+        .child_spacing(20)
+        .line_spacing(6)
+        .align(0.5)
+        .halign(gtk::Align::Center)
+        .css_classes(["dim-label"])
+        .build();
+    let mut shortcuts = Vec::with_capacity(ITEMS.len());
+    for (title, action) in ITEMS {
+        let name = gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .css_classes(["caption"])
+            .build();
+        let shortcut = adw::ShortcutLabel::new("");
+        shortcut.set_halign(gtk::Align::End);
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        row.append(&name);
+        row.append(&shortcut);
+        wrap.append(&row);
+        shortcuts.push((action, shortcut));
+    }
+    (wrap, shortcuts)
+}
+
+fn build_header() -> (Header, gtk::Separator) {
     let bar = adw::HeaderBar::new();
     let sidebar_button = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
         .tooltip_text("Sidebar (F9)")
         .action_name("win.toggle-sidebar")
         .build();
-    let open_button = gtk::Button::builder()
+    sidebar_button.update_property(&[gtk::accessible::Property::Label("Toggle Sidebar")]);
+    let open_menu = gio::Menu::new();
+    let open_actions = gio::Menu::new();
+    open_actions.append(Some("_New File…"), Some("win.new-file"));
+    open_actions.append(Some("Open _Folder…"), Some("win.open-folder"));
+    open_actions.append(Some("New from _Template…"), Some("win.new-from-template"));
+    open_menu.append_section(None, &open_actions);
+    let open_button = adw::SplitButton::builder()
         .icon_name("document-open-symbolic")
-        .tooltip_text("Open (Ctrl+O)")
+        .tooltip_text("Open File (Ctrl+O)")
+        .dropdown_tooltip("More Open Options")
         .action_name("app.open")
+        .menu_model(&open_menu)
         .build();
+    open_button
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label("Open File")]);
     let save_button = gtk::Button::builder()
         .icon_name("document-save-symbolic")
         .tooltip_text("Save (Ctrl+S)")
         .action_name("win.save")
         .build();
+    save_button.update_property(&[gtk::accessible::Property::Label("Save")]);
     bar.pack_start(&sidebar_button);
     bar.pack_start(&open_button);
     bar.pack_start(&save_button);
@@ -218,6 +341,7 @@ fn build_header() -> Header {
     view.append(Some("_PDF Preview"), Some("win.toggle-pdf"));
     view.append(Some("PDF in Separate _Window"), Some("win.pdf-detach"));
     view.append(Some("_Agent Panel"), Some("win.toggle-agent"));
+    view.append(Some("_Focus Mode"), Some("win.toggle-focus-mode"));
     menu.append_section(None, &view);
     let app = gio::Menu::new();
     app.append(Some("_Preferences"), Some("win.preferences"));
@@ -229,87 +353,123 @@ fn build_header() -> Header {
         .tooltip_text("Main Menu")
         .menu_model(&menu)
         .build();
+    menu_button.update_property(&[gtk::accessible::Property::Label("Main Menu")]);
     let agent_button = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
         .tooltip_text("Agent Panel (F10)")
         .action_name("win.toggle-agent")
         .build();
+    agent_button.update_property(&[gtk::accessible::Property::Label("Toggle Agent Panel")]);
     let pdf_button = gtk::ToggleButton::builder()
         .icon_name("view-dual-symbolic")
         .tooltip_text("PDF Preview (F8)")
         .action_name("win.toggle-pdf")
         .build();
-    let build_button = gtk::Button::builder()
-        .icon_name("media-playback-start-symbolic")
-        .tooltip_text("Build (F5)")
-        .action_name("win.build")
+    pdf_button.update_property(&[gtk::accessible::Property::Label("Toggle PDF Preview")]);
+    let pane_separator = gtk::Separator::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(6)
+        .margin_bottom(6)
         .build();
-    let build_indicator = adw::Bin::new();
-    let review_summary = adw::Bin::new();
+    let build_menu = gio::Menu::new();
+    let build_actions = gio::Menu::new();
+    build_actions.append(Some("_Build on Save"), Some("win.toggle-auto-build"));
+    build_actions.append(
+        Some("_Clean Build Files and Rebuild"),
+        Some("win.clean-build"),
+    );
+    build_actions.append(Some("Show _Problems"), Some("win.show-problems"));
+    build_actions.append(Some("View Build _Log"), Some("win.show-build-log"));
+    build_menu.append_section(None, &build_actions);
+    let pdf_actions = gio::Menu::new();
+    pdf_actions.append(Some("Show Cursor in _PDF"), Some("win.sync-forward"));
+    pdf_actions.append(
+        Some("_Open PDF in Another App"),
+        Some("win.pdf-open-external"),
+    );
+    build_menu.append_section(None, &pdf_actions);
+    let build_button = adw::SplitButton::builder()
+        .icon_name("media-playback-start-symbolic")
+        .tooltip_text("Build Document (F5)")
+        .dropdown_tooltip("Build Options")
+        .action_name("win.build")
+        .menu_model(&build_menu)
+        .build();
+    build_button
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label("Build Document")]);
+    let build_indicator = auto_hide_bin();
+    let review_summary = auto_hide_bin();
     bar.pack_end(&menu_button);
     bar.pack_end(&agent_button);
     bar.pack_end(&pdf_button);
+    bar.pack_end(&pane_separator);
     bar.pack_end(&build_button);
     bar.pack_end(&build_indicator);
     bar.pack_end(&review_summary);
-    Header {
-        bar,
-        title,
-        build_button,
-        build_indicator,
-        review_summary,
-        menu,
-        menu_files: files,
-        menu_go: go,
-        menu_view: view,
-    }
+    (
+        Header {
+            bar,
+            title,
+            open_button,
+            save_button,
+            build_button,
+            build_indicator,
+            review_summary,
+            menu,
+            menu_files: files,
+            menu_go: go,
+            menu_view: view,
+        },
+        pane_separator,
+    )
+}
+
+/// An `adw::Bin` whose visibility mirrors its child's `visible` property (and stays hidden while
+/// empty), so hidden header slots do not reserve spacing in `adw::HeaderBar`.
+fn auto_hide_bin() -> adw::Bin {
+    let bin = adw::Bin::builder().visible(false).build();
+    let binding: std::cell::RefCell<Option<glib::Binding>> = std::cell::RefCell::new(None);
+    bin.connect_child_notify(move |bin| {
+        if let Some(old) = binding.take() {
+            old.unbind();
+        }
+        if let Some(child) = bin.child() {
+            let b = child
+                .bind_property("visible", bin, "visible")
+                .sync_create()
+                .build();
+            binding.replace(Some(b));
+        } else {
+            bin.set_visible(false);
+        }
+    });
+    bin
 }
 
 fn build_sidebar() -> Sidebar {
-    let stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .vexpand(true)
-        .build();
-    // The switcher shows each page's icon, with its title as the tooltip: four labels do not
-    // fit the sidebar's 200 px minimum.
-    let page = |name: &str, title: &str, icon: &str, heading: &str, text: &str| {
-        let bin = adw::Bin::builder()
-            .child(&placeholder(icon, heading, text))
-            .build();
-        stack
-            .add_titled(&bin, Some(name), title)
-            .set_icon_name(icon);
+    let stack = adw::ViewStack::builder().vexpand(true).build();
+    // The switcher shows each page's icon, with its title as the tooltip. Each slot starts as an
+    // empty `adw::Bin`; its panel fills it during `WindowState::install_hooks`.
+    let page = |name: &str, title: &str, icon: &str| {
+        let bin = adw::Bin::new();
+        let page = stack.add_titled_with_icon(&bin, Some(name), title, icon);
+        page.set_use_underline(false);
         bin
     };
-    let outline = page(
-        PAGE_OUTLINE,
-        "Outline",
-        "view-list-bullet-symbolic",
-        "No Outline",
-        "Sections, theorems and labels of the document appear here.",
-    );
-    let changes = page(
-        PAGE_CHANGES,
-        "Changes",
-        "document-edit-symbolic",
-        "No Changes",
-        "Edits made by the agent appear here for review.",
-    );
-    let problems = page(
-        PAGE_PROBLEMS,
-        "Problems",
-        "dialog-warning-symbolic",
-        "No Problems",
-        "Errors and warnings of the last build appear here.",
-    );
-    let search = page(
-        PAGE_SEARCH,
-        "Search",
-        "edit-find-symbolic",
-        "No Results",
-        "Find and replace text in every file of the project with Ctrl+Shift+F.",
-    );
-    let switcher = gtk::StackSwitcher::builder().stack(&stack).build();
+    let files = page(PAGE_FILES, "Files", "folder-symbolic");
+    let outline = page(PAGE_OUTLINE, "Outline", "view-list-bullet-symbolic");
+    let changes = page(PAGE_CHANGES, "Changes", "document-edit-symbolic");
+    let problems = page(PAGE_PROBLEMS, "Problems", "dialog-warning-symbolic");
+    let search = page(PAGE_SEARCH, "Search", "edit-find-symbolic");
+    // Keep Outline as the default startup page so startup state and snapshots stay unchanged.
+    stack.set_visible_child_name(PAGE_OUTLINE);
+    let switcher = adw::InlineViewSwitcher::builder()
+        .stack(&stack)
+        .display_mode(adw::InlineViewSwitcherDisplayMode::Icons)
+        .homogeneous(true)
+        .css_classes(["lemma-sidebar-switcher"])
+        .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("lemma-sidebar");
     content.append(&switcher);
@@ -319,12 +479,13 @@ fn build_sidebar() -> Sidebar {
         .sidebar_position(gtk::PackType::Start)
         .show_sidebar(true)
         .min_sidebar_width(200.0)
-        .max_sidebar_width(300.0)
+        .max_sidebar_width(360.0)
         .sidebar_width_fraction(0.18)
         .build();
     Sidebar {
         split,
         stack,
+        files,
         outline,
         changes,
         problems,
@@ -335,30 +496,7 @@ fn build_sidebar() -> Sidebar {
 /// The PDF pane's strip of thumbnails and bookmarks (hidden): a split view whose content the
 /// PDF controller sets to the PDF view, its slot, and the toolbar button that shows it.
 fn build_pdf_sidebar() -> PdfSidebar {
-    // A status page is too big for a strip this narrow: an icon and a caption.
-    let empty = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .valign(gtk::Align::Center)
-        .margin_start(12)
-        .margin_end(12)
-        .css_classes(["dim-label"])
-        .build();
-    empty.append(
-        &gtk::Image::builder()
-            .icon_name("view-grid-symbolic")
-            .pixel_size(32)
-            .build(),
-    );
-    empty.append(
-        &gtk::Label::builder()
-            .label("Thumbnails and Bookmarks")
-            .wrap(true)
-            .justify(gtk::Justification::Center)
-            .css_classes(["caption"])
-            .build(),
-    );
-    let slot = adw::Bin::builder().child(&empty).build();
+    let slot = adw::Bin::new();
     slot.add_css_class("lemma-pdf-sidebar");
     let split = adw::OverlaySplitView::builder()
         .sidebar(&slot)
@@ -377,6 +515,7 @@ fn build_pdf_sidebar() -> PdfSidebar {
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    toggle.update_property(&[gtk::accessible::Property::Label("Thumbnails and Bookmarks")]);
     PdfSidebar {
         split,
         slot,
@@ -385,7 +524,7 @@ fn build_pdf_sidebar() -> PdfSidebar {
 }
 
 fn build_status_bar() -> StatusBar {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     bar.add_css_class("lemma-statusbar");
     let label = |classes: &[&str]| {
         gtk::Label::builder()
@@ -397,15 +536,32 @@ fn build_status_bar() -> StatusBar {
     file.set_hexpand(true);
     file.set_ellipsize(pango::EllipsizeMode::Middle);
     let vim_command = label(&["monospace", "dim-label"]);
+    vim_command.set_ellipsize(pango::EllipsizeMode::Start);
     let mode = label(&["mode"]);
     mode.set_visible(false);
+    let selection = label(&["dim-label", "numeric"]);
+    selection.set_visible(false);
+    let latex_context = label(&["dim-label"]);
+    latex_context.set_visible(false);
+    let spell_language = label(&["dim-label", "lemma-status-clickable"]);
+    spell_language.set_cursor_from_name(Some("pointer"));
+    spell_language.set_tooltip_text(Some("Spell Checking Language"));
+    spell_language.set_visible(false);
     let word_count = adw::Bin::builder().visible(false).build();
-    let position = label(&["numeric"]);
-    let build = label(&["dim-label"]);
+    let position = label(&["numeric", "lemma-status-clickable"]);
+    position.set_cursor_from_name(Some("pointer"));
+    position.set_tooltip_text(Some("Go to Line (Ctrl+G)"));
+    let build = label(&["dim-label", "lemma-status-clickable"]);
+    build.set_ellipsize(pango::EllipsizeMode::End);
+    build.set_cursor_from_name(Some("pointer"));
+    build.set_tooltip_text(Some("Show Build Problems"));
     build.set_text("Not built");
     bar.append(&file);
     bar.append(&vim_command);
     bar.append(&mode);
+    bar.append(&selection);
+    bar.append(&latex_context);
+    bar.append(&spell_language);
     bar.append(&word_count);
     bar.append(&position);
     bar.append(&build);
@@ -414,20 +570,13 @@ fn build_status_bar() -> StatusBar {
         file,
         vim_command,
         mode,
+        selection,
+        latex_context,
+        spell_language,
         word_count,
         position,
         build,
     }
-}
-
-/// A compact status page used as a pane's placeholder.
-fn placeholder(icon: &str, title: &str, description: &str) -> adw::StatusPage {
-    adw::StatusPage::builder()
-        .icon_name(icon)
-        .title(title)
-        .description(description)
-        .css_classes(["compact", "dim-label"])
-        .build()
 }
 
 /// The initial window size: `LEMMA_WINDOW_SIZE=WxH` (a testing aid, e.g. for narrow-window
@@ -463,7 +612,12 @@ fn set_initial_split(paned: &gtk::Paned) {
     });
 }
 
-fn add_narrow_breakpoint(window: &adw::ApplicationWindow, sidebar: &Sidebar, agent: &AgentPane) {
+fn add_narrow_breakpoint(
+    window: &adw::ApplicationWindow,
+    sidebar: &Sidebar,
+    agent: &AgentPane,
+    pane_separator: &gtk::Separator,
+) {
     let condition = adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
         NARROW_WIDTH_SP,
@@ -473,6 +627,7 @@ fn add_narrow_breakpoint(window: &adw::ApplicationWindow, sidebar: &Sidebar, age
     narrow.add_setter(&sidebar.split, "collapsed", Some(&true.to_value()));
     narrow.add_setter(&sidebar.split, "show-sidebar", Some(&false.to_value()));
     narrow.add_setter(&agent.split, "collapsed", Some(&true.to_value()));
+    narrow.add_setter(pane_separator, "visible", Some(&false.to_value()));
     window.add_breakpoint(narrow);
 }
 

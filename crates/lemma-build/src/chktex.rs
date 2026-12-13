@@ -15,11 +15,10 @@
 
 use lemma_core::{DiagSource, Diagnostic, Severity, TextEdit};
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// chktex's `-f` format: line, column, length, warning number, kind and message, separated by
 /// `:` (the message comes last because it may contain colons).
@@ -27,10 +26,6 @@ pub const FORMAT: &str = "%l:%c:%d:%n:%k:%m\n";
 
 /// How long one chktex run may take before it is killed.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Larger outputs are cut here (a pathological file can produce hundreds of thousands of
-/// warnings).
-const MAX_OUTPUT_BYTES: usize = 4 << 20;
 
 /// Warnings Lemma hides unless `[lint] enabled` lists them. They were chosen by running chktex
 /// 1.7.9 on the test fixtures and on the user's own corpus (432 files, about 138k lines,
@@ -162,67 +157,29 @@ pub fn command(program: &Path, cwd: &Path, name: &str) -> Command {
 
 /// [`run`] with a prepared [`command`].
 pub fn run_command(mut command: Command, text: &str) -> Result<Vec<LintWarning>, RunError> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
+    let output =
+        lemma_core::process::run_with_timeout(&mut command, Some(text.as_bytes()), TIMEOUT, None)
+            .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => RunError::NotFound,
             _ => RunError::Failed(e.to_string()),
         })?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let input = text.as_bytes().to_vec();
-    // chktex reads everything before it reports, so the text is written from its own thread
-    // while this one reads (a large file would otherwise fill both pipes).
-    let writer = thread::spawn(move || {
-        // A chktex that exits early closes the pipe: not an error of ours.
-        let _ = stdin.write_all(&input);
-    });
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout
-            .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64)
-            .read_to_end(&mut out);
-        // Drain the rest so chktex never blocks on a full pipe.
-        let _ = io::copy(&mut stdout, &mut io::sink());
-        out
-    });
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let errors = thread::spawn(move || {
-        let mut err = Vec::new();
-        let _ = stderr.by_ref().take(64 << 10).read_to_end(&mut err);
-        let _ = io::copy(&mut stderr, &mut io::sink());
-        err
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = writer.join();
-                let _ = reader.join();
-                let _ = errors.join();
-                return Err(RunError::TimedOut);
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(2)),
-            Err(e) => return Err(RunError::Failed(e.to_string())),
-        }
-    };
-    let _ = writer.join();
-    let out = reader.join().unwrap_or_default();
-    let err = errors.join().unwrap_or_default();
-    let out = String::from_utf8_lossy(&out);
+    if output.timed_out {
+        return Err(RunError::TimedOut);
+    }
+    let out = String::from_utf8_lossy(&output.stdout);
     let warnings = parse(&out);
     // 0: nothing found, 2: warnings, 3: errors. Anything else without output is a failure
     // (an unreadable chktexrc, a crash).
-    if warnings.is_empty() && !matches!(status.code(), Some(0 | 2 | 3)) {
-        let err = String::from_utf8_lossy(&err);
+    if warnings.is_empty()
+        && !output
+            .status
+            .is_some_and(|s| matches!(s.code(), Some(0 | 2 | 3)))
+    {
+        let err = String::from_utf8_lossy(&output.stderr);
         let detail = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let status = output
+            .status
+            .map_or_else(|| "unknown status".to_owned(), |s| s.to_string());
         return Err(RunError::Failed(
             format!("{status} {detail}").trim().to_owned(),
         ));
@@ -338,16 +295,7 @@ pub fn suppress_on_line(line_text: &str, line_start: usize, number: u32) -> Opti
 /// The byte offset of the `%` that starts a comment in `line`, if any (`\%` is a percent sign;
 /// `\\%` is a line break followed by a comment).
 pub fn comment_start(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut backslashes = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\\' => backslashes += 1,
-            b'%' if backslashes.is_multiple_of(2) => return Some(i),
-            _ => backslashes = 0,
-        }
-    }
-    None
+    lemma_core::comment_start(line)
 }
 
 #[cfg(test)]

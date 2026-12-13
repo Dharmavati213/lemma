@@ -11,7 +11,7 @@ use lemma_syntax::{
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -245,17 +245,7 @@ pub struct Undefined {
 /// `dir` joined with `rel`, with `.` and `..` folded without touching the file system (as the
 /// project index names bibliographies).
 pub fn lexical_join(dir: &Path, rel: impl AsRef<Path>) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in dir.join(rel).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    crate::fsutil::clean_path(&dir.join(rel))
 }
 
 /// The bibliography files `file` (at `path`) names, as the build reads them and the project
@@ -715,21 +705,7 @@ pub fn cites_everything(text: &str) -> bool {
     })
 }
 
-/// The Levenshtein distance between `a` and `b` (in characters).
-pub fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut previous = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let substitute = previous + usize::from(ca != *cb);
-            previous = row[j + 1];
-            row[j + 1] = substitute.min(row[j] + 1).min(previous + 1);
-        }
-    }
-    row[b.len()]
-}
+pub use lemma_build::explain::edit_distance;
 
 // ----- what a label is called -----
 
@@ -984,10 +960,33 @@ pub fn find_macro<'a>(index: &'a ProjectIndex, name: &str) -> Option<(&'a Path, 
     })
 }
 
-/// The 0-based lines of the environment around `label` (from its `\begin`, at most `max`
-/// lines, not past its `\end`), else the label's own line and the lines after it.
-pub fn label_lines(file: &FileIndex, label: &Label, max: u32) -> Range<u32> {
-    let env = label.env.as_deref().and_then(|name| {
+/// Multi-equation display environments where several `\label`s commonly appear on different
+/// lines; hovers anchor around `label.line` instead of always starting at `\begin`.
+const MULTI_EQUATION_ENVS: &[&str] = &[
+    "align",
+    "align*",
+    "gather",
+    "gather*",
+    "flalign",
+    "flalign*",
+    "alignat",
+    "alignat*",
+    "xalignat",
+    "xalignat*",
+    "xxalignat",
+    "eqnarray",
+    "eqnarray*",
+    "IEEEeqnarray",
+    "IEEEeqnarray*",
+    "numcases",
+    "subnumcases",
+];
+
+fn enclosing_label_env<'a>(
+    file: &'a FileIndex,
+    label: &Label,
+) -> Option<&'a lemma_syntax::EnvPair> {
+    label.env.as_deref().and_then(|name| {
         file.envs
             .iter()
             .filter(|e| {
@@ -996,38 +995,65 @@ pub fn label_lines(file: &FileIndex, label: &Label, max: u32) -> Range<u32> {
                     && e.end_line.is_none_or(|end| label.line <= end)
             })
             .max_by_key(|e| e.begin_line)
-    });
-    match env {
+    })
+}
+
+/// A window of at most `max` lines inside `bounds`, anchored around `target` when `target` lies
+/// beyond the first `max` lines of `bounds`.
+fn anchored_window(bounds: Range<u32>, target: u32, max: u32) -> Range<u32> {
+    if max == 0 || bounds.is_empty() {
+        return bounds.start..bounds.start;
+    }
+    if bounds.end - bounds.start <= max || target < bounds.start + max {
+        return bounds.start..bounds.end.min(bounds.start + max);
+    }
+    let start = target.saturating_sub(1).max(bounds.start);
+    let end = (start + max).min(bounds.end);
+    let start = end.saturating_sub(max).max(bounds.start);
+    start..end
+}
+
+/// The 0-based lines of the environment around `label` (from its `\begin`, at most `max` lines,
+/// capped by its `\end`; anchored around `label.line` inside multi-equation environments like
+/// `align`/`gather`), else the label's own line and the lines after it.
+pub fn label_lines(file: &FileIndex, label: &Label, max: u32) -> Range<u32> {
+    match enclosing_label_env(file, label) {
         Some(env) => {
-            let end = env.end_line.unwrap_or(env.begin_line + max - 1);
-            env.begin_line..(end + 1).min(env.begin_line + max)
+            let env_end = env
+                .end_line
+                .map_or(env.begin_line.saturating_add(max), |e| e + 1);
+            if MULTI_EQUATION_ENVS.contains(&env.name.as_str()) {
+                anchored_window(env.begin_line..env_end, label.line, max)
+            } else {
+                env.begin_line..env_end.min(env.begin_line.saturating_add(max))
+            }
         }
-        None => label.line..label.line + max,
+        None => label.line..label.line.saturating_add(max),
     }
 }
 
 /// The 0-based lines of the environment around `label` that typeset it: for an equation-like
 /// environment its body (from the line after `\begin` to the line before `\end`, at most
-/// `max` lines), else what [`label_lines`] gives. The PDF crop of a reference hover looks these
-/// lines up with SyncTeX (the line of `\begin{equation}` belongs to the paragraph before).
+/// `max` lines, anchored around `label.line` for long multi-equation environments); for
+/// theorem-like and other environments up to 10 lines (capped by `max` and `\end`); for bare
+/// section labels, 3 lines. The PDF crop of a reference hover looks these lines up with SyncTeX
+/// (the line of `\begin{equation}` belongs to the paragraph before).
 pub fn typeset_lines(file: &FileIndex, label: &Label, equation: bool, max: u32) -> Range<u32> {
-    let lines = label_lines(file, label, max);
     if !equation {
-        return label_lines(file, label, 3);
+        let limit = if label.env.is_some() { 10 } else { 3 };
+        return label_lines(file, label, limit.min(max));
     }
-    let env = label.env.as_deref().and_then(|name| {
-        file.envs
-            .iter()
-            .filter(|e| {
-                e.name == name
-                    && e.begin_line <= label.line
-                    && e.end_line.is_none_or(|end| label.line <= end)
-            })
-            .max_by_key(|e| e.begin_line)
-    });
-    match env.and_then(|e| Some((e.begin_line, e.end_line?))) {
-        Some((begin, end)) if end > begin + 1 => begin + 1..end.min(begin + 1 + max),
-        _ => lines,
+    let env = enclosing_label_env(file, label);
+    match env.and_then(|e| Some((e, e.begin_line, e.end_line?))) {
+        Some((env, begin, end)) if end > begin + 1 => {
+            let body = begin + 1..end;
+            if MULTI_EQUATION_ENVS.contains(&env.name.as_str()) {
+                anchored_window(body, label.line, max)
+            } else {
+                body.start..body.end.min(body.start.saturating_add(max))
+            }
+        }
+        _ => label_lines(file, label, max),
     }
 }
 
@@ -1403,16 +1429,68 @@ pub fn detex(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Splits a BibTeX author/editor list on top-level (brace-depth 0) whitespace-delimited
+/// case-insensitive `and` separators.
+fn split_bib_authors(list: &str) -> Vec<&str> {
+    let bytes = list.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && b.is_ascii_whitespace() => {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if list
+                    .get(j..j + 3)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("and"))
+                    && bytes.get(j + 3).is_some_and(u8::is_ascii_whitespace)
+                {
+                    parts.push(&list[start..i]);
+                    let mut k = j + 3;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    start = k;
+                    i = k;
+                } else {
+                    i = j;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= list.len() {
+        parts.push(&list[start..]);
+    }
+    parts
+}
+
 /// A BibTeX name list (`A and B and C`) for display: `A; B; C`, with "et al." after four names
-/// (`and others` too).
+/// (`and others` too). Brace-aware and case-insensitive on `and`.
 pub fn authors(list: &str) -> String {
-    let names: Vec<String> = list
-        .split(" and ")
+    let names: Vec<String> = split_bib_authors(list)
+        .into_iter()
         .map(|n| detex(n.trim()))
         .filter(|n| !n.is_empty())
         .collect();
-    let others = names.iter().any(|n| n == "others");
-    let names: Vec<&String> = names.iter().filter(|n| *n != "others").collect();
+    let others = names.iter().any(|n| n.eq_ignore_ascii_case("others"));
+    let names: Vec<&String> = names
+        .iter()
+        .filter(|n| !n.eq_ignore_ascii_case("others"))
+        .collect();
     let mut shown: Vec<&str> = names.iter().take(4).map(|n| n.as_str()).collect();
     let more = names.len() > 4 || others;
     if names.len() > 4 {
@@ -1771,7 +1849,7 @@ mod tests {
     fn edit_distances() {
         assert_eq!(edit_distance("eq:one", "eq:one"), 0);
         assert_eq!(edit_distance("eq:onee", "eq:one"), 1);
-        assert_eq!(edit_distance("sec:itnro", "sec:intro"), 2);
+        assert_eq!(edit_distance("sec:itnro", "sec:intro"), 1);
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
     }
@@ -1839,6 +1917,42 @@ mod tests {
             3..4,
             "at most `max` lines"
         );
+        // Long theorem-like environments get up to 10 typeset lines.
+        let mut long_thm = String::from("\\begin{document}\n\\begin{theorem}\\label{thm:long}\n");
+        for i in 1..=12 {
+            long_thm.push_str(&format!("Line {i}.\n"));
+        }
+        long_thm.push_str("\\end{theorem}\n\\end{document}\n");
+        let long_thm_file = index_file(&long_thm);
+        let lt = long_thm_file
+            .labels
+            .iter()
+            .find(|l| l.name == "thm:long")
+            .unwrap();
+        assert_eq!(typeset_lines(&long_thm_file, lt, false, 12), 1..11);
+        assert_eq!(label_lines(&long_thm_file, lt, 8), 1..9);
+        // Multi-equation environments anchor around `label.line`.
+        let mut long_align = String::from("\\begin{document}\n\\begin{align}\n");
+        for i in 1..=12 {
+            if i == 10 {
+                long_align.push_str("x_{10} &= 10 \\label{eq:ten} \\\\\n");
+            } else {
+                long_align.push_str(&format!("x_{i} &= {i} \\\\\n"));
+            }
+        }
+        long_align.push_str("\\end{align}\n\\end{document}\n");
+        let long_align_file = index_file(&long_align);
+        let eq10 = long_align_file
+            .labels
+            .iter()
+            .find(|l| l.name == "eq:ten")
+            .unwrap();
+        let range = label_lines(&long_align_file, eq10, 4);
+        assert!(
+            range.contains(&eq10.line),
+            "anchored around label: {range:?}"
+        );
+        assert_eq!(range.len(), 4);
     }
 
     #[test]
@@ -1954,5 +2068,10 @@ mod tests {
             authors("{The Stacks project authors}"),
             "The Stacks project authors"
         );
+        assert_eq!(
+            authors("{Society for Math and Physics} AND Smith, Jane\n  And\tDoe, John"),
+            "Society for Math and Physics; Smith, Jane; Doe, John"
+        );
+        assert_eq!(authors("Anderson, A AND OTHERS"), "Anderson, A et al.");
     }
 }

@@ -62,26 +62,28 @@ impl Query {
         } else {
             body
         };
-        let build = |multi_line: bool| {
-            RegexBuilder::new(&pattern)
-                .case_insensitive(!self.case_sensitive)
-                .multi_line(multi_line)
-                .build()
-                .map_err(|e| QueryError::Invalid(error_message(&e)))
-        };
-        let line = build(false)?;
-        // A whole-text pass finds the lines worth matching (see `for_each_line`). It finds every
-        // line match unless the pattern anchors at the start or end of the haystack, which the
-        // line-by-line pass treats as the line's.
-        let text = if self.regex && anchors_haystack(&self.pattern) {
-            None
-        } else {
-            Some(build(true)?)
-        };
         let sees_crlf = if self.regex {
             names_line_break(&self.pattern)
         } else {
             self.pattern.contains(['\r', '\n'])
+        };
+        let build = |multi_line: bool, crlf: bool| {
+            RegexBuilder::new(&pattern)
+                .case_insensitive(!self.case_sensitive)
+                .multi_line(multi_line)
+                .crlf(crlf)
+                .build()
+                .map_err(|e| QueryError::Invalid(error_message(&e)))
+        };
+        let line = build(false, false)?;
+        // A whole-text pass finds the lines worth matching (see `for_each_line`). It finds every
+        // line match unless the pattern anchors at the start or end of the haystack, which the
+        // line-by-line pass treats as the line's. When `!sees_crlf`, CRLF mode lets `$` match
+        // before the `\r` of a `\r\n` line break so CRLF files use the whole-text pass too.
+        let text = if self.regex && anchors_haystack(&self.pattern) {
+            None
+        } else {
+            Some(build(true, !sees_crlf)?)
         };
         Ok(Matcher {
             query: self.clone(),
@@ -259,15 +261,14 @@ impl Matcher {
         self.line.find_iter(line).map(|m| m.range())
     }
 
-    /// Calls `f` for every line of `text` that has matches, in order. `f` can stop the walk.
-    ///
-    /// As with `rg`, no line follows a final line break: the empty line an editor shows after
-    /// it is not searched, so `^` or `$` does not match there (and a replace adds nothing after
-    /// the last line break). An empty text is one empty line.
-    pub fn for_each_line(
+    /// Walks every line of `text` that may contain matches, passing `(0-based line, byte span)`
+    /// (with the `\r` of a CRLF line stripped unless `sees_crlf`). Used by both
+    /// [`Self::for_each_line`] and [`crate::replace::plan_replace`] so capture-based replacement
+    /// scans each candidate line once instead of running `find_iter` before `captures_iter`.
+    pub(crate) fn for_each_candidate_line(
         &self,
         text: &str,
-        mut f: impl FnMut(LineHits) -> ControlFlow<()>,
+        mut f: impl FnMut(u32, Range<usize>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let bytes = text.as_bytes();
         // Lines counted so far: `counted_line` is the number of the line that starts at
@@ -278,7 +279,7 @@ impl Matcher {
             counted_at = start;
             counted_line
         };
-        let mut hits = |start: usize, mut end: usize, line: u32| -> ControlFlow<()> {
+        let mut visit = |start: usize, mut end: usize, line: u32| -> ControlFlow<()> {
             if !self.sees_crlf
                 && end > start
                 && bytes[end - 1] == b'\r'
@@ -286,23 +287,9 @@ impl Matcher {
             {
                 end -= 1;
             }
-            let ranges = self.line_ranges(&text[start..end]);
-            if ranges.is_empty() {
-                return ControlFlow::Continue(());
-            }
-            f(LineHits {
-                line,
-                span: start..end,
-                ranges,
-            })
+            f(line, start..end)
         };
-        // The whole-text regex has no `$` before the `\r` of a CRLF line, where a line without it
-        // ends: such a text is matched line by line.
-        let text_pass = self
-            .text
-            .as_ref()
-            .filter(|_| self.sees_crlf || memchr::memmem::find(bytes, b"\r\n").is_none());
-        match text_pass {
+        match &self.text {
             Some(regex) => {
                 // Every line match is also a match of the whole text at the same place, so the
                 // leftmost match from `at` is never after the next line with matches.
@@ -319,7 +306,7 @@ impl Matcher {
                     let end = memchr::memchr(b'\n', &bytes[m.start()..])
                         .map_or(text.len(), |i| m.start() + i);
                     let line = line_of(start);
-                    hits(start, end, line)?;
+                    visit(start, end, line)?;
                     at = end + 1;
                 }
             }
@@ -329,7 +316,7 @@ impl Matcher {
                 loop {
                     let end =
                         memchr::memchr(b'\n', &bytes[start..]).map_or(text.len(), |i| start + i);
-                    hits(start, end, line)?;
+                    visit(start, end, line)?;
                     // Nothing after the last line break.
                     if end + 1 >= text.len() {
                         break;
@@ -340,6 +327,25 @@ impl Matcher {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Calls `f` for every line of `text` that has matches, in order. `f` can stop the walk.
+    ///
+    /// As with `rg`, no line follows a final line break: the empty line an editor shows after
+    /// it is not searched, so `^` or `$` does not match there (and a replace adds nothing after
+    /// the last line break). An empty text is one empty line.
+    pub fn for_each_line(
+        &self,
+        text: &str,
+        mut f: impl FnMut(LineHits) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.for_each_candidate_line(text, |line, span| {
+            let ranges = self.line_ranges(&text[span.clone()]);
+            if ranges.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            f(LineHits { line, span, ranges })
+        })
     }
 
     /// Every line of `text` with matches (see [`Matcher::for_each_line`]).

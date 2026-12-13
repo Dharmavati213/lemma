@@ -43,12 +43,13 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
+use super::{ends_with_unescaped_backslash, indent_of};
 use crate::document::{DocRef, Document, ObserverId};
 use crate::editor::TexView;
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
-use lemma_snippets::{Chunk, SnippetMatch, SnippetSet, with_indent};
+use lemma_snippets::{Chunk, Cond, SnippetMatch, SnippetSet, with_indent};
 use lemma_syntax::Context;
 use sourceview5::prelude::*;
 
@@ -201,7 +202,7 @@ fn prepare_chunks(
     let before_trigger = before_cursor
         .strip_suffix(typed)
         .ok_or_else(|| ExpandError::TriggerNotBeforeCursor(typed.to_owned()))?;
-    let indented = with_indent(chunks, leading_whitespace(before_trigger));
+    let indented = with_indent(chunks, indent_of(before_trigger));
     Ok(with_line_break(&indented, line_break_at(&buffer, &cursor)))
 }
 
@@ -352,12 +353,6 @@ fn guard_history(view: &sourceview5::View) {
     });
 }
 
-/// The leading spaces and tabs of `line`.
-fn leading_whitespace(line: &str) -> &str {
-    let rest = line.trim_start_matches([' ', '\t']);
-    &line[..line.len() - rest.len()]
-}
-
 /// The number of chars in `s`, as GTK counts iterator positions.
 fn char_count(s: &str) -> i32 {
     i32::try_from(s.chars().count()).unwrap_or(i32::MAX)
@@ -401,28 +396,137 @@ pub fn exact_manual_match<'a>(
     line_before: &str,
     ctx: &Context,
 ) -> Option<SnippetMatch<'a>> {
-    let mut best: Option<SnippetMatch<'a>> = None;
-    for compiled in set.iter().filter(|c| !c.def.auto) {
-        let trigger = compiled.def.trigger.as_str();
-        if !line_before.ends_with(trigger) {
-            continue;
-        }
-        // `manual` applies the position and context rules to the text before the trigger.
-        let found = set
-            .manual(trigger, line_before, ctx)
-            .into_iter()
-            .find(|m| std::ptr::eq(m.def, &compiled.def));
-        let Some(m) = found else {
-            continue;
-        };
-        let better = best.as_ref().is_none_or(|b| {
-            (m.def.trigger.len(), m.def.priority) > (b.def.trigger.len(), b.def.priority)
-        });
-        if better {
-            best = Some(m);
+    set.exact_manual_match(line_before, ctx)
+}
+
+/// Commands whose brace argument holds literal operator/identifier text where `Cond::Math`
+/// autosnippets would misfire.
+const LITERAL_MATH_BRACE_CMDS: &[&str] = &["operatorname", "mathrm", "mathsf", "mathtt"];
+
+/// Commutative-diagram arrow commands whose bracket argument holds direction/option keys where
+/// `Cond::Math` autosnippets would misfire.
+const LITERAL_MATH_BRACKET_CMDS: &[&str] = &["arrow", "ar"];
+
+/// True when the end of `line_before` lies inside a `{…}` argument of one of
+/// [`LITERAL_MATH_BRACE_CMDS`] or a `[…]` argument of one of [`LITERAL_MATH_BRACKET_CMDS`].
+pub(crate) fn in_suppressed_math_arg(line_before: &str) -> bool {
+    let bytes = line_before.as_bytes();
+    let mut stack: Vec<(u8, bool)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let word_start = i + 1;
+                let word_len = bytes[word_start..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphabetic())
+                    .count();
+                if word_len == 0 {
+                    // Escaped single character (`\{`, `\}`, `\[`, `\]`, `\\`, …).
+                    let next_len = line_before[word_start..]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                    i = word_start + next_len;
+                    continue;
+                }
+                let word_end = word_start + word_len;
+                let cmd = &line_before[word_start..word_end];
+                let mut j = word_end;
+                if bytes.get(j) == Some(&b'*') {
+                    j += 1;
+                }
+                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+                if LITERAL_MATH_BRACE_CMDS.contains(&cmd) && bytes.get(j) == Some(&b'{') {
+                    stack.push((b'{', true));
+                    i = j + 1;
+                } else if LITERAL_MATH_BRACKET_CMDS.contains(&cmd) && bytes.get(j) == Some(&b'[') {
+                    stack.push((b'[', true));
+                    i = j + 1;
+                } else {
+                    i = word_end;
+                }
+            }
+            b'{' => {
+                stack.push((b'{', false));
+                i += 1;
+            }
+            b'}' => {
+                while let Some((open, _)) = stack.pop() {
+                    if open == b'{' {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            b'[' => {
+                stack.push((b'[', false));
+                i += 1;
+            }
+            b']' => {
+                if stack.last().is_some_and(|&(open, _)| open == b'[') {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    best
+    stack.iter().any(|&(_, suppressed)| suppressed)
+}
+
+/// Whether the autosnippet match `m` should be suppressed at the end of `line_before` in `ctx`:
+/// - `Cond::Math` inside literal operator/font brace args or tikzcd arrow brackets;
+/// - block-level display math (`dm`, or any multi-line text autosnippet) inside `TextInMath`.
+pub(crate) fn suppress_autosnippet(m: &SnippetMatch<'_>, line_before: &str, ctx: &Context) -> bool {
+    if m.def.context == Cond::Math && in_suppressed_math_arg(line_before) {
+        return true;
+    }
+    if matches!(ctx, Context::TextInMath)
+        && m.def.context == Cond::Text
+        && (m.def.trigger == "dm" || m.def.body.contains('\n'))
+    {
+        return true;
+    }
+    false
+}
+
+/// Unambiguous LaTeX math closing delimiters Tab steps out past in math mode, longest first.
+const MATH_CLOSING_DELIMS: &[&str] = &[
+    r"\right\rangle",
+    r"\right\}",
+    r"\right\|",
+    r"\right)",
+    r"\right]",
+    r"\right|",
+    r"\rangle",
+    r"\rfloor",
+    r"\rceil",
+    r"\rVert",
+    r"\rvert",
+    r"\)",
+    r"\]",
+];
+
+/// Matches one of [`MATH_CLOSING_DELIMS`] at the start of `rest`, checking a control-word
+/// boundary when the delimiter ends with an ASCII letter.
+fn math_closing_delim_len(rest: &str) -> Option<usize> {
+    for &delim in MATH_CLOSING_DELIMS {
+        if let Some(after) = rest.strip_prefix(delim) {
+            let ends_letter = delim.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
+            if !ends_letter
+                || !after
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+            {
+                return Some(delim.len());
+            }
+        }
+    }
+    None
 }
 
 /// The number of characters to move forward to step out past the next `}`, `)`, `]` or `$` in
@@ -436,6 +540,13 @@ pub fn step_out_chars(after: &str) -> Option<i32> {
 /// only there is a `$` the closing one. Elsewhere a `$` opens a formula, so nothing after it is
 /// stepped out of (Tab in text before `$f$` must not jump into the formula).
 pub fn step_out_chars_in(after: &str, in_inline_math: bool) -> Option<i32> {
+    step_out_chars_for(after, in_inline_math, in_inline_math)
+}
+
+/// [`step_out_chars_in`], also stepping past unambiguous LaTeX math closing delimiters
+/// (`\right\}`, `\right)`, `\right]`, `\right|`, `\right\|`, `\right\rangle`, `\)`, `\]`,
+/// `\rangle`, `\rvert`, `\rVert`, `\rfloor`, `\rceil`) whenever `in_math` is true.
+pub fn step_out_chars_for(after: &str, in_math: bool, in_inline_math: bool) -> Option<i32> {
     let mut escaped = false;
     for (i, c) in after.char_indices() {
         if escaped {
@@ -443,7 +554,12 @@ pub fn step_out_chars_in(after: &str, in_inline_math: bool) -> Option<i32> {
             continue;
         }
         match c {
-            '\\' => escaped = true,
+            '\\' => {
+                if in_math && let Some(len) = math_closing_delim_len(&after[i..]) {
+                    return i32::try_from(after[..i + len].chars().count()).ok();
+                }
+                escaped = true;
+            }
             '}' | ')' | ']' => return i32::try_from(after[..=i].chars().count()).ok(),
             '$' if in_inline_math => return i32::try_from(after[..=i].chars().count()).ok(),
             '$' => return None,
@@ -613,15 +729,24 @@ impl Driver {
         }
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let offset = doc.byte_offset(&cursor);
-        let (line, mut before, after) = split_line(&doc, offset)?;
+        let (line, col) = doc.line_index().position(offset);
+        let mut before = doc.line_text(line)?;
+        if before.ends_with('\r') {
+            before.pop();
+        }
+        let col = (col as usize).min(before.len());
+        if !before.is_char_boundary(col) {
+            return None;
+        }
+        before.truncate(col);
         before.push(c);
         let ctx = {
             let states = doc.line_states.borrow();
             let states = states.as_ref()?;
-            let typed_line = format!("{before}{after}");
-            states.context_at(line, &typed_line, u32::try_from(before.len()).ok()?)
+            states.context_at(line, &before, u32::try_from(before.len()).ok()?)
         };
-        set.auto_match(&before, &ctx)
+        let m = set.auto_match(&before, &ctx)?;
+        (!suppress_autosnippet(&m, &before, &ctx)).then_some(m)
     }
 
     /// Types `c` at the cursor (as the text view would) and expands `m`, whose trigger now ends
@@ -710,10 +835,10 @@ impl Driver {
         let selection = self.buffer.has_selection();
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let split = split_line(&doc, doc.byte_offset(&cursor));
-        let ctx = split.as_ref().map(|(line, before, after)| {
+        let ctx = split.as_ref().map(|(line, before, _)| {
             let states = doc.line_states.borrow();
             states.as_ref().map_or(Context::Text, |s| {
-                s.context_at(*line, &format!("{before}{after}"), before.len() as u32)
+                s.context_at(*line, before, before.len() as u32)
             })
         });
         // 1. An exact manual trigger (even while the completion popup is open).
@@ -733,6 +858,7 @@ impl Driver {
         // 3. Out past the next closing delimiter on the line (not while the input method
         // composes: the key is its own, and moving the cursor would cut its text short). Only
         // after some text: with nothing but white space before the cursor, Tab indents the line.
+        let in_math = ctx.as_ref().is_some_and(Context::is_math);
         let in_inline_math = matches!(ctx, Some(Context::Math { display: false, .. }));
         if !back
             && !selection
@@ -741,12 +867,13 @@ impl Driver {
             && !before.trim().is_empty()
             && let Some(n) = {
                 // A backslash right before the cursor escapes the first character after it.
-                let escaped = before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+                let escaped = ends_with_unescaped_backslash(before);
                 match after.chars().next() {
                     Some(first) if escaped => {
-                        step_out_chars_in(&after[first.len_utf8()..], in_inline_math).map(|n| n + 1)
+                        step_out_chars_for(&after[first.len_utf8()..], in_math, in_inline_math)
+                            .map(|n| n + 1)
                     }
-                    _ => step_out_chars_in(after, in_inline_math),
+                    _ => step_out_chars_for(after, in_math, in_inline_math),
                 }
             }
         {
@@ -1130,12 +1257,12 @@ mod tests {
 
     #[test]
     fn leading_whitespace_is_spaces_and_tabs() {
-        assert_eq!(leading_whitespace("    thm"), "    ");
-        assert_eq!(leading_whitespace("\t  x ff"), "\t  ");
-        assert_eq!(leading_whitespace("x  "), "");
-        assert_eq!(leading_whitespace("   "), "   ");
-        assert_eq!(leading_whitespace(""), "");
-        assert_eq!(leading_whitespace("\u{a0}x"), "");
+        assert_eq!(indent_of("    thm"), "    ");
+        assert_eq!(indent_of("\t  x ff"), "\t  ");
+        assert_eq!(indent_of("x  "), "");
+        assert_eq!(indent_of("   "), "   ");
+        assert_eq!(indent_of(""), "");
+        assert_eq!(indent_of("\u{a0}x"), "");
     }
 
     fn whole_trigger_match<'a>(set: &'a SnippetSet, trigger: &str) -> SnippetMatch<'a> {
@@ -1220,6 +1347,63 @@ mod tests {
         assert_eq!(step_out_chars_in("$f$ is}", false), None);
         assert_eq!(step_out_chars_in("x} $f$", false), Some(2));
         assert_eq!(step_out_chars_in("$f$ is}", true), Some(1));
+        // Unambiguous LaTeX closing delimiters in math mode (inline and display).
+        assert_eq!(step_out_chars_for(r"x \right\} + y", true, true), Some(10));
+        assert_eq!(step_out_chars_for(r"x \right) + y", true, false), Some(9));
+        assert_eq!(step_out_chars_for(r"x \right] + y", true, false), Some(9));
+        assert_eq!(step_out_chars_for(r"x \right| + y", true, false), Some(9));
+        assert_eq!(step_out_chars_for(r"x \right\| + y", true, false), Some(10));
+        assert_eq!(
+            step_out_chars_for(r"x \right\rangle + y", true, false),
+            Some(15)
+        );
+        assert_eq!(step_out_chars_for(r"x \) y", true, true), Some(4));
+        assert_eq!(step_out_chars_for(r"x \] y", true, false), Some(4));
+        assert_eq!(step_out_chars_for(r"x \rangle y", true, false), Some(9));
+        assert_eq!(step_out_chars_for(r"x \rvert y", true, false), Some(8));
+        assert_eq!(step_out_chars_for(r"x \rVert y", true, false), Some(8));
+        assert_eq!(step_out_chars_for(r"x \rfloor y", true, false), Some(9));
+        assert_eq!(step_out_chars_for(r"x \rceil y", true, false), Some(8));
+        // Control-word boundary: `\rangled` is not `\rangle`.
+        assert_eq!(step_out_chars_for(r"x \rangled}", true, false), Some(11));
+        // In text mode (`in_math = false`), `\)` / `\right\}` are not treated as math closers.
+        assert_eq!(step_out_chars_for(r"x \)", false, false), None);
+        assert_eq!(step_out_chars_for(r"a\} b}", false, false), Some(6));
+    }
+
+    #[test]
+    fn autosnippet_suppression_in_literal_math_args_and_text_in_math() {
+        let set = SnippetSet::defaults();
+        let math = Context::Math {
+            display: false,
+            env: None,
+        };
+        let fires = |line: &str, ctx: &Context| -> Option<String> {
+            let m = set.auto_match(line, ctx)?;
+            (!suppress_autosnippet(&m, line, ctx)).then(|| m.def.trigger.clone())
+        };
+        // Literal operator/font brace args suppress `Cond::Math` autosnippets.
+        assert_eq!(fires(r"\operatorname{hom", &math), None);
+        assert_eq!(fires(r"\operatorname*{lim", &math), None);
+        assert_eq!(fires(r"\mathrm{ker", &math), None);
+        assert_eq!(fires(r"\mathsf{set", &math), None);
+        assert_eq!(fires(r"\mathtt{inv", &math), None);
+        assert_eq!(fires(r"\mathrm{a_{td", &math), None);
+        // Once the brace closes, math autosnippets fire normally.
+        assert_eq!(
+            fires(r"\operatorname{Hom} + ff", &math).as_deref(),
+            Some("ff")
+        );
+        // Tikzcd arrow bracket args suppress `Cond::Math` autosnippets.
+        assert_eq!(fires(r"\arrow[r, ->", &math), None);
+        assert_eq!(fires(r"\ar[dr, =>", &math), None);
+        assert_eq!(fires(r"\ar[r] + ff", &math).as_deref(), Some("ff"));
+        // Escaped backslash does not start a command.
+        assert_eq!(fires(r"\\operatorname{ff", &math).as_deref(), Some("ff"));
+        // Block-level `dm` is suppressed inside `TextInMath`, while inline `mk` still fires.
+        assert_eq!(fires("see dm", &Context::TextInMath), None);
+        assert_eq!(fires("see mk", &Context::TextInMath).as_deref(), Some("mk"));
+        assert_eq!(fires("see dm", &Context::Text).as_deref(), Some("dm"));
     }
 
     #[test]

@@ -145,10 +145,6 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The error of operations that need an agent this build cannot provide (kept for the stubs of
-/// other modules that report it).
-pub const NOT_AVAILABLE: &str = "The agent is not available in this build yet";
-
 /// The `systemPrompt.append` text of §10.4.
 pub const APPEND: &str = "You are working inside Lemma, a LaTeX editor. The user reviews every \
 change you make as red/green hunks. Make ALL file changes with mcp__lemma__edit or \
@@ -334,7 +330,7 @@ impl Session {
         self.cmd.close();
         self.outbox.close();
         if let Some(mcp) = self.mcp.take() {
-            mcp.stop();
+            drop(gio::spawn_blocking(move || mcp.stop()));
         }
     }
 }
@@ -387,6 +383,8 @@ pub struct Bridge {
     cancel_requested: Cell<bool>,
     turn: Cell<Option<OpenTurn>>,
     cancel_timer: RefCell<Option<glib::SourceId>>,
+    cancel_grace: Cell<Duration>,
+    mcp_timeouts: Cell<Option<Timeouts>>,
     last_turn_end: Cell<Option<Instant>>,
     grace: Cell<Duration>,
     snapshot: SnapshotCell,
@@ -396,6 +394,8 @@ pub struct Bridge {
     durations: RefCell<VecDeque<(&'static str, Duration)>>,
     /// Counts finished builds (for the `compile` tool); connected on its first use.
     builds_finished: RefCell<Option<Rc<Cell<u64>>>>,
+    /// Channels woken when a build finishes (for `tools::wait_for_builds`).
+    build_waiters: Rc<RefCell<Vec<async_channel::Sender<()>>>>,
     /// The config-reload hook that keeps the MCP server's `compile` timeout in step with
     /// `build.timeout_s` is connected.
     config_hooked: Cell<bool>,
@@ -430,6 +430,8 @@ impl Default for Bridge {
             cancel_requested: Cell::new(false),
             turn: Cell::new(None),
             cancel_timer: RefCell::new(None),
+            cancel_grace: Cell::new(CANCEL_GRACE),
+            mcp_timeouts: Cell::new(None),
             last_turn_end: Cell::new(None),
             grace: Cell::new(AFTER_TURN_GRACE),
             snapshot: Rc::default(),
@@ -438,6 +440,7 @@ impl Default for Bridge {
             tool_hooks: Hooks::default(),
             durations: RefCell::new(VecDeque::new()),
             builds_finished: RefCell::new(None),
+            build_waiters: Rc::default(),
             config_hooked: Cell::new(false),
             late_build: Rc::default(),
             idle_timer: RefCell::new(None),
@@ -495,6 +498,23 @@ impl Bridge {
     /// Changes [`AFTER_TURN_GRACE`] for this window (tests).
     pub fn set_after_turn_grace(&self, grace: Duration) {
         self.grace.set(grace);
+    }
+
+    /// Changes [`CANCEL_GRACE`] for this window (tests).
+    pub fn set_cancel_grace(&self, grace: Duration) {
+        self.cancel_grace.set(grace);
+    }
+
+    /// Overrides the MCP server's per-call [`Timeouts`] for this window (tests; `None`: the
+    /// configured build timeout again). Also updates any running session's MCP server.
+    pub fn set_mcp_timeouts(&self, timeouts: Option<Timeouts>) {
+        self.mcp_timeouts.set(timeouts);
+        if let Some(timeouts) = timeouts
+            && let Some(session) = self.session.borrow().as_ref()
+            && let Some(mcp) = &session.mcp
+        {
+            mcp.set_timeouts(timeouts);
+        }
     }
 
     /// Makes the idle stop wait `after` instead of `agent.idle_stop_min` minutes in this window
@@ -572,9 +592,25 @@ impl Bridge {
         let build = state.build.get()?;
         let counter = Rc::new(Cell::new(0u64));
         let count = counter.clone();
-        build.connect_finished(move |_| count.set(count.get() + 1));
+        let waiters = self.build_waiters.clone();
+        build.connect_finished(move |_| {
+            count.set(count.get() + 1);
+            waiters.borrow_mut().retain(|tx| {
+                let _ = tx.try_send(());
+                !tx.is_closed()
+            });
+        });
         self.builds_finished.replace(Some(counter.clone()));
         Some(counter)
+    }
+
+    /// Registers `tx` to be notified whenever a build of `state` finishes.
+    pub(crate) fn watch_build_finished(&self, state: &WindowState, tx: async_channel::Sender<()>) {
+        if self.builds_finished(state).is_some() {
+            let mut waiters = self.build_waiters.borrow_mut();
+            waiters.retain(|w| !w.is_closed());
+            waiters.push(tx);
+        }
     }
 
     fn next_generation(&self) -> u64 {
@@ -815,7 +851,10 @@ async fn start_session(weak: &Weak<AgentController>, generation: u64) -> Result<
         .map(|r| r.session);
     let (tool_tx, tool_rx) = async_channel::unbounded();
     // `compile` waits for the build: its timeout is the build's plus a grace period.
-    let timeouts = Timeouts::for_build_timeout(build_timeout);
+    let timeouts = bridge
+        .mcp_timeouts
+        .get()
+        .unwrap_or_else(|| Timeouts::for_build_timeout(build_timeout));
     let mcp = McpServer::start_with(&resolved.socket, resolved.token.clone(), tool_tx, timeouts)
         .map_err(|e| {
             format!(
@@ -854,7 +893,7 @@ async fn start_session(weak: &Weak<AgentController>, generation: u64) -> Result<
     let handle = match lemma_agent::spawn(config) {
         Ok(handle) => handle,
         Err(e) => {
-            mcp.stop();
+            drop(gio::spawn_blocking(move || mcp.stop()));
             let name = controller.window().map_or_else(
                 || "the agent".to_owned(),
                 |s| backend_name(backend, &s.config.agent),
@@ -908,7 +947,11 @@ async fn start_api_session(
         .to_path_buf();
     let mut config = lemma_agent::messages::MessagesConfig::new(key);
     // `compile` waits for the build: its timeout is the build's plus a grace period.
-    config.timeouts = Timeouts::for_build_timeout(build_timeout);
+    config.timeouts = controller
+        .bridge()
+        .mcp_timeouts
+        .get()
+        .unwrap_or_else(|| Timeouts::for_build_timeout(build_timeout));
     // After a 401, a key stored since ("Set API key…") is used without a restart.
     config.key_lookup = Some(stored_api_key);
     let handle = lemma_agent::messages::spawn(config).map_err(|e| {
@@ -982,8 +1025,11 @@ fn attach_session(
                 && let Some(session) = controller.bridge().session.borrow().as_ref()
                 && let Some(mcp) = &session.mcp
             {
-                let build = Duration::from_secs(state.config.build.timeout_s);
-                mcp.set_timeouts(Timeouts::for_build_timeout(build));
+                let timeouts = controller.bridge().mcp_timeouts.get().unwrap_or_else(|| {
+                    let build = Duration::from_secs(state.config.build.timeout_s);
+                    Timeouts::for_build_timeout(build)
+                });
+                mcp.set_timeouts(timeouts);
             }
         });
     }
@@ -2201,7 +2247,7 @@ pub fn cancel(controller: &AgentController) {
     };
     let window = Rc::downgrade(&state);
     Bridge::clear_timer(&bridge.cancel_timer);
-    let id = glib::timeout_add_local_once(CANCEL_GRACE, move || {
+    let id = glib::timeout_add_local_once(bridge.cancel_grace.get(), move || {
         let Some(controller) = window.upgrade().and_then(|s| s.agent_controller().cloned()) else {
             return;
         };

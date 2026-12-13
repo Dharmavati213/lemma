@@ -242,7 +242,7 @@ fn accept_turn_keeps_the_text_and_reports_mixed_hunks() {
     agent(&mut s, "L1\n", "L1!\n");
     assert_eq!(turns(&s), [vec![3], vec![2], vec![1, 2]]);
     // Alt+U of the accept: the hunk comes back with turn 1 (merged with turn 3's change).
-    assert_eq!(s.review.undo_review_action(&s.text), None);
+    assert_eq!(s.review.undo_last_review_action(&s.text), None);
     let mut s = two_turns();
     s.review.accept_turn(1, &s.text);
     s.recompute();

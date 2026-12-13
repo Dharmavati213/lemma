@@ -14,7 +14,7 @@
 //! '''
 //! ```
 //!
-//! The prompt text may use `{selection}`, `{file}`, `{line}` and `{diagnostic}` ([`fill_prompt`]);
+//! The prompt text may use `{selection}`, `{file}`, `{line}` and `{diagnostic}` ([`PromptTemplate::fill`]);
 //! any other brace group (`\begin{align}`) is left alone. A user template with the name of a
 //! default replaces it; one with an empty `prompt` removes it.
 
@@ -62,7 +62,7 @@ impl PromptTemplate {
         slug(&self.name)
     }
 
-    /// [`fill_prompt`] of this template's prompt.
+    /// Replaces `{selection}`, `{file}`, `{line}` and `{diagnostic}` in this template's prompt.
     pub fn fill(&self, vars: &PromptVars<'_>) -> String {
         fill_prompt(&self.prompt, vars)
     }
@@ -168,7 +168,7 @@ pub struct PromptVars<'a> {
 
 /// Replaces `{selection}`, `{file}`, `{line}` and `{diagnostic}` in `template` in one pass, so
 /// placeholders inside the inserted values are not expanded again. Every other `{…}` is kept.
-pub fn fill_prompt(template: &str, vars: &PromptVars<'_>) -> String {
+fn fill_prompt(template: &str, vars: &PromptVars<'_>) -> String {
     let line = vars.line.map_or_else(|| "?".to_owned(), |l| l.to_string());
     let mut out = String::with_capacity(template.len() + vars.selection.len());
     let mut rest = template;

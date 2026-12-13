@@ -170,11 +170,7 @@ pub fn references(
 }
 
 fn read(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned())
+    crate::fsutil::read_regular_bounded(path, MAX_FILE)
 }
 
 fn row(path: &Path, text: &str, range: Range<usize>, definition: bool) -> ReferenceRow {
@@ -221,6 +217,62 @@ fn row_markup(row: &ReferenceRow, name: &str) -> String {
     )
 }
 
+/// The innermost enclosing theorem/proof environment or section heading for `line` of `path`
+/// (shown as a subtle dim badge on each Find References row).
+fn enclosing_context(index: &lemma_syntax::ProjectIndex, path: &Path, line: u32) -> Option<String> {
+    let file = index
+        .files
+        .get(path)
+        .or_else(|| index.files.get(&crate::workspace::normalize(path)))?;
+    // Prefer an enclosing theorem-like or proof environment containing `line`.
+    let env_ctx = file
+        .envs
+        .iter()
+        .filter(|e| e.begin_line <= line && e.end_line.is_none_or(|end| line <= end))
+        .max_by_key(|e| e.begin_line)
+        .and_then(|env| {
+            if let Some(item) = file
+                .outline
+                .iter()
+                .find(|o| o.level == 7 && o.line == env.begin_line)
+            {
+                if let Some(label) = file.labels.iter().find(|l| {
+                    l.env.as_deref() == Some(env.name.as_str())
+                        && l.line >= env.begin_line
+                        && env.end_line.is_none_or(|end| l.line <= end)
+                }) {
+                    return Some(scan::label_info(index, file, label).title());
+                }
+                let kind = item.env.as_deref().unwrap_or(&env.name);
+                let mut chars = kind.chars();
+                let mut name = match chars.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                };
+                let title = scan::detex(&item.title);
+                if !title.is_empty() {
+                    name.push_str(&format!(" ({title})"));
+                }
+                return (!name.is_empty()).then_some(name);
+            }
+            if env.name == "proof" {
+                return Some("Proof".to_owned());
+            }
+            None
+        });
+    if env_ctx.is_some() {
+        return env_ctx;
+    }
+    // Otherwise, the nearest preceding section/chapter/part heading.
+    let heading = file
+        .outline
+        .iter()
+        .rev()
+        .find(|o| o.level < 7 && o.line <= line)?;
+    let title = scan::detex(&heading.title);
+    (!title.is_empty()).then_some(title)
+}
+
 fn show(
     state: &Rc<WindowState>,
     editor: &Rc<Editor>,
@@ -264,6 +316,7 @@ fn show(
         .build();
     let mut list_rows = Vec::new();
     let mut last_path: Option<&PathBuf> = None;
+    let index = state.workspace.index.borrow();
     for row in &rows {
         if last_path != Some(&row.path) {
             last_path = Some(&row.path);
@@ -300,6 +353,15 @@ fn show(
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         content.append(&number);
         content.append(&text);
+        if let Some(ctx) = enclosing_context(&index, &row.path, row.line) {
+            let badge = gtk::Label::builder()
+                .label(&ctx)
+                .ellipsize(pango::EllipsizeMode::End)
+                .max_width_chars(24)
+                .css_classes(["caption", "dim-label"])
+                .build();
+            content.append(&badge);
+        }
         if row.definition {
             let tag = gtk::Label::builder()
                 .label(match kind {
@@ -319,6 +381,7 @@ fn show(
         list.append(&list_row);
         list_rows.push(list_row);
     }
+    drop(index);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
@@ -340,7 +403,7 @@ fn show(
     view.adopt_popover(&popover);
     if let Some(rect) = editor
         .range_rect(range.clone(), range.start)
-        .map(|r| clamp_rect(r, view.width(), view.height()))
+        .map(|r| crate::editor::clamp_rect_to_view(r, view.width(), view.height()))
     {
         popover.set_pointing_to(Some(&rect));
     }
@@ -394,14 +457,6 @@ fn show(
         list.select_row(Some(row));
         row.grab_focus();
     }
-}
-
-fn clamp_rect(rect: gtk::gdk::Rectangle, width: i32, height: i32) -> gtk::gdk::Rectangle {
-    let x = rect.x().clamp(0, (width - 1).max(0));
-    let y = rect.y().clamp(0, (height - 1).max(0));
-    let w = rect.width().min(width - x).max(1);
-    let h = rect.height().min(height - y).max(1);
-    gtk::gdk::Rectangle::new(x, y, w, h)
 }
 
 /// Closes the list (see [`Closing`]).

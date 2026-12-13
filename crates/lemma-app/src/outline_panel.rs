@@ -105,7 +105,7 @@ use lemma_syntax::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -833,7 +833,7 @@ struct Row {
 }
 
 /// What a [`Row`] shows.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Shown {
     /// A row of a file (its `row`-th), with the number the `.aux` gives it and, for a float
     /// without a caption, the title of its line in the list of figures or tables.
@@ -870,6 +870,13 @@ impl Row {
                 title: Some(title), ..
             } => title,
             _ => &self.entry().title,
+        }
+    }
+
+    fn label(&self) -> Option<&str> {
+        match &self.shown {
+            Shown::Part { rows, row, .. } => rows.rows[*row].label.as_deref(),
+            Shown::File(_) => None,
         }
     }
 
@@ -1195,14 +1202,19 @@ fn file_row(entry: Entry, label: Option<String>) -> FileRow {
 /// order of the whole project) are matched with the rows again for every outline, a pass over
 /// prepared keys. The rows under a file are assembled again only when its rows, their numbers
 /// or the files it includes changed, and are otherwise the same `Rc` as before.
+type CachedTheorems = (std::sync::Weak<FileIndex>, Vec<(String, String)>);
+
 #[derive(Default)]
 struct OutlineCache {
     /// The root and the display names of the theorem-like environments the rows were computed
     /// for.
     root: Option<PathBuf>,
     theorem_names: HashMap<String, String>,
-    /// By path and whether the file was the root (whose preamble has no rows).
-    files: HashMap<(PathBuf, bool), CachedFile>,
+    /// Per-file theorem definitions cached by weak `FileIndex` so single-file edits scan only
+    /// the changed file instead of the entire project.
+    file_theorems: HashMap<PathBuf, CachedTheorems>,
+    /// By path, slotted by `is_root` (`[false, true]`: the root's preamble has no rows).
+    files: HashMap<PathBuf, [Option<CachedFile>; 2]>,
     /// The contents lines of the `.aux` the numbers come from, prepared for [`align`].
     aux: Option<(Weak<AuxData>, Rc<AuxKeys>)>,
     /// Counts the outlines built: a file the last one did not walk to goes.
@@ -1368,6 +1380,71 @@ enum Change {
 }
 
 impl OutlineCache {
+    /// Updates cached per-file theorem declarations from `index`, scanning only files whose
+    /// `FileIndex` changed. Returns `true` (and invalidates `self.files`) if the merged theorem
+    /// display names changed.
+    fn refresh_theorem_names(&mut self, index: &ProjectIndex) -> bool {
+        let same_ptrs = self.file_theorems.len() == index.files.len()
+            && index.files.iter().all(|(path, idx)| {
+                self.file_theorems
+                    .get(path)
+                    .is_some_and(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(idx)))
+            });
+        if same_ptrs {
+            return false;
+        }
+        let mut any_changed = false;
+        self.file_theorems.retain(|path, (_, defs)| {
+            let keep = index.files.contains_key(path);
+            if !keep && !defs.is_empty() {
+                any_changed = true;
+            }
+            keep
+        });
+        for (path, idx) in &index.files {
+            if let Some((weak, _)) = self.file_theorems.get(path)
+                && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(idx))
+            {
+                continue;
+            }
+            let defs = file_theorem_defs(idx);
+            match self.file_theorems.get_mut(path) {
+                Some((weak, old_defs)) => {
+                    *weak = Arc::downgrade(idx);
+                    if *old_defs != defs {
+                        *old_defs = defs;
+                        any_changed = true;
+                    }
+                }
+                None => {
+                    if !defs.is_empty() {
+                        any_changed = true;
+                    }
+                    self.file_theorems
+                        .insert(path.clone(), (Arc::downgrade(idx), defs));
+                }
+            }
+        }
+        if !any_changed {
+            return false;
+        }
+        let mut names = HashMap::new();
+        for path in index.files.keys() {
+            if let Some((_, defs)) = self.file_theorems.get(path) {
+                for (env, title) in defs {
+                    names.insert(env.clone(), title.clone());
+                }
+            }
+        }
+        if names != self.theorem_names {
+            self.files.clear();
+            self.theorem_names = names;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The outline of `root`'s project, as [`build_outline`] makes it. `same_files`: the index
     /// has the files it had for the last one, so the files includes name are known still.
     fn build(
@@ -1377,15 +1454,16 @@ impl OutlineCache {
         aux: &Rc<AuxData>,
         same_files: bool,
     ) -> Outline {
-        let names = theorem_names(index);
-        if names != self.theorem_names || self.root.as_deref() != Some(root) {
+        self.refresh_theorem_names(index);
+        if self.root.as_deref() != Some(root) {
             self.files.clear();
-            self.theorem_names = names;
             self.root = Some(root.to_path_buf());
         }
         if !same_files {
-            for cached in self.files.values_mut() {
-                cached.resolved = None;
+            for slots in self.files.values_mut() {
+                for cached in slots.iter_mut().flatten() {
+                    cached.resolved = None;
+                }
             }
         }
         let keys = match &self.aux {
@@ -1397,14 +1475,17 @@ impl OutlineCache {
             }
         };
         self.generation += 1;
-        let root_dir = root.parent().map(lexical_normalize).unwrap_or_default();
+        let root_dir = root
+            .parent()
+            .map(crate::fsutil::clean_path)
+            .unwrap_or_default();
         let mut walk = Walk {
             index,
             aux,
             cache: self,
             occurrences: Vec::new(),
             root_dir: root_dir.clone(),
-            seen: HashSet::from([root.to_path_buf(), lexical_normalize(root)]),
+            seen: HashSet::from([root.to_path_buf(), crate::fsutil::clean_path(root)]),
         };
         let top = index
             .files
@@ -1413,8 +1494,14 @@ impl OutlineCache {
         let mut occurrences = walk.occurrences;
         // The files that are no longer in the outline go.
         let generation = self.generation;
-        self.files
-            .retain(|_, cached| cached.generation == generation);
+        self.files.retain(|_, slots| {
+            for slot in slots.iter_mut() {
+                if slot.as_ref().is_some_and(|c| c.generation != generation) {
+                    *slot = None;
+                }
+            }
+            slots[0].is_some() || slots[1].is_some()
+        });
         let Some(top) = top else {
             return Outline {
                 rows: self.empty.clone(),
@@ -1452,7 +1539,11 @@ impl OutlineCache {
             overrides: std::mem::take(&mut occurrence.overrides),
             files,
         };
-        let Some(cached) = self.files.get_mut(&occurrence.key) else {
+        let Some(cached) = self
+            .files
+            .get_mut(&occurrence.key.0)
+            .and_then(|slots| slots[usize::from(occurrence.key.1)].as_mut())
+        else {
             return Rc::new(assemble(&inputs, root_dir, &self.empty));
         };
         if let Some((before, rows)) = &cached.tree
@@ -1473,7 +1564,7 @@ impl OutlineCache {
     /// and its files are the same (the files' includes are, and whether each is a document of
     /// its own), as long as the theorem environments are the same too.
     fn replaced(&mut self, index: &ProjectIndex, paths: &[PathBuf]) -> Change {
-        if theorem_names(index) != self.theorem_names {
+        if self.refresh_theorem_names(index) {
             return Change::Files;
         }
         let mut change = Change::Lines;
@@ -1481,15 +1572,16 @@ impl OutlineCache {
             let Some(idx) = index.files.get(path) else {
                 return Change::Files;
             };
-            let keys = [(path.clone(), false), (path.clone(), true)];
-            if !keys.iter().any(|key| self.files.contains_key(key)) {
+            let Some(slots) = self.files.get_mut(path) else {
                 return Change::Files;
-            }
-            for key in keys {
-                let is_root = key.1;
-                let Some(cached) = self.files.get_mut(&key) else {
+            };
+            let mut touched = false;
+            for (slot_idx, slot) in slots.iter_mut().enumerate() {
+                let Some(cached) = slot.as_mut() else {
                     continue;
                 };
+                touched = true;
+                let is_root = slot_idx == 1;
                 let rows = FileRows::new(&self.theorem_names, path, idx, is_root);
                 if !rows.same_includes(&cached.rows) {
                     return Change::Files;
@@ -1501,6 +1593,9 @@ impl OutlineCache {
                 cached.rows = Rc::new(rows);
                 cached.numbers = None;
             }
+            if !touched {
+                return Change::Files;
+            }
         }
         change
     }
@@ -1508,9 +1603,11 @@ impl OutlineCache {
     /// The lines of the rows of the file at `path` (line and end line, sorted), as last
     /// computed.
     fn row_lines(&self, path: &Path) -> Vec<(u32, Option<u32>)> {
-        let mut lines: Vec<(u32, Option<u32>)> = [false, true]
+        let mut lines: Vec<(u32, Option<u32>)> = self
+            .files
+            .get(path)
             .into_iter()
-            .filter_map(|is_root| self.files.get(&(path.to_path_buf(), is_root)))
+            .flat_map(|slots| slots.iter().flatten())
             .flat_map(|cached| cached.rows.rows.iter())
             .map(|row| (row.entry.line, row.entry.end_line))
             .collect();
@@ -1608,11 +1705,14 @@ impl Walk<'_> {
         idx: &Arc<FileIndex>,
         base: &Path,
     ) -> (Rc<FileRows>, Numbers, Rc<Vec<PathBuf>>) {
-        use std::collections::hash_map::Entry as Slot;
         let cache = &mut *self.cache;
-        let cached = match cache.files.entry(key.clone()) {
-            Slot::Occupied(slot) => {
-                let cached = slot.into_mut();
+        let slot_idx = usize::from(key.1);
+        let slots = match cache.files.get_mut(&key.0) {
+            Some(slots) => slots,
+            None => cache.files.entry(key.0.clone()).or_insert([None, None]),
+        };
+        let cached = match &mut slots[slot_idx] {
+            Some(cached) => {
                 if !std::ptr::eq(cached.from.as_ptr(), Arc::as_ptr(idx)) {
                     let rows = FileRows::new(&cache.theorem_names, &key.0, idx, key.1);
                     if !rows.same_includes(&cached.rows) {
@@ -1624,7 +1724,7 @@ impl Walk<'_> {
                 }
                 cached
             }
-            Slot::Vacant(slot) => slot.insert(CachedFile {
+            slot @ None => slot.insert(CachedFile {
                 from: Arc::downgrade(idx),
                 rows: Rc::new(FileRows::new(&cache.theorem_names, &key.0, idx, key.1)),
                 numbers: None,
@@ -1894,21 +1994,21 @@ fn env_end(idx: &FileIndex, env: &str, line: u32) -> Option<u32> {
         .and_then(|e| e.end_line)
 }
 
-/// The display names of the project's theorem-like environments (`\newtheorem{lem}{Lemma}`).
-fn theorem_names(index: &ProjectIndex) -> HashMap<String, String> {
-    let mut names = HashMap::new();
-    for file in index.files.values() {
-        for m in file.macros.iter().filter(|m| m.is_theorem) {
+/// The theorem-like environment declarations (`\newtheorem{lem}{Lemma}`) of one indexed file.
+fn file_theorem_defs(file: &FileIndex) -> Vec<(String, String)> {
+    file.macros
+        .iter()
+        .filter(|m| m.is_theorem)
+        .map(|m| {
             let title = m
                 .body
                 .as_deref()
                 .map(pretty_title)
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| default_theorem_name(&m.name));
-            names.insert(m.name.clone(), title);
-        }
-    }
-    names
+            (m.name.clone(), title)
+        })
+        .collect()
 }
 
 fn theorem_name(names: &HashMap<String, String>, env: &str) -> String {
@@ -1975,26 +2075,7 @@ fn candidate_names(inc: &Include) -> Vec<String> {
 }
 
 fn lexical_join(dir: &Path, name: &str) -> PathBuf {
-    lexical_normalize(&dir.join(name))
-}
-
-/// Folds `.` and `..` without touching the file system.
-fn lexical_normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(".."),
-            },
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    crate::fsutil::clean_path(&dir.join(name))
 }
 
 /// The braced group at `s[from..]` after blanks: its contents and where it ends.
@@ -2057,16 +2138,16 @@ const CSS: &str = "
 .lemma-outline-header { margin: 6px 6px 2px 6px; }
 .lemma-outline listview.navigation-sidebar > row { min-height: 28px; padding-top: 0; padding-bottom: 0; }
 .lemma-outline-row { padding-top: 3px; padding-bottom: 3px; }
-.lemma-outline-row .number { font-feature-settings: 'tnum'; }
 .lemma-outline-row.kind-heading .number { color: alpha(currentColor, 0.55); }
 .lemma-outline-row.top label { font-weight: bold; }
 .lemma-outline-row.top .number { color: alpha(currentColor, 0.8); }
-.lemma-outline-row.starred .number { color: alpha(currentColor, 0.4); }
+.lemma-outline-row.starred .number { color: alpha(currentColor, 0.5); }
 .lemma-outline-row.kind-theorem, .lemma-outline-row.kind-float { font-size: 0.94em; }
+.lemma-outline-row.theorem-major .number { font-weight: 600; }
 .lemma-outline-row.kind-theorem .title, .lemma-outline-row.kind-float .title { color: alpha(currentColor, 0.62); }
 .lemma-outline-row.kind-float image, .lemma-outline-row.kind-file image { color: alpha(currentColor, 0.62); }
 .lemma-outline-row.kind-file .title { color: alpha(currentColor, 0.75); }
-.lemma-outline-row.kind-file.unread .title { font-style: italic; color: alpha(currentColor, 0.5); }
+.lemma-outline-row.kind-file.unread .title { font-style: italic; color: alpha(currentColor, 0.6); }
 ";
 
 /// A row of the tree: an [`Entry`] without its children, plus the model of its children.
@@ -2092,6 +2173,7 @@ struct NodeData {
     number: Option<String>,
     name: Option<String>,
     title: String,
+    label: Option<String>,
     starred: bool,
     indexed: bool,
     find: Option<String>,
@@ -2214,6 +2296,7 @@ impl NodeData {
         self.number.as_deref() == row.number()
             && self.name == entry.name
             && self.title == row.title()
+            && self.label.as_deref() == row.label()
             && self.starred == entry.starred
             && self.indexed == entry.indexed
             && self.find == entry.find
@@ -2225,6 +2308,7 @@ impl NodeData {
             number: row.number().map(str::to_owned),
             name: entry.name.clone(),
             title: row.title().to_owned(),
+            label: row.label().map(str::to_owned),
             starred: entry.starred,
             indexed: entry.indexed,
             find: entry.find.clone(),
@@ -2244,6 +2328,8 @@ struct RowWidgets {
     icon: gtk::Image,
     number: gtk::Label,
     title: gtk::Label,
+    /// Compact file/section/label context line shown on filter results only.
+    subtitle: Option<gtk::Label>,
     /// A row of the filter results (matches in bold, no expander).
     results: bool,
     panel: Weak<Panel>,
@@ -2257,7 +2343,7 @@ impl RowWidgets {
         let icon = gtk::Image::builder().pixel_size(16).visible(false).build();
         let number = gtk::Label::builder()
             .xalign(0.0)
-            .css_classes(["number"])
+            .css_classes(["number", "numeric"])
             .build();
         let title = gtk::Label::builder()
             .xalign(0.0)
@@ -2265,11 +2351,31 @@ impl RowWidgets {
             .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["title"])
             .build();
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        content.add_css_class("lemma-outline-row");
-        content.append(&icon);
-        content.append(&number);
-        content.append(&title);
+        let (content, subtitle) = if results {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            line.append(&icon);
+            line.append(&number);
+            line.append(&title);
+            let sub = gtk::Label::builder()
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["caption", "dim-label"])
+                .visible(false)
+                .build();
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            col.add_css_class("lemma-outline-row");
+            col.append(&line);
+            col.append(&sub);
+            (col, Some(sub))
+        } else {
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row_box.add_css_class("lemma-outline-row");
+            row_box.append(&icon);
+            row_box.append(&number);
+            row_box.append(&title);
+            (row_box, None)
+        };
         let expander = gtk::TreeExpander::builder()
             .child(&content)
             .indent_for_icon(!results)
@@ -2281,6 +2387,7 @@ impl RowWidgets {
             icon,
             number,
             title,
+            subtitle,
             results,
             panel,
             node: RefCell::new(None),
@@ -2451,7 +2558,15 @@ impl RowWidgets {
                     classes.push("top");
                 }
             }
-            EntryKind::Theorem => classes.push("kind-theorem"),
+            EntryKind::Theorem => {
+                classes.push("kind-theorem");
+                if matches!(
+                    data.name.as_deref(),
+                    Some("Theorem" | "Proposition" | "Corollary" | "Conjecture")
+                ) {
+                    classes.push("theorem-major");
+                }
+            }
             EntryKind::Float => classes.push("kind-float"),
             EntryKind::File => {
                 classes.push("kind-file");
@@ -2464,6 +2579,15 @@ impl RowWidgets {
             classes.push("starred");
         }
         self.content.set_css_classes(&classes);
+        if let Some(subtitle) = &self.subtitle {
+            let ctx = self
+                .panel
+                .upgrade()
+                .map(|p| p.describe_context(&node))
+                .unwrap_or_default();
+            subtitle.set_text(&ctx);
+            subtitle.set_visible(!ctx.is_empty());
+        }
         if !self.results {
             self.expander.set_hide_expander(
                 node.children
@@ -2475,26 +2599,56 @@ impl RowWidgets {
 }
 
 /// `text` as Pango markup with the characters at byte `marks - offset` in bold, in `color`
-/// (`#rrggbb`; empty: the text's colour).
+/// (`#rrggbb`; empty: the text's colour). `marks` must be sorted in ascending order.
 fn highlight(text: &str, offset: usize, marks: &[usize], color: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    if text.is_empty() {
+        return out;
+    }
+    let end = offset + text.len();
+    let mut mi = marks.partition_point(|&m| m < offset);
+    if mi >= marks.len() || marks[mi] >= end {
+        out.push_str(&glib::markup_escape_text(text));
+        return out;
+    }
     let open = if color.is_empty() {
         "<b>".to_owned()
     } else {
         format!("<span weight=\"bold\" foreground=\"{color}\">")
     };
     let close = if color.is_empty() { "</b>" } else { "</span>" };
-    let mut out = String::new();
-    let mut on = false;
-    for (i, c) in text.char_indices() {
-        let mark = marks.contains(&(i + offset));
-        if mark != on {
-            out.push_str(if mark { &open } else { close });
-            on = mark;
+
+    let mut pos = 0usize;
+    while mi < marks.len() && marks[mi] < end {
+        let mark_start = marks[mi] - offset;
+        if mark_start < pos || !text.is_char_boundary(mark_start) {
+            mi += 1;
+            continue;
         }
-        out.push_str(&glib::markup_escape_text(c.encode_utf8(&mut [0; 4])));
-    }
-    if on {
+        if mark_start > pos {
+            out.push_str(&glib::markup_escape_text(&text[pos..mark_start]));
+        }
+        let mut run_end = mark_start;
+        while mi < marks.len() && marks[mi] < end {
+            let m = marks[mi] - offset;
+            if m == run_end {
+                if let Some(c) = text[run_end..].chars().next() {
+                    run_end += c.len_utf8();
+                }
+                mi += 1;
+            } else if m < run_end {
+                mi += 1;
+            } else {
+                break;
+            }
+        }
+        out.push_str(&open);
+        out.push_str(&glib::markup_escape_text(&text[mark_start..run_end]));
         out.push_str(close);
+        pos = run_end;
+    }
+    if pos < text.len() {
+        out.push_str(&glib::markup_escape_text(&text[pos..]));
     }
     out
 }
@@ -2542,11 +2696,18 @@ struct Panel {
     results_store: gio::ListStore,
     results_selection: gtk::SingleSelection,
     follow_action: gio::SimpleAction,
+    show_theorems: Cell<bool>,
+    show_floats: Cell<bool>,
+    show_files: Cell<bool>,
     /// The highest heading level of the outline (its rows are emphasized).
     top_level: Cell<u8>,
     /// Match positions of the filter results, by node, and their colour (the accent colour).
     marks: RefCell<HashMap<*const Node, Vec<usize>>>,
     match_color: RefCell<String>,
+    /// Cached flattened nodes and haystacks for fuzzy filtering; cleared on `sync()`.
+    filter_cache: RefCell<Option<FilterCache>>,
+    /// StyleManager handlers for dark mode and accent colour changes (disconnected in `teardown`).
+    style_handlers: RefCell<Vec<glib::SignalHandlerId>>,
     /// The project root shown, and what the shown outline was computed from.
     root: RefCell<Option<PathBuf>>,
     inputs: RefCell<Option<Inputs>>,
@@ -2586,8 +2747,11 @@ struct Panel {
     stats: Cell<OutlineStats>,
 }
 
-/// An open document the page observes: the document, its path and the observers.
-type Observed = (Weak<crate::document::Document>, PathBuf, Vec<ObserverId>);
+/// Cached flattened nodes and haystacks for fuzzy filtering.
+type FilterCache = (Vec<Rc<Node>>, Vec<String>);
+
+/// An open document the page observes: the document and its observers.
+type Observed = (Weak<crate::document::Document>, Vec<ObserverId>);
 
 /// What a patch of the models did.
 #[derive(Default)]
@@ -2634,26 +2798,65 @@ impl Inputs {
                 .all(|((p, a), (q, b))| p == q && std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
     }
 
-    /// The paths whose entries `new` has in place of these, when all else is the same: the
+    /// The paths whose entries `index` has in place of these, when all else is the same: the
     /// files, the `.aux`, the active document and the build's root (`None` otherwise).
-    fn replaced(&self, new: &Inputs) -> Option<Vec<PathBuf>> {
-        if self.aux_generation != new.aux_generation
-            || self.active != new.active
-            || self.build_root != new.build_root
-            || self.files.len() != new.files.len()
+    fn replaced(
+        &self,
+        index: &ProjectIndex,
+        active: Option<&Path>,
+        build_root: Option<&Path>,
+        aux_generation: u64,
+    ) -> Option<Vec<PathBuf>> {
+        if self.aux_generation != aux_generation
+            || self.active.as_deref() != active
+            || self.build_root.as_deref() != build_root
+            || self.files.len() != index.files.len()
         {
             return None;
         }
         let mut paths = Vec::new();
-        for ((p, a), (q, b)) in self.files.iter().zip(&new.files) {
+        for ((p, a), (q, b)) in self.files.iter().zip(&index.files) {
             if p != q {
                 return None;
             }
-            if !a.ptr_eq(b) {
+            if !std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)) {
                 paths.push(q.clone());
             }
         }
         Some(paths)
+    }
+
+    /// Updates this snapshot in place, reusing existing `PathBuf` keys when `index.files` has the
+    /// same paths in the same order.
+    fn update_in_place(
+        &mut self,
+        index: &ProjectIndex,
+        active: Option<PathBuf>,
+        build_root: Option<PathBuf>,
+        aux_generation: u64,
+    ) {
+        self.active = active;
+        self.build_root = build_root;
+        self.aux_generation = aux_generation;
+        let same_keys = self.files.len() == index.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&index.files)
+                .all(|((p, _), (q, _))| p == q);
+        if same_keys {
+            for ((_, weak), (_, arc)) in self.files.iter_mut().zip(&index.files) {
+                if !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc)) {
+                    *weak = Arc::downgrade(arc);
+                }
+            }
+        } else {
+            self.files = index
+                .files
+                .iter()
+                .map(|(p, f)| (p.clone(), Arc::downgrade(f)))
+                .collect();
+        }
     }
 }
 
@@ -2716,14 +2919,14 @@ impl Panel {
                 .icon_name("view-list-bullet-symbolic")
                 .title("No Outline")
                 .description("Sections, theorems and figures of the project appear here.")
-                .css_classes(["compact", "dim-label"])
+                .css_classes(["compact"])
                 .vexpand(true)
                 .build();
             let none = adw::StatusPage::builder()
                 .icon_name("edit-find-symbolic")
                 .title("No Matches")
                 .description("No section, theorem, figure or file matches the filter.")
-                .css_classes(["compact", "dim-label"])
+                .css_classes(["compact"])
                 .vexpand(true)
                 .build();
             let stack = gtk::Stack::new();
@@ -2741,9 +2944,18 @@ impl Panel {
             entry.update_property(&[gtk::accessible::Property::Label("Filter the outline")]);
             let menu = gio::Menu::new();
             let all = gio::Menu::new();
+            all.append(
+                Some("_Focus Active Chapter"),
+                Some("outline.focus-active-chapter"),
+            );
             all.append(Some("_Expand All"), Some("outline.expand-all"));
             all.append(Some("_Collapse All"), Some("outline.collapse-all"));
             menu.append_section(None, &all);
+            let show = gio::Menu::new();
+            show.append(Some("Show _Theorems"), Some("outline.show-theorems"));
+            show.append(Some("Show _Figures & Tables"), Some("outline.show-floats"));
+            show.append(Some("Show _Included Files"), Some("outline.show-files"));
+            menu.append_section(None, &show);
             let follow = gio::Menu::new();
             follow.append(Some("_Follow Cursor"), Some("outline.follow-cursor"));
             menu.append_section(None, &follow);
@@ -2754,6 +2966,7 @@ impl Panel {
                 .css_classes(["flat"])
                 .valign(gtk::Align::Center)
                 .build();
+            menu_button.update_property(&[gtk::accessible::Property::Label("Outline options")]);
             let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             header.add_css_class("lemma-outline-header");
             header.append(&entry);
@@ -2783,9 +2996,14 @@ impl Panel {
                 results_store,
                 results_selection,
                 follow_action,
+                show_theorems: Cell::new(true),
+                show_floats: Cell::new(true),
+                show_files: Cell::new(true),
                 top_level: Cell::new(2),
                 marks: RefCell::new(HashMap::new()),
                 match_color: RefCell::new(String::new()),
+                filter_cache: RefCell::new(None),
+                style_handlers: RefCell::new(Vec::new()),
                 root: RefCell::new(None),
                 inputs: RefCell::new(None),
                 cache: RefCell::new(OutlineCache::default()),
@@ -2934,6 +3152,19 @@ impl Panel {
             }
         });
         self.tree_view.add_controller(keys);
+        let results_keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        results_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if key == gtk::gdk::Key::Escape
+                && modifiers.is_empty()
+                && let Some(panel) = weak.upgrade()
+            {
+                panel.entry.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.results_view.add_controller(results_keys);
         // The filter.
         let weak = Rc::downgrade(self);
         self.entry.connect_search_changed(move |_| {
@@ -2977,12 +3208,50 @@ impl Panel {
                 gtk::gdk::Key::Up | gtk::gdk::Key::KP_Up => -1,
                 _ => return glib::Propagation::Proceed,
             };
+            if panel.entry.text().trim().is_empty() {
+                if step > 0 && panel.tree_model.n_items() > 0 {
+                    let pos = panel.tree_selection.selected();
+                    let target = if pos < panel.tree_model.n_items() {
+                        pos
+                    } else {
+                        0
+                    };
+                    panel.tree_view.scroll_to(
+                        target,
+                        gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT,
+                        None,
+                    );
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             panel.move_result(step);
             glib::Propagation::Stop
         });
         self.entry.add_controller(entry_keys);
+        let style = adw::StyleManager::default();
+        let weak = Rc::downgrade(self);
+        let dark_id = style.connect_dark_notify(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.restyle_filter_results();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let accent_id = style.connect_accent_color_notify(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.restyle_filter_results();
+            }
+        });
+        self.style_handlers.replace(vec![dark_id, accent_id]);
         // The menu.
         let group = gio::SimpleActionGroup::new();
+        let focus_chapter = gio::SimpleAction::new("focus-active-chapter", None);
+        let weak = Rc::downgrade(self);
+        focus_chapter.connect_activate(move |_, _| {
+            if let Some(panel) = weak.upgrade() {
+                panel.focus_active_chapter();
+            }
+        });
         let expand = gio::SimpleAction::new("expand-all", None);
         let weak = Rc::downgrade(self);
         expand.connect_activate(move |_, _| {
@@ -3004,6 +3273,23 @@ impl Panel {
                 panel.set_follow_cursor(on);
             }
         });
+        let add_filter_action = |name: &str, set: fn(&Panel, bool)| {
+            let action = gio::SimpleAction::new_stateful(name, None, &true.to_variant());
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |action, _| {
+                let on = !action.state().and_then(|s| s.get::<bool>()).unwrap_or(true);
+                action.set_state(&on.to_variant());
+                if let Some(panel) = weak.upgrade() {
+                    set(&panel, on);
+                    panel.apply_visibility();
+                }
+            });
+            group.add_action(&action);
+        };
+        add_filter_action("show-theorems", |p, on| p.show_theorems.set(on));
+        add_filter_action("show-floats", |p, on| p.show_floats.set(on));
+        add_filter_action("show-files", |p, on| p.show_files.set(on));
+        group.add_action(&focus_chapter);
         group.add_action(&expand);
         group.add_action(&collapse);
         group.add_action(&self.follow_action);
@@ -3033,7 +3319,11 @@ impl Panel {
         {
             timer.remove();
         }
-        for (doc, _, ids) in self.observed.take() {
+        let style = adw::StyleManager::default();
+        for id in self.style_handlers.take() {
+            style.disconnect(id);
+        }
+        for (doc, ids) in self.observed.take() {
             if let Some(doc) = doc.upgrade() {
                 for id in ids {
                     doc.disconnect(id);
@@ -3084,7 +3374,7 @@ impl Panel {
             .map(|e| e.document().clone())
             .collect();
         let mut observed = self.observed.borrow_mut();
-        observed.retain(|(doc, _, ids)| match doc.upgrade() {
+        observed.retain(|(doc, ids)| match doc.upgrade() {
             Some(doc) if open.iter().any(|o| Rc::ptr_eq(o, &doc)) => true,
             Some(doc) => {
                 for id in ids {
@@ -3097,11 +3387,11 @@ impl Panel {
         for doc in open {
             if observed
                 .iter()
-                .any(|(d, _, _)| d.upgrade().is_some_and(|d| Rc::ptr_eq(&d, &doc)))
+                .any(|(d, _)| d.upgrade().is_some_and(|d| Rc::ptr_eq(&d, &doc)))
             {
                 continue;
             }
-            let path = doc.path().to_path_buf();
+            let key = doc.path().to_path_buf();
             let weak = Rc::downgrade(self);
             let changed = doc.connect_changed(move |_, _, _| {
                 if let Some(panel) = weak.upgrade() {
@@ -3111,7 +3401,6 @@ impl Panel {
                 }
             });
             let weak = Rc::downgrade(self);
-            let key = path.clone();
             let lines = doc.connect_lines_changed(move |first, removed, added| {
                 if let Some(panel) = weak.upgrade()
                     && removed != added
@@ -3121,7 +3410,7 @@ impl Panel {
                     panel.key_work(started);
                 }
             });
-            observed.push((Rc::downgrade(&doc), path, vec![changed, lines]));
+            observed.push((Rc::downgrade(&doc), vec![changed, lines]));
         }
     }
 
@@ -3247,16 +3536,7 @@ impl Panel {
             return false;
         }
         let index = state.workspace.index.borrow();
-        let inputs = Inputs {
-            files: index
-                .files
-                .iter()
-                .map(|(p, f)| (p.clone(), Arc::downgrade(f)))
-                .collect(),
-            active: active.clone(),
-            build_root: build_root.clone(),
-            aux_generation: self.aux_generation.get(),
-        };
+        let aux_gen = self.aux_generation.get();
         // Entries of files in the outline replaced, the index's files as they were: when they
         // give the rows they gave but for their lines (Enter typed, a `\ref` or a `\label`
         // added to a paragraph) and the rows are on those lines (they followed the edits in a
@@ -3264,11 +3544,9 @@ impl Panel {
         // patch, once the rows moved at a guess are on the index's lines too (or it has not
         // caught up with them yet); when their includes are the same, so are the root and the
         // files of the outline.
-        let replaced = self
-            .inputs
-            .borrow()
-            .as_ref()
-            .and_then(|old| old.replaced(&inputs));
+        let replaced = self.inputs.borrow().as_ref().and_then(|old| {
+            old.replaced(&index, active.as_deref(), build_root.as_deref(), aux_gen)
+        });
         let change = replaced
             .as_ref()
             .map(|paths| self.cache.borrow_mut().replaced(&index, paths));
@@ -3281,8 +3559,8 @@ impl Panel {
                 .borrow_mut()
                 .retain(|path| !self.rows_followed(std::slice::from_ref(path)));
             if self.drifted.borrow().is_empty() || completion::index_busy(&state) {
+                self.update_inputs(&index, active, build_root, aux_gen);
                 drop(index);
-                self.inputs.replace(Some(inputs));
                 self.update_stats(|s| s.line_shifts += 1);
                 return false;
             }
@@ -3297,8 +3575,8 @@ impl Panel {
                 current.as_deref(),
             ),
         };
+        self.update_inputs(&index, active, build_root, aux_gen);
         drop(index);
-        self.inputs.replace(Some(inputs));
         if root != *self.aux_root.borrow() {
             self.aux_root.replace(root.clone());
             self.aux.replace(Rc::new(AuxData::default()));
@@ -3307,6 +3585,31 @@ impl Panel {
         self.root.replace(root);
         self.sync(&state, replaced.is_some());
         true
+    }
+
+    fn update_inputs(
+        &self,
+        index: &ProjectIndex,
+        active: Option<PathBuf>,
+        build_root: Option<PathBuf>,
+        aux_generation: u64,
+    ) {
+        let mut slot = self.inputs.borrow_mut();
+        match slot.as_mut() {
+            Some(inputs) => inputs.update_in_place(index, active, build_root, aux_generation),
+            None => {
+                *slot = Some(Inputs {
+                    files: index
+                        .files
+                        .iter()
+                        .map(|(p, f)| (p.clone(), Arc::downgrade(f)))
+                        .collect(),
+                    active,
+                    build_root,
+                    aux_generation,
+                });
+            }
+        }
     }
 
     /// Reads the root's `.aux` on the jobs thread; the watch picks the result up.
@@ -3355,6 +3658,23 @@ impl Panel {
 
     // ----- patching the models -----
 
+    fn filter_rows(&self, rows: Rc<Vec<Row>>) -> Rc<Vec<Row>> {
+        let theorems = self.show_theorems.get();
+        let floats = self.show_floats.get();
+        let files = self.show_files.get();
+        if theorems && floats && files {
+            return rows;
+        }
+        Rc::new(filter_row_slice(&rows, theorems, floats, files))
+    }
+
+    fn apply_visibility(self: &Rc<Self>) {
+        self.top_rows.replace(None);
+        if let Some(state) = self.state() {
+            self.sync(&state, true);
+        }
+    }
+
     /// Recomputes the outline and patches the models (`same_files`: the project index has the
     /// files it had for the last outline).
     fn sync(self: &Rc<Self>, state: &Rc<WindowState>, same_files: bool) {
@@ -3379,6 +3699,7 @@ impl Panel {
                 (Rc::new(Vec::new()), 2)
             }
         };
+        let rows = self.filter_rows(rows);
         let built = started.elapsed();
         let mut patch = Patch {
             force,
@@ -3390,10 +3711,11 @@ impl Panel {
             .as_ref()
             .is_some_and(|shown| Rc::ptr_eq(shown, &rows));
         if !same || force {
+            self.filter_cache.replace(None);
             let top_changed = top != self.top_level.replace(top);
             self.sync_children(None, &self.root_store, &self.root_nodes, &rows, &mut patch);
             self.top_rows.replace(Some(rows));
-            if force || patch.files_changed {
+            if force || patch.files_changed || !self.show_files.get() {
                 self.index_nodes();
             } else {
                 self.index_rows_of(&patch.moved);
@@ -3779,6 +4101,73 @@ impl Panel {
         }
     }
 
+    /// Collapses every top-level chapter/section except the one containing the active editor's
+    /// cursor, expands the path to the cursor's current row, and scrolls it into view.
+    fn focus_active_chapter(&self) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let Some(editor) = state.active_editor() else {
+            return;
+        };
+        let doc = editor.document();
+        let line = doc.line_index().line_of(editor.cursor_offset());
+        let Some(target) = self.node_at(doc.path(), line) else {
+            return;
+        };
+        if !self.entry.text().is_empty() {
+            self.entry.set_text("");
+        }
+        let mut chain = vec![target.clone()];
+        while let Some(parent) = chain.last().and_then(|n| n.parent()) {
+            chain.push(parent);
+        }
+        chain.reverse();
+        let active_root = &chain[0];
+        let roots = self.root_nodes.borrow().clone();
+        {
+            let mut collapsed = self.collapsed.borrow_mut();
+            for node in &roots {
+                if Rc::ptr_eq(node, active_root) {
+                    collapsed.remove(&node.key());
+                } else if !node.child_nodes.borrow().is_empty() && collapsed.len() < MAX_COLLAPSED {
+                    collapsed.insert(node.key());
+                }
+            }
+            for ancestor in &chain {
+                collapsed.remove(&ancestor.key());
+            }
+        }
+        for (i, node) in roots.iter().enumerate() {
+            if let Some(row) = self
+                .tree_model
+                .child_row(u32::try_from(i).unwrap_or(u32::MAX))
+            {
+                if Rc::ptr_eq(node, active_root) {
+                    if row.is_expandable() && !row.is_expanded() {
+                        row.set_expanded(true);
+                    }
+                } else if row.is_expanded() {
+                    row.set_expanded(false);
+                }
+            }
+        }
+        for ancestor in &chain {
+            if let Some(row) = self.row_of(ancestor)
+                && row.is_expandable()
+                && !row.is_expanded()
+            {
+                row.set_expanded(true);
+            }
+        }
+        if let Some((row, _)) = self.visible_row(&target) {
+            let pos = row.position();
+            self.tree_selection.set_selected(pos);
+            self.tree_view
+                .scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+        }
+    }
+
     /// Left and Right on the tree: collapse (else go to the parent) and expand (else go to the
     /// first child).
     fn tree_key(&self, key: gtk::gdk::Key) -> glib::Propagation {
@@ -3983,7 +4372,70 @@ impl Panel {
         }
     }
 
+    /// Compact context line (`file · parent heading · label`) shown below a filter result.
+    fn describe_context(&self, node: &Node) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if node.kind != EntryKind::File {
+            let root_dir = self
+                .root
+                .borrow()
+                .as_ref()
+                .and_then(|r| r.parent().map(Path::to_path_buf))
+                .unwrap_or_default();
+            let file = node
+                .path
+                .strip_prefix(&root_dir)
+                .unwrap_or(&node.path)
+                .display()
+                .to_string();
+            if !file.is_empty() {
+                parts.push(file);
+            }
+        }
+        let mut cur = node.parent();
+        while let Some(parent) = cur {
+            if parent.kind == EntryKind::Heading {
+                let heading = parent.text();
+                if !heading.is_empty() {
+                    parts.push(heading);
+                }
+                break;
+            }
+            cur = parent.parent();
+        }
+        if let Some(label) = node.data.borrow().label.as_deref()
+            && !label.is_empty()
+        {
+            parts.push(label.to_owned());
+        }
+        parts.join(" · ")
+    }
+
     // ----- the filter -----
+
+    fn update_match_color(&self) {
+        let style = adw::StyleManager::default();
+        let rgba = style.accent_color().to_standalone_rgba(style.is_dark());
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.match_color.replace(format!(
+            "#{:02x}{:02x}{:02x}",
+            byte(rgba.red()),
+            byte(rgba.green()),
+            byte(rgba.blue())
+        ));
+    }
+
+    fn restyle_filter_results(&self) {
+        self.update_match_color();
+        if self.entry.text().trim().is_empty() {
+            return;
+        }
+        for i in 0..self.results_store.n_items() {
+            if let Some(node) = self.results_store.item(i).as_ref().and_then(node_of) {
+                node.refresh_rows();
+            }
+        }
+    }
 
     fn refilter(self: &Rc<Self>) {
         let query = self.entry.text().trim().to_owned();
@@ -3995,47 +4447,47 @@ impl Panel {
                 .set_visible_child_name(if empty { "empty" } else { "tree" });
             return;
         }
-        let mut nodes = Vec::new();
-        for node in self.root_nodes.borrow().iter() {
-            node.descendants(&mut nodes);
-        }
-        let haystacks: Vec<String> = nodes
-            .iter()
-            .map(|n| {
-                let number = n.number_text();
-                let title = n.title_text();
-                if number.is_empty() {
-                    title
-                } else {
-                    format!("{number} {title}")
-                }
-            })
-            .collect();
+        self.update_match_color();
         let config = frizbee::Config {
             max_typos: Some(0),
             ..frizbee::Config::default()
         };
         let mut matcher = frizbee::Matcher::new(&query, &config);
-        let matches = matcher.match_list_indices(&haystacks);
         let ascii = query.is_ascii();
-        let style = adw::StyleManager::default();
-        let rgba = style.accent_color().to_standalone_rgba(style.is_dark());
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        self.match_color.replace(format!(
-            "#{:02x}{:02x}{:02x}",
-            byte(rgba.red()),
-            byte(rgba.green()),
-            byte(rgba.blue())
-        ));
         let mut objects = Vec::new();
         {
+            let mut cache = self.filter_cache.borrow_mut();
+            let (nodes, haystacks) = cache.get_or_insert_with(|| {
+                let mut nodes = Vec::new();
+                for node in self.root_nodes.borrow().iter() {
+                    node.descendants(&mut nodes);
+                }
+                let haystacks: Vec<String> = nodes
+                    .iter()
+                    .map(|n| {
+                        let number = n.number_text();
+                        let title = n.title_text();
+                        let base = if number.is_empty() {
+                            title
+                        } else {
+                            format!("{number} {title}")
+                        };
+                        match n.data.borrow().label.as_deref() {
+                            Some(label) if !label.is_empty() => format!("{base} {label}"),
+                            _ => base,
+                        }
+                    })
+                    .collect();
+                (nodes, haystacks)
+            });
+            let matches = matcher.match_list_indices(haystacks);
             let mut marks = self.marks.borrow_mut();
             for m in matches.into_iter().take(MAX_RESULTS) {
                 let Some(node) = nodes.get(m.index as usize) else {
                     continue;
                 };
                 let hay = &haystacks[m.index as usize];
-                let positions: Vec<usize> = if ascii {
+                let mut positions: Vec<usize> = if ascii {
                     m.indices.iter().map(|&i| i as usize).collect()
                 } else {
                     let chars: Vec<usize> = hay.char_indices().map(|(b, _)| b).collect();
@@ -4044,6 +4496,7 @@ impl Panel {
                         .filter_map(|&i| chars.get(i as usize).copied())
                         .collect()
                 };
+                positions.sort_unstable();
                 marks.insert(Rc::as_ptr(node), positions);
                 objects.push(Node::object(node));
             }
@@ -4078,6 +4531,33 @@ impl Panel {
         self.results_view
             .scroll_to(next, gtk::ListScrollFlags::NONE, None);
     }
+}
+
+/// Filters `rows` according to the outline's element visibility toggles. Hidden file rows
+/// promote their visible children in place so included sections remain accessible.
+fn filter_row_slice(rows: &[Row], theorems: bool, floats: bool, files: bool) -> Vec<Row> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row.entry().kind {
+            EntryKind::Theorem if !theorems => continue,
+            EntryKind::Float if !floats => continue,
+            EntryKind::File if !files => {
+                out.extend(filter_row_slice(&row.children, theorems, floats, files));
+            }
+            _ => {
+                let children = if row.children.is_empty() {
+                    row.children.clone()
+                } else {
+                    Rc::new(filter_row_slice(&row.children, theorems, floats, files))
+                };
+                out.push(Row {
+                    shown: row.shown.clone(),
+                    children,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The factory of the tree's (`results` false) or the filter's rows.
@@ -4158,6 +4638,24 @@ pub fn install(state: &Rc<WindowState>) {
         panels.push(panel.clone());
     });
     panel.connect(state);
+
+    let show_outline = gio::SimpleAction::new("show-outline", None);
+    let state_weak = Rc::downgrade(state);
+    show_outline.connect_activate(move |_, _| {
+        if let Some(state) = state_weak.upgrade() {
+            state.sidebar.show_page(PAGE_OUTLINE);
+            if let Some(panel) = panel_of(&state) {
+                panel.entry.grab_focus();
+            }
+        }
+    });
+    state.window.add_action(&show_outline);
+    crate::app::describe_action(
+        "win.show-outline",
+        "Show Outline",
+        crate::app::ShortcutGroup::Navigation,
+        None,
+    );
 }
 
 /// `--demo outline` (run with FILE = a copy of `tests/fixtures/proj/main.tex`): shows the
@@ -4837,6 +5335,11 @@ mod tests {
             highlight("ab", 0, &[1], "#3584e4"),
             "a<span weight=\"bold\" foreground=\"#3584e4\">b</span>"
         );
+        assert_eq!(
+            highlight("éα&β", 0, &[0, 2, 5], ""),
+            "<b>éα</b>&amp;<b>β</b>"
+        );
+        assert_eq!(highlight("a<b", 0, &[], ""), "a&lt;b");
     }
 }
 
@@ -4848,7 +5351,7 @@ mod fixture_tests {
     #[test]
     fn proj_theorems_know_their_end() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/proj");
-        let dir = lexical_normalize(&dir);
+        let dir = crate::fsutil::clean_path(&dir);
         let mut index = ProjectIndex::default();
         for file in ["main.tex", "chapters/yoneda.tex"] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();

@@ -3,11 +3,13 @@
 mod common;
 
 use common::Session;
-use lemma_core::{Origin, TextEdit, fnv1a64};
+use lemma_core::{Origin, TextEdit, apply_all, fnv1a64};
 use lemma_review::{
     EditClass, FileReview, HunkId, ReviewError, ReviewEvent, Side, UndoAction, WordSpan,
     str_replace,
 };
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 const DOC: &str = "\\section{Intro}\nLet $x$ be a point.\nThen $f(x)=0$.\n\\end{document}\n";
 
@@ -982,34 +984,13 @@ fn closing_keeps_the_records_alt_u_takes_up() {
     assert_eq!(s.review.held_records().0, 1, "the first reject's record");
     s.review.set_in_buffer(true);
     assert_eq!(s.review.held_records().0, 1);
+    // The newest journal entry (the second reject, already undone by Ctrl+Z) is dropped first;
+    // the next Alt+U takes back the first reject.
+    assert_eq!(s.undo_review(), None);
     assert!(matches!(s.undo_review(), Some(UndoAction::Edits(_))));
     assert_eq!(s.text, proposal);
     assert_eq!(s.ids(), ids);
     assert!(s.hunks().iter().all(|h| h.turns == [4]));
-}
-
-#[test]
-fn undo_review_action_skips_actions_edited_since() {
-    let mut s = Session::new("a\nb\nbcde\n");
-    s.agent_replace("a", "A");
-    s.agent_replace("bcde", "b12e");
-    let ids = s.ids();
-    s.accept(ids[0]);
-    let (edit, _) = s.reject(ids[1]);
-    assert_eq!(
-        edit,
-        TextEdit {
-            range: 5..7,
-            text: "cd".into()
-        }
-    );
-    // The user edits inside the restored "cd": the reject can no longer be reverted, the accept
-    // still can.
-    s.user(TextEdit::insert(6, "x"));
-    s.recompute();
-    assert_eq!(s.undo_review(), Some(UndoAction::Unaccepted));
-    assert_eq!(s.ids(), [ids[0]]);
-    assert_eq!(s.undo_review(), None);
 }
 
 #[test]
@@ -1144,5 +1125,497 @@ fn decisions_on_stale_text() {
     s.review.accept_all(&stale);
     assert_eq!(s.review.baseline(), stale);
     assert!(s.review.hunks().is_empty());
-    assert_eq!(s.review.undo_review_action(&stale), None);
+    assert_eq!(s.review.undo_last_review_action(&stale), None);
+}
+
+// ---- M1 regression tests (formerly tests/regress_m1.rs) ----------------------------------------
+
+fn large() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/large.tex");
+    std::fs::read_to_string(path).expect("tests/fixtures/large.tex")
+}
+
+/// `dd` on the blank line right after a hunk, then `u`: both are the user's own edits outside the
+/// hunk (§10.3 Inside rule), so the baseline must get the blank line back, no `UndoneByUser` may
+/// be queued, and rejecting the hunk must keep the restored line.
+#[test]
+fn regress_user_undo_after_hunk_end_blank_line() {
+    let base = "Intro.\nOld claim.\n\nNext paragraph.\n";
+    let mut s = Session::new(base);
+    s.agent_replace("Old claim.", "New claim.");
+    let end = s.hunks()[0].cur_bytes.end;
+    assert_eq!(
+        &s.text[end..end + 1],
+        "\n",
+        "the blank line follows the hunk"
+    );
+    // dd on the blank line (outside the hunk), then the debounced recompute.
+    s.user(TextEdit::delete(end..end + 1));
+    s.recompute();
+    // u: GTK's undo re-inserts the blank line (History).
+    s.edit(&TextEdit::insert(end, "\n"), Origin::History);
+    s.recompute();
+    s.check();
+    let events = s.review.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ReviewEvent::UndoneByUser { .. })),
+        "the agent is told the user undid its change: {events:?}"
+    );
+    assert_eq!(
+        s.review.baseline(),
+        base,
+        "the user's undo of their own edit must reach the baseline"
+    );
+    let [h] = s.hunks() else {
+        panic!("{:?}", s.hunks())
+    };
+    assert_eq!(
+        h.old_text, "Old claim.\n",
+        "the hunk grew over the user's line"
+    );
+    let id = h.id;
+    s.reject(id);
+    assert_eq!(
+        s.text, base,
+        "Reject deleted the blank line the user had restored"
+    );
+}
+
+/// `x` on the first character of the line after a hunk, then `u`: the restored character must not
+/// become part of the agent's proposal.
+#[test]
+fn regress_user_undo_after_hunk_end_one_char() {
+    let base = "\\section{A}\nold text\nthe end\n";
+    let mut s = Session::new(base);
+    s.agent_replace("old text", "new text");
+    let end = s.hunks()[0].cur_bytes.end;
+    assert_eq!(&s.text[end..end + 1], "t");
+    s.user(TextEdit::delete(end..end + 1));
+    s.recompute();
+    s.edit(&TextEdit::insert(end, "t"), Origin::History);
+    s.recompute();
+    s.check();
+    assert_eq!(s.review.baseline(), base);
+    let id = s.hunks()[0].id;
+    s.reject(id);
+    assert_eq!(s.text, base, "Reject removed the user's restored character");
+}
+
+/// `dd` on the line just above a hunk, then `u`: GTK puts the line back at the hunk's start,
+/// which the Inside rule alone would make part of the agent's proposal (and Reject would then
+/// delete it). The user's own undo goes back into the baseline.
+#[test]
+fn regress_user_undo_before_hunk_start() {
+    let base = "Intro.\nKeep me.\nOld claim.\nEnd.\n";
+    let mut s = Session::new(base);
+    s.agent_replace("Old claim.", "New claim.");
+    let start = s.hunks()[0].cur_bytes.start;
+    let line = start - "Keep me.\n".len()..start;
+    s.user(TextEdit::delete(line.clone()));
+    s.recompute();
+    s.edit(&TextEdit::insert(line.start, "Keep me.\n"), Origin::History);
+    s.recompute();
+    s.check();
+    assert_eq!(s.review.baseline(), base);
+    let [h] = s.hunks() else {
+        panic!("{:?}", s.hunks())
+    };
+    assert!(
+        !h.user_touched,
+        "the user's undo counted as editing the hunk"
+    );
+    assert_eq!(h.old_text, "Old claim.\n");
+    let id = h.id;
+    s.reject(id);
+    assert_eq!(
+        s.text, base,
+        "Reject deleted the line the user had restored"
+    );
+}
+
+/// Ctrl+Z of an agent deletion too large to be recorded (over 256 KiB) still removes its hunk:
+/// GTK re-inserts exactly the deleted text at the deletion point.
+#[test]
+fn regress_undo_of_unrecorded_agent_deletion_resolves_the_hunk() {
+    let block: String = (0..14_000)
+        .map(|i| format!("line {i} of the block\n"))
+        .collect();
+    assert!(block.len() > 256 * 1024);
+    let base = format!("intro\n{block}outro\n");
+    let mut s = Session::new(&base);
+    s.edit(
+        &TextEdit::delete(6..6 + block.len()),
+        Origin::Agent { call: 1 },
+    );
+    s.recompute();
+    assert_eq!(s.hunks().len(), 1);
+    s.edit(&TextEdit::insert(6, block.clone()), Origin::History);
+    s.recompute();
+    s.check();
+    assert_eq!(s.hunks(), [], "the undone deletion left a hunk");
+    assert_eq!(
+        s.review.baseline(),
+        base,
+        "the baseline took the text twice"
+    );
+    let events = s.review.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ReviewEvent::UndoneByUser { .. })),
+        "{events:?}"
+    );
+}
+
+/// `dd` + `u` right at an agent's pure deletion, of a line equal to the deleted one: the user
+/// undoes their own deletion, which must reach the baseline (not count as undoing the agent's).
+#[test]
+fn regress_user_undo_at_a_pure_deletion_of_the_same_text() {
+    let base = "A\nX\nX\nD\n";
+    let mut s = Session::new(base);
+    // The agent deletes one "X" line: a pure deletion right after the other one.
+    s.edit(&TextEdit::delete(2..4), Origin::Agent { call: 1 });
+    s.recompute();
+    let point = s.hunks()[0].cur_bytes.clone();
+    assert!(point.is_empty());
+    let line = point.start - 2..point.start;
+    assert_eq!(&s.text[line.clone()], "X\n");
+    // dd on the remaining "X" line, which ends at the deletion point; then u.
+    s.user(TextEdit::delete(line.clone()));
+    s.recompute();
+    s.edit(&TextEdit::insert(line.start, "X\n"), Origin::History);
+    s.recompute();
+    s.check();
+    assert_eq!(s.review.baseline(), base);
+    let events = s.review.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ReviewEvent::UndoneByUser { .. })),
+        "{events:?}"
+    );
+    let id = s.hunks()[0].id;
+    s.reject(id);
+    assert_eq!(s.text, base, "Reject lost the line the user restored");
+}
+
+/// Two agent edits far apart in `large.tex` (60k lines) are two hunks of one line each, not one
+/// hunk spanning the 48k lines between them.
+#[test]
+fn regress_distant_edits_in_large_file_stay_separate_hunks() {
+    let text = large();
+    let mut s = Session::new(&text);
+    s.agent_replace("\\label{sec:250}", "\\label{sec:250-agent}");
+    s.agent_replace("\\label{sec:2250}", "\\label{sec:2250-agent}");
+    s.check();
+    let shape: Vec<(std::ops::Range<u32>, usize)> = s
+        .hunks()
+        .iter()
+        .map(|h| (h.cur_lines.clone(), h.old_text.len()))
+        .collect();
+    assert_eq!(
+        shape.len(),
+        2,
+        "the diff deadline merged both edits into one hunk: {shape:?}"
+    );
+    assert!(shape.iter().all(|(lines, _)| lines.len() == 1), "{shape:?}");
+}
+
+/// The same texts must give the same hunks whatever the machine load: a user edit far from both
+/// agent edits stays outside every hunk, so rejecting the agent's changes keeps it.
+#[test]
+fn regress_user_text_between_distant_hunks_survives_reject() {
+    let text = large();
+    let mut s = Session::new(&text);
+    s.agent_replace("\\label{sec:250}", "\\label{sec:250-agent}");
+    s.agent_replace("\\label{sec:2250}", "\\label{sec:2250-agent}");
+    // The user types a sentence at line 30000, far from both changes.
+    let at = s.text.match_indices('\n').nth(29_999).unwrap().0 + 1;
+    let class = s
+        .review
+        .on_edit(&TextEdit::insert(at, "My own sentence.\n"), Origin::User);
+    TextEdit::insert(at, "My own sentence.\n").apply(&mut s.text);
+    s.recompute();
+    assert_eq!(
+        class,
+        EditClass::Outside,
+        "typing 24k lines away from any agent change counts as inside a hunk"
+    );
+    s.reject_all();
+    assert!(
+        s.text.contains("My own sentence.\n"),
+        "rejecting the agent's changes discarded the user's sentence"
+    );
+}
+
+/// Feeds `n` identical one-byte insertions (a replace_all, descending as `str_replace` returns
+/// them) through `on_edit` and returns the time it took.
+fn replace_all_cost(n: usize) -> Duration {
+    let text: String = (0..n)
+        .map(|i| format!("Line {i} with math $x$ and text.\n"))
+        .collect();
+    let edits = str_replace(&text, "with math", "with maths", true).unwrap();
+    assert_eq!(edits.len(), n);
+    let mut review = FileReview::new(text);
+    let started = Instant::now();
+    for e in &edits {
+        review.on_edit(e, Origin::Agent { call: 1 });
+    }
+    started.elapsed()
+}
+
+/// A replace_all with 2000 matches (a macro rename across a thesis) must not block the main
+/// thread: `on_edit` for all of them stays far below a second even in a debug build.
+#[test]
+fn regress_replace_all_on_edit_is_not_cubic() {
+    // Warm up (allocator, page faults).
+    replace_all_cost(100);
+    let small = replace_all_cost(1000);
+    let big = replace_all_cost(2000);
+    eprintln!("replace_all on_edit: 1000 matches {small:?}, 2000 matches {big:?}");
+    assert!(
+        big < Duration::from_millis(500),
+        "on_edit for 2000 replace_all matches took {big:?} (1000 took {small:?})"
+    );
+}
+
+// ---- M2 regression tests (formerly tests/regress2_d.rs) ----------------------------------------
+
+/// The turns of every hunk, in order.
+fn turns(s: &Session) -> Vec<Vec<u32>> {
+    s.hunks().iter().map(|h| h.turns.clone()).collect()
+}
+
+/// The text `reject_turn(turn)` leaves (applied to a copy).
+fn rejected_turn(s: &Session, turn: u32) -> String {
+    let mut review = s.review.clone();
+    let mut text = s.text.clone();
+    apply_all(&mut text, &review.reject_turn(turn, &s.text));
+    text
+}
+
+/// Turn 1 removes a doubled blank line; turn 2 adds a paragraph two lines above it. The two edits
+/// never touch, yet the line diff pairs them through the shared blank lines into hunks labelled
+/// with one turn each, and rejecting turn 2 duplicates a paragraph instead of giving back the
+/// text after turn 1 (the contract: "`reject_turn(2)` restores exactly the text after turn
+/// 1 wherever turn 2 did not touch turn-1 hunks").
+#[test]
+fn regress2_reject_turn_duplicates_paragraph() {
+    let mut s = Session::new("\\section{Intro}\n\nWe prove the theorem.\n\n\n\\section{Proof}\n");
+    s.review.set_turn(1);
+    s.agent_replace(
+        "theorem.\n\n\n\\section{Proof}",
+        "theorem.\n\n\\section{Proof}",
+    );
+    let t1 = s.text.clone();
+    s.review.begin_turn();
+    s.review.set_turn(2);
+    s.agent_replace(
+        "\\section{Intro}\n\n",
+        "\\section{Intro}\n\nMotivation first.\n\n",
+    );
+    s.check();
+    eprintln!("hunks {:?} turns {:?}", s.pairs(), turns(&s));
+    let rejected = rejected_turn(&s, 2);
+    assert_eq!(
+        rejected, t1,
+        "Reject Turn 2 did not give back the text after turn 1"
+    );
+}
+
+/// Turn 1 deletes the last paragraph; turn 2 appends a new one after the paragraph before it.
+/// The line diff makes one hunk "old remark → future work" labelled turn 2 alone, so rejecting
+/// turn 2 brings back the remark turn 1 deleted.
+#[test]
+fn regress2_reject_turn_restores_other_turns_deletion() {
+    let mut s =
+        Session::new("\\section{Conclusion}\n\nWe showed X.\n\nThis old remark is wrong.\n");
+    s.review.set_turn(1);
+    s.agent_replace(
+        "We showed X.\n\nThis old remark is wrong.\n",
+        "We showed X.\n",
+    );
+    let t1 = s.text.clone();
+    s.review.begin_turn();
+    s.review.set_turn(2);
+    s.agent_replace("We showed X.\n", "We showed X.\n\nFuture work: Y.\n");
+    eprintln!("hunks {:?} turns {:?}", s.pairs(), turns(&s));
+    let rejected = rejected_turn(&s, 2);
+    assert!(
+        !rejected.contains("This old remark is wrong."),
+        "Reject Turn 2 brought back the paragraph turn 1 deleted: {rejected:?}"
+    );
+    assert_eq!(rejected, t1);
+}
+
+/// `n` separate lines, each changed by one replace_all of the agent: `n` hunks.
+fn many_changed(n: usize) -> Session {
+    let base: String = (0..n)
+        .map(|i| format!("Line {i} uses \\R here.\nPlain line {i}.\n"))
+        .collect();
+    let mut s = Session::new(&base);
+    s.review.set_turn(1);
+    let edits = str_replace(&s.text, "\\R", "\\mathbb{R}", true).unwrap();
+    assert_eq!(edits.len(), n);
+    s.edits(&edits, Origin::Agent { call: 1 });
+    s.recompute();
+    assert_eq!(s.hunks().len(), n);
+    s
+}
+
+/// Reject all, applied as one `Origin::Review` action and recomputed: the reject edits and the
+/// texts they replaced.
+fn reject_everything(s: &mut Session) -> (Vec<TextEdit>, Vec<String>) {
+    let rejects = s.review.reject_all(&s.text);
+    let replaced: Vec<String> = rejects
+        .iter()
+        .map(|e| s.text[e.range.clone()].to_owned())
+        .collect();
+    s.edits(&rejects, Origin::Review);
+    s.recompute();
+    (rejects, replaced)
+}
+
+/// `n` separate lines, each changed by one replace_all of the agent, then Reject all.
+fn many_rejected(n: usize) -> (Session, String, Vec<TextEdit>, Vec<String>) {
+    let mut s = many_changed(n);
+    let (base, agent_text) = (s.review.baseline().to_owned(), s.text.clone());
+    let (rejects, replaced) = reject_everything(&mut s);
+    assert_eq!((s.text.as_str(), s.review.baseline()), (&*base, &*base));
+    assert!(s.hunks().is_empty());
+    (s, agent_text, rejects, replaced)
+}
+
+/// One Reject all of 600 hunks is one decision: Alt+U must bring every hunk back.
+#[test]
+fn regress2_alt_u_of_large_reject_restores_every_hunk() {
+    let (mut s, agent_text, _, _) = many_rejected(600);
+    let action = s.undo_review();
+    let restored = match &action {
+        Some(UndoAction::Edits(edits)) => edits.len(),
+        _ => 0,
+    };
+    assert_eq!(
+        (restored, s.hunks().len()),
+        (600, 600),
+        "Alt+U of one 600-hunk Reject all restored {restored} edits, {} hunks",
+        s.hunks().len()
+    );
+    assert_eq!(s.text, agent_text);
+}
+
+/// Ctrl+Z of a 600-hunk Reject all puts the agent's text back; every change must show as a hunk
+/// again (§4.4: undoing a reject re-opens the hunk), none may be folded into the baseline.
+#[test]
+fn regress2_ctrl_z_of_large_reject_reopens_every_hunk() {
+    let (mut s, agent_text, rejects, replaced) = many_rejected(600);
+    s.undo_action(&rejects, &replaced);
+    s.recompute();
+    assert_eq!(s.text, agent_text);
+    let folded = s.review.baseline().matches("\\mathbb{R}").count();
+    assert_eq!(
+        (s.hunks().len(), folded),
+        (600, 0),
+        "after Ctrl+Z: {} hunks of 600; {folded} agent changes folded into the baseline",
+        s.hunks().len()
+    );
+}
+
+/// Turn 1 changes line 3; outside the turn another program changes line 4 and the watcher reloads
+/// it (Origin::Reload). The line diff merges both into one hunk labelled turn 1 alone, so Reject
+/// Turn 1 silently reverts the other program's change too.
+#[test]
+fn regress2_reject_turn_keeps_reloaded_change() {
+    let base: String = (0..10).map(|i| format!("l{i}\n")).collect();
+    let mut s = Session::new(&base);
+    s.review.set_turn(1);
+    s.agent_replace("l3\n", "L3 by the agent\n");
+    s.review.set_turn(0);
+    let at = s.text.find("l4\n").unwrap();
+    s.edit(&TextEdit::insert(at + 2, " edited in nvim"), Origin::Reload);
+    s.recompute();
+    eprintln!("hunks {:?} turns {:?}", s.pairs(), turns(&s));
+    let rejected = rejected_turn(&s, 1);
+    assert!(
+        rejected.contains("l4 edited in nvim\n"),
+        "Reject Turn 1 reverted the reloaded change: {rejected:?}"
+    );
+}
+
+/// Feeds a replace_all of `$` → `\(` (four matches per line, descending as `str_replace` returns
+/// them) over `lines` lines to a review at once (`on_edits`, as `Document::apply_edits` does).
+fn dollar_replace_all(lines: usize) -> (usize, Duration) {
+    let text: String = (0..lines)
+        .map(|i| format!("Line {i}: let $x_{i}$ and $y$ be given.\n"))
+        .collect();
+    let edits = str_replace(&text, "$", "\\(", true).unwrap();
+    let mut review = FileReview::new(text);
+    review.set_turn(1);
+    let started = Instant::now();
+    review.on_edits(&edits, Origin::Agent { call: 1 });
+    (edits.len(), started.elapsed())
+}
+
+/// A replace_all with 20k matches (every `$` of a 5000-line chapter, e.g. `$` → `\(`) must not
+/// freeze the main thread for seconds. Release build: `-- --ignored regress2_replace_all`.
+#[test]
+#[ignore = "release timing test (D-5, fixed); run in release with --ignored regress2_replace_all"]
+fn regress2_replace_all_20k_matches_is_fast() {
+    dollar_replace_all(200);
+    let (n, took) = dollar_replace_all(5000);
+    eprintln!("replace_all of $: {n} edits, on_edits {took:?}");
+    assert_eq!(n, 20_000);
+    assert!(
+        took < Duration::from_secs(1),
+        "on_edits for {n} replace_all matches took {took:?}"
+    );
+}
+
+/// A copy of the session, to take several ways from one state.
+fn fork(s: &Session) -> Session {
+    Session {
+        review: s.review.clone(),
+        text: s.text.clone(),
+    }
+}
+
+/// Reject all of 5000 hunks (the D-10 case at scale), and its Ctrl+Z and Alt+U, each with its
+/// recompute, must not freeze the window. Release build: `-- --ignored perf_reject`.
+#[test]
+#[ignore = "release timing test; run in release with --ignored perf_reject"]
+fn perf_reject_all_of_5000_hunks_and_its_undo() {
+    let n = 5000;
+    let mut s = many_changed(n);
+    let agent_text = s.text.clone();
+    let t = Instant::now();
+    let (rejects, replaced) = reject_everything(&mut s);
+    let reject = t.elapsed();
+    assert!(s.hunks().is_empty());
+
+    let mut undone = fork(&s);
+    let t = Instant::now();
+    undone.undo_action(&rejects, &replaced);
+    undone.recompute();
+    let ctrl_z = t.elapsed();
+    assert_eq!(undone.text, agent_text);
+    assert_eq!(undone.hunks().len(), n);
+    assert_eq!(undone.review.baseline(), s.review.baseline());
+
+    let mut reverted = fork(&s);
+    let t = Instant::now();
+    let action = reverted.undo_review();
+    let alt_u = t.elapsed();
+    assert!(matches!(action, Some(UndoAction::Edits(e)) if e.len() == n));
+    assert_eq!(reverted.text, agent_text);
+    assert_eq!(reverted.hunks().len(), n);
+
+    eprintln!("{n} hunks: Reject all {reject:?}, its Ctrl+Z {ctrl_z:?}, its Alt+U {alt_u:?}");
+    for (what, took) in [("Reject all", reject), ("Ctrl+Z", ctrl_z), ("Alt+U", alt_u)] {
+        assert!(
+            took < Duration::from_millis(500),
+            "{what} of {n} hunks took {took:?}"
+        );
+    }
 }

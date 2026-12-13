@@ -142,6 +142,16 @@ pub struct ActionInfo {
     pub group: ShortcutGroup,
     /// Why the action can be disabled, for a greyed-out palette entry.
     pub unavailable: Option<&'static str>,
+    /// Extra search terms matched in the command palette below the label.
+    pub keywords: &'static [&'static str],
+}
+
+impl ActionInfo {
+    /// Attaches extra command-palette search keywords to this action.
+    const fn with_keywords(mut self, keywords: &'static [&'static str]) -> Self {
+        self.keywords = keywords;
+        self
+    }
 }
 
 const fn info(name: &'static str, label: &'static str, group: ShortcutGroup) -> ActionInfo {
@@ -150,6 +160,7 @@ const fn info(name: &'static str, label: &'static str, group: ShortcutGroup) -> 
         label,
         group,
         unavailable: None,
+        keywords: &[],
     }
 }
 
@@ -160,6 +171,7 @@ const fn find_info(name: &'static str, label: &'static str) -> ActionInfo {
         label,
         group: ShortcutGroup::Navigation,
         unavailable: Some("Click into the editor first; with Vim on, search with /"),
+        keywords: &[],
     }
 }
 
@@ -169,6 +181,7 @@ const GOTO_LINE: ActionInfo = ActionInfo {
     label: "Go to Line…",
     group: ShortcutGroup::Navigation,
     unavailable: Some("Click into the editor first; with Vim on, type :12 for line 12"),
+    keywords: &[],
 };
 
 /// An action on the PDF's file, which works once a PDF is shown.
@@ -178,6 +191,7 @@ const fn pdf_file_info(name: &'static str, label: &'static str) -> ActionInfo {
         label,
         group: ShortcutGroup::BuildPdf,
         unavailable: Some("Build the document first"),
+        keywords: &[],
     }
 }
 
@@ -207,19 +221,33 @@ pub const ACTIONS: &[ActionInfo] = {
         info("win.toggle-pdf", "Show PDF Preview", General),
         info("win.toggle-agent", "Show Agent Panel", General),
         info("win.toggle-spell", "Check Spelling", Editing),
-        info("win.rename-label", "Rename Label", Editing),
-        info("win.word-count", "Word Count", Editing),
+        info("win.rename-label", "Rename Label", Editing)
+            .with_keywords(&["refactor", "ref", "eqref", "cref"]),
+        info("win.word-count", "Word Count", Editing).with_keywords(&[
+            "texcount",
+            "statistics",
+            "prose",
+            "theorem",
+        ]),
         info("win.history", "Local History", Editing),
         info("win.history-restore", "Restore from History…", Editing),
         info("win.quick-open", "Go to File…", Navigation),
         GOTO_LINE,
         info("win.project-search", "Find in Project", Navigation),
         info("win.goto-definition", "Go to Definition", Navigation),
-        info("win.find-references", "Find References", Navigation),
+        info("win.find-references", "Find References", Navigation)
+            .with_keywords(&["ref", "eqref", "cref", "label", "cite", "usages"]),
         info("win.goto-back", "Go Back", Navigation),
         info("win.goto-forward", "Go Forward", Navigation),
-        info("win.show-hover", "Show Hover", Navigation),
-        info("win.jump-pair", "Jump to Matching Delimiter", Navigation),
+        info("win.show-hover", "Show Hover", Navigation)
+            .with_keywords(&["preview", "formula", "popover", "tooltip"]),
+        info("win.jump-pair", "Jump to Matching Delimiter", Navigation).with_keywords(&[
+            "bracket",
+            "brace",
+            "parenthesis",
+            "begin",
+            "end",
+        ]),
         find_info("win.find", "Find in File"),
         find_info("win.find-replace", "Replace in File"),
         find_info("win.find-next", "Find Next"),
@@ -247,14 +275,19 @@ pub const ACTIONS: &[ActionInfo] = {
         info("win.agent-focus", "Focus Agent Prompt", Agent),
         info("win.agent-stop", "Stop Agent Turn", Agent),
         info("win.agent-inline-edit", "Edit with Agent…", Agent),
-        info("win.build", "Build", BuildPdf),
+        info("win.build", "Build", BuildPdf)
+            .with_keywords(&["compile", "latexmk", "pdflatex", "typeset"]),
         info("win.stop-build", "Stop Build", BuildPdf),
-        info("win.clean-build", "Clean Build Files and Rebuild", BuildPdf),
+        info("win.clean-build", "Clean Build Files and Rebuild", BuildPdf)
+            .with_keywords(&["aux", "cache", "purge", "latexmk"]),
         info("win.problem-next", "Next Problem", BuildPdf),
         info("win.problem-prev", "Previous Problem", BuildPdf),
-        info("win.sync-forward", "Show Cursor in PDF", BuildPdf),
-        info("win.sync-inverse", "Show PDF Page in Source", BuildPdf),
-        info("win.pdf-invert", "Dark PDF Pages", BuildPdf),
+        info("win.sync-forward", "Show Cursor in PDF", BuildPdf)
+            .with_keywords(&["synctex", "forward", "jump"]),
+        info("win.sync-inverse", "Show PDF Page in Source", BuildPdf)
+            .with_keywords(&["synctex", "inverse", "source"]),
+        info("win.pdf-invert", "Dark PDF Pages", BuildPdf)
+            .with_keywords(&["night", "invert", "theme"]),
         info("win.pdf-zoom-in", "Zoom In PDF", BuildPdf),
         info("win.pdf-zoom-out", "Zoom Out PDF", BuildPdf),
         info("win.pdf-fit-width", "Fit PDF to Width", BuildPdf),
@@ -267,15 +300,88 @@ pub const ACTIONS: &[ActionInfo] = {
             label: "Search in PDF",
             group: BuildPdf,
             unavailable: Some("Click into the PDF preview first"),
+            keywords: &[],
         },
         info("win.pdf-detach", "PDF in Separate Window", BuildPdf),
         info(
             "win.toggle-pdf-sidebar",
             "PDF Thumbnails and Bookmarks",
             BuildPdf,
-        ),
+        )
+        .with_keywords(&["toc", "outline"]),
     ]
 };
+
+/// Default command-palette search keywords for actions registered at run time via
+/// [`describe_action`] without explicit keywords.
+const ACTION_KEYWORDS: &[(&str, &[&str])] = &[
+    (
+        "win.align-columns",
+        &["ampersand", "table", "matrix", "tikzcd", "tabular"],
+    ),
+    (
+        "win.toggle-environment-star",
+        &["numbered", "unnumbered", "star", "equation", "align"],
+    ),
+    (
+        "win.change-environment",
+        &["theorem", "lemma", "align", "equation", "env"],
+    ),
+    (
+        "win.wrap-environment",
+        &["theorem", "lemma", "proof", "begin", "env"],
+    ),
+    ("win.delete-environment", &["unwrap", "begin", "end", "env"]),
+    (
+        "win.unused-labels",
+        &["orphan", "uncited", "unreferenced", "bib"],
+    ),
+    (
+        "win.add-citation",
+        &["arxiv", "doi", "bibtex", "biblatex", "reference"],
+    ),
+    ("win.inline-math", &["formula", "dollar", "equation"]),
+    ("win.display-math", &["formula", "equation", "bracket"]),
+    ("win.insert-fraction", &["frac", "math", "formula"]),
+    (
+        "win.toggle-live-preview",
+        &["formula", "math", "render", "preview"],
+    ),
+    ("win.toggle-focus-mode", &["focus", "zen", "distraction"]),
+    (
+        "win.show-build-log",
+        &["log", "blg", "latex", "errors", "output"],
+    ),
+    ("win.toggle-auto-build", &["autobuild", "pause", "compile"]),
+    ("win.quick-fix", &["fix", "diagnostic", "error", "warning"]),
+    ("win.pdf-two-page", &["spread", "facing", "book", "two"]),
+    (
+        "win.toggle-left-right",
+        &["delimiter", "paren", "bracket", "size", "math"],
+    ),
+    (
+        "win.cycle-delimiter-size",
+        &["bigl", "delimiter", "paren", "bracket", "size", "math"],
+    ),
+    ("win.math-text", &["text", "prose", "math", "formula"]),
+    (
+        "win.goto-symbol",
+        &[
+            "theorem", "lemma", "section", "label", "equation", "outline", "symbol",
+        ],
+    ),
+    (
+        "win.toggle-equation-numbers",
+        &["numbered", "unnumbered", "aux", "inline", "formula"],
+    ),
+];
+
+fn default_keywords(name: &str) -> &'static [&'static str] {
+    ACTION_KEYWORDS
+        .iter()
+        .find(|(action, _)| *action == name)
+        .map_or(&[], |(_, kw)| *kw)
+}
 
 /// An action's description, from [`ACTIONS`] or [`describe_action`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +390,7 @@ pub struct ActionDescription {
     pub label: String,
     pub group: ShortcutGroup,
     pub unavailable: Option<String>,
+    pub keywords: &'static [&'static str],
 }
 
 impl From<&ActionInfo> for ActionDescription {
@@ -293,6 +400,7 @@ impl From<&ActionInfo> for ActionDescription {
             label: info.label.to_owned(),
             group: info.group,
             unavailable: info.unavailable.map(str::to_owned),
+            keywords: info.keywords,
         }
     }
 }
@@ -305,6 +413,21 @@ thread_local! {
 
 /// Describes an action added at run time (or overrides the description of one in [`ACTIONS`]).
 pub fn describe_action(name: &str, label: &str, group: ShortcutGroup, unavailable: Option<&str>) {
+    let fallback = ACTIONS
+        .iter()
+        .find(|a| a.name == name)
+        .map_or_else(|| default_keywords(name), |a| a.keywords);
+    describe_action_keywords(name, label, group, unavailable, fallback);
+}
+
+/// Like [`describe_action`], with explicit command-palette search `keywords`.
+pub fn describe_action_keywords(
+    name: &str,
+    label: &str,
+    group: ShortcutGroup,
+    unavailable: Option<&str>,
+    keywords: &'static [&'static str],
+) {
     DESCRIBED.with_borrow_mut(|described| {
         described.insert(
             name.to_owned(),
@@ -313,6 +436,7 @@ pub fn describe_action(name: &str, label: &str, group: ShortcutGroup, unavailabl
                 label: label.to_owned(),
                 group,
                 unavailable: unavailable.map(str::to_owned),
+                keywords,
             },
         );
     });
@@ -497,6 +621,9 @@ pub fn run(options: Options, started: Instant) -> ExitCode {
     app.connect_startup(move |app| startup(app, &s));
     let s = shared.clone();
     app.connect_activate(move |app| activate(app, &s));
+    app.connect_shutdown(|_| {
+        crate::agent::tools::shutdown_render_worker(Duration::from_secs(2));
+    });
     #[cfg(target_os = "macos")]
     {
         let s = shared.clone();
@@ -723,7 +850,8 @@ fn open_window(app: &adw::Application, shared: &Rc<Shared>, reopen_last: bool) {
         .first_file()
         .map(Path::to_path_buf)
         .or_else(|| reopen.as_ref().map(|r| r.root.clone()));
-    let root = match project_root(wanted.as_deref()) {
+    let wanted_is_dir = wanted.as_deref().is_some_and(is_directory);
+    let root = match project_root(wanted.as_deref(), wanted_is_dir) {
         Ok(root) => root,
         Err(e) => {
             tracing::error!("no usable project directory: {e}");
@@ -755,7 +883,7 @@ fn open_window(app: &adw::Application, shared: &Rc<Shared>, reopen_last: bool) {
         agent.set_scenario(Some(normalize(scenario)));
     }
     state.set_settings_files(shared.files.clone());
-    if wanted.as_deref().is_some_and(is_directory) {
+    if wanted_is_dir {
         // `lemma DIR` (or the last session's root): the user chose the project; opening a
         // document does not move it.
         state.pin_root();
@@ -768,7 +896,7 @@ fn open_window(app: &adw::Application, shared: &Rc<Shared>, reopen_last: bool) {
     } else {
         session::remember_window_size(&state, size);
     }
-    let documents = startup_documents(&shared.options, reopen.and_then(|r| r.file));
+    let documents = startup_documents(&shared.options, wanted_is_dir, reopen.and_then(|r| r.file));
     // The first frame has the panes the user left; the tabs follow in `start`.
     let session_tabs = restores_session(shared) && session::restore_panes_early(&state);
     if !documents.is_empty() || session_tabs {
@@ -805,14 +933,25 @@ fn restores_session(shared: &Shared) -> bool {
 /// The documents the window opens at start: the FILE arguments that are not a directory (the
 /// first may be the project itself, `lemma .`), or without any `reopened`, the last session's
 /// file.
-fn startup_documents(opts: &Options, reopened: Option<PathBuf>) -> Vec<FileArg> {
+fn startup_documents(
+    opts: &Options,
+    first_is_dir: bool,
+    reopened: Option<PathBuf>,
+) -> Vec<FileArg> {
     if opts.files.is_empty() {
         return reopened.map(FileArg::new).into_iter().collect();
     }
     opts.files
         .iter()
-        .filter(|f| !is_directory(&f.path))
-        .cloned()
+        .enumerate()
+        .filter(|&(i, f)| {
+            if i == 0 {
+                !first_is_dir
+            } else {
+                !is_directory(&f.path)
+            }
+        })
+        .map(|(_, f)| f.clone())
         .collect()
 }
 
@@ -828,9 +967,9 @@ fn is_directory(file: &Path) -> bool {
 /// Agent paths are confined to the root, so there is no fallback to an ancestor (let alone `/`):
 /// when the directory cannot be used (or is `/`), the window gets a private empty directory
 /// instead, where nothing of the user's can be reached.
-fn project_root(file: Option<&Path>) -> Result<ProjectRoot, String> {
+fn project_root(file: Option<&Path>, file_is_dir: bool) -> Result<ProjectRoot, String> {
     let wanted = match file {
-        Some(dir) if is_directory(dir) => Some(normalize(dir)),
+        Some(dir) if file_is_dir => Some(normalize(dir)),
         Some(file) => {
             let norm = normalize(file);
             crate::workspace::detect_project_root(&norm)
@@ -1027,7 +1166,7 @@ fn open_handed_files(app: &adw::Application, shared: &Rc<Shared>, files: &[gio::
         let mut documents = Vec::new();
         for path in paths {
             if is_directory(&path) {
-                crate::projects::open_folder(&state, path);
+                crate::projects::open_folder(&state, &path).await;
             } else {
                 documents.push(path);
             }

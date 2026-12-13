@@ -82,22 +82,23 @@
 
 use crate::document::{self, DocRef, Document, ObserverId};
 use crate::editor::Editor;
+use crate::fsutil::{self, lock, path_hash, unix_now};
 use crate::review_ui;
 use crate::saver::SaveError;
 use crate::settings::ConfigFile;
 use crate::window::WindowState;
 use adw::prelude::*;
 use lemma_config::Paths;
-use lemma_core::{Origin, fnv1a64};
+use lemma_core::Origin;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A document's text is copied this long after its last change.
 pub const DELAY: Duration = Duration::from_secs(5);
@@ -220,11 +221,6 @@ fn is_writer(name: &str) -> bool {
     };
     pid.parse::<u32>().is_ok()
         && token.is_none_or(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// The name of a document's recovery file without the process: `<fnv1a64(path) as 16 hex>`.
-fn path_hash(path: &Path) -> String {
-    format!("{:016x}", fnv1a64(&[path.as_os_str().as_encoded_bytes()]))
 }
 
 /// The recovery files in `recovery_dir` of the document at `path` (normalized), of every process
@@ -509,12 +505,6 @@ fn hold_lock(dir: &Path) {
     locks.insert(dir.to_path_buf(), held.ok());
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 // ----- writing -----
 
 /// What a document's recovery file is to hold: a copy of its text, the texts offered for it and
@@ -573,12 +563,6 @@ impl Pending {
 }
 
 static WRITER: LazyLock<Writer> = LazyLock::new(Writer::default);
-
-/// A lock, also when a thread panicked while holding it (the data stays consistent: each
-/// operation is taken out of the map before it runs).
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 impl Writer {
     /// Queues `op` on `file` (replacing an operation queued before it), and the removal of the
@@ -683,29 +667,12 @@ fn perform(file: &Path, op: Op) -> Result<(), String> {
 /// Writes `bytes` to `file` through a private temporary file, flushed to the disk before it is
 /// renamed over `file`: the copy is there to survive the process.
 fn write_atomically(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
     if let Some(dir) = file.parent() {
-        crate::fsutil::private_dir_builder().create(dir)?;
+        fsutil::private_dir_builder().create(dir)?;
         // Before the copy can be found: it is this process's while the process runs.
         hold_lock(dir);
     }
-    static TMP: AtomicU64 = AtomicU64::new(0);
-    let n = TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = file.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-    let written = crate::fsutil::private_file_options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_data()
-        })
-        .and_then(|()| std::fs::rename(&tmp, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    fsutil::write_atomic_private(file, bytes)
 }
 
 /// Does every queued write and removal now, on the main thread: the window closes, or the

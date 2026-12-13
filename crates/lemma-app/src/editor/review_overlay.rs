@@ -248,9 +248,10 @@ impl Phantom {
     }
 }
 
-/// One action bar: Accept, Reject, position.
+/// One action bar: Edited indicator, Accept, Reject, and prev/counter/next navigation.
 struct ReviewBar {
     root: gtk::Box,
+    edited: gtk::Label,
     accept: gtk::Button,
     reject: gtk::Button,
     accept_key: gtk::Label,
@@ -259,6 +260,48 @@ struct ReviewBar {
     hunk: Cell<Option<HunkId>>,
     /// Where the bar was placed (buffer coordinates).
     at: Cell<Option<(i32, i32)>>,
+}
+
+/// Cached "−N lines hidden" Pango layouts for reading mode, invalidated on Pango context changes.
+struct HiddenLabelCache {
+    serial: u32,
+    attrs: pango::AttrList,
+    layouts: HashMap<u32, pango::Layout>,
+}
+
+impl HiddenLabelCache {
+    fn new() -> Self {
+        let attrs = pango::AttrList::new();
+        attrs.insert(pango::AttrFloat::new_scale(0.8));
+        attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
+        Self {
+            serial: 0,
+            attrs,
+            layouts: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, view: &TexView, lines: u32) -> pango::Layout {
+        let serial = view.pango_context().serial();
+        if self.serial != serial {
+            self.serial = serial;
+            self.layouts.clear();
+        }
+        if let Some(layout) = self.layouts.get(&lines) {
+            return layout.clone();
+        }
+        if self.layouts.len() >= 128 {
+            self.layouts.clear();
+        }
+        let text = match lines {
+            1 => "−1 line hidden".to_owned(),
+            n => format!("−{n} lines hidden"),
+        };
+        let layout = view.create_pango_layout(Some(&text));
+        layout.set_attributes(Some(&self.attrs));
+        self.layouts.insert(lines, layout.clone());
+        layout
+    }
 }
 
 /// Review rendering state of one view (stored in the [`TexView`] while attached).
@@ -284,6 +327,8 @@ pub struct ViewReview {
     phantoms: RefCell<HashMap<u64, Vec<Rc<Phantom>>>>,
     /// The phantom of each hunk of the current plan.
     phantom_of: RefCell<HashMap<HunkId, Rc<Phantom>>>,
+    /// Cached reading-mode "−N lines hidden" layouts.
+    hidden_labels: RefCell<HiddenLabelCache>,
     /// Height of an action bar, measured for this line height and (un)rooted view.
     bar_height: Cell<Option<(i32, bool, i32)>>,
     bars: Vec<ReviewBar>,
@@ -304,6 +349,8 @@ pub struct ViewReview {
     plan_version: Cell<Option<u64>>,
     /// The view's own top margin, restored when no hunk needs the space above line 1.
     base_top_margin: i32,
+    /// Cached review colours, invalidated when the style scheme, dark mode or accent changes.
+    palette: Cell<Option<Palette>>,
     decide: DecideFn,
     observers: RefCell<Vec<ObserverId>>,
     handlers: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
@@ -341,6 +388,7 @@ impl ViewReview {
             block_of: RefCell::new(None),
             phantoms: RefCell::new(HashMap::new()),
             phantom_of: RefCell::new(HashMap::new()),
+            hidden_labels: RefCell::new(HiddenLabelCache::new()),
             bar_height: Cell::new(None),
             bars: (0..BAR_POOL).map(|i| ReviewBar::new(weak, i)).collect(),
             reading: Cell::new(false),
@@ -350,6 +398,7 @@ impl ViewReview {
             tags_unsure: Cell::new(true),
             plan_version: Cell::new(None),
             base_top_margin: view.top_margin(),
+            palette: Cell::new(None),
             decide,
             observers: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),
@@ -419,6 +468,7 @@ impl ViewReview {
         let weak = Rc::downgrade(self);
         let id = self.buffer.connect_style_scheme_notify(move |_| {
             if let Some(review) = weak.upgrade() {
+                review.palette.set(None);
                 review.update_tag_colors();
                 review.phantoms.borrow_mut().clear();
                 review.phantom_of.borrow_mut().clear();
@@ -426,6 +476,28 @@ impl ViewReview {
             }
         });
         handlers.push((self.buffer.clone().upcast(), id));
+        let style = adw::StyleManager::default();
+        let weak = Rc::downgrade(self);
+        let id = style.connect_dark_notify(move |_| {
+            if let Some(review) = weak.upgrade() {
+                review.palette.set(None);
+                review.update_tag_colors();
+                review.phantoms.borrow_mut().clear();
+                review.phantom_of.borrow_mut().clear();
+                review.sync();
+            }
+        });
+        handlers.push((style.clone().upcast(), id));
+        let weak = Rc::downgrade(self);
+        let id = style.connect_accent_color_notify(move |_| {
+            if let Some(review) = weak.upgrade() {
+                review.palette.set(None);
+                if let Some(view) = review.view.upgrade() {
+                    view.queue_draw();
+                }
+            }
+        });
+        handlers.push((style.upcast(), id));
     }
 
     /// Removes the tags, bars and signal handlers; the view no longer shows the review.
@@ -614,7 +686,7 @@ impl ViewReview {
     fn plan_for(&self, view: &TexView, doc: &Document, hunks: &[Hunk]) -> Plan {
         let header = self.header_height_for(view);
         let wrap = wrap_width(view);
-        let dark = Palette::new(Some(view), &self.buffer).dark;
+        let dark = self.palette(Some(view)).dark;
         let reading = self.reading.get();
         let index = doc.line_index();
         let mut plan = Plan {
@@ -725,7 +797,7 @@ impl ViewReview {
         // The anchor lines by the space they reserve, above or below them. While GTK breaks
         // lines that `LineIndex` does not (a lone `\r`, U+2029), only the part of an anchor line
         // that reserves the space is tagged (see `gtk_line_part`), found in one copy of the text.
-        let gtk_breaks = u32::try_from(self.buffer.line_count()).ok() != Some(line_count);
+        let gtk_breaks = !doc.gtk_lines_match();
         let text = gtk_breaks.then(|| crate::document::buffer_text(&self.buffer));
         let mut top = 0;
         let mut lines: Vec<((bool, i32), Range<usize>)> = Vec::new();
@@ -885,8 +957,18 @@ impl ViewReview {
                 && self.anchors.borrow().iter().any(|a| a.tag == *tag))
     }
 
+    fn palette(&self, view: Option<&TexView>) -> Palette {
+        if let Some(palette) = self.palette.get() {
+            return palette;
+        }
+        let palette = Palette::new(view, &self.buffer);
+        self.palette.set(Some(palette));
+        palette
+    }
+
     fn update_tag_colors(&self) {
-        let palette = Palette::new(self.view.upgrade().as_ref(), &self.buffer);
+        self.palette.set(None);
+        let palette = self.palette(self.view.upgrade().as_ref());
         self.added
             .set_paragraph_background_rgba(Some(&palette.added));
         self.word.set_background_rgba(Some(&palette.added_word));
@@ -1104,7 +1186,7 @@ impl ViewReview {
             return;
         };
         let vis = view.visible_rect();
-        let palette = Palette::new(Some(view), &self.buffer);
+        let palette = self.palette(Some(view));
         let tops = self.tops(view, &doc, &plan, vis.y(), vis.y() + vis.height());
         // As wide as the added lines' paragraph background (the text area without its right
         // margin).
@@ -1114,12 +1196,17 @@ impl ViewReview {
         );
         let text_x = text_origin(view) as f32;
         let header = plan.header;
+        let cursor_id = self.cursor_hunk.get();
+        let mut cursor_visible: Option<(&Block, i32)> = None;
         let blocks = tops.iter().flat_map(|&(g, top)| {
             plan.blocks[plan.groups[g].blocks.clone()]
                 .iter()
                 .map(move |block| (block, top))
         });
         for (block, top) in blocks {
+            if cursor_id == Some(block.id) {
+                cursor_visible = Some((block, top));
+            }
             let band_y = top + block.offset;
             if band_y > vis.y() + vis.height() || band_y + header + block.deleted < vis.y() {
                 continue;
@@ -1133,7 +1220,7 @@ impl ViewReview {
             );
             if block.has_old && self.reading.get() {
                 // Reading mode hides the deleted lines; the band says how many.
-                let label = hidden_label(view, block.old_lines);
+                let label = self.hidden_labels.borrow_mut().get(view, block.old_lines);
                 let (_, label_h) = label.pixel_size();
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(
@@ -1170,10 +1257,8 @@ impl ViewReview {
             }
             snapshot.pop();
         }
-        if let Some(id) = self.cursor_hunk.get()
-            && let Some(block) = plan.blocks.iter().find(|b| b.id == id)
-            && let Some(&(_, top)) = tops.iter().find(|(g, _)| *g == block.group)
-        {
+        if let Some((block, top)) = cursor_visible {
+            let id = block.id;
             let y0 = top + block.offset;
             // The hunk's lines now: the plan's until the text changes, then the review's.
             let lines = if self.plan_version.get() == Some(doc.version()) {
@@ -1405,11 +1490,35 @@ impl ReviewBar {
             .visible(false)
             .focusable(false)
             .build();
+        let edited = gtk::Label::builder()
+            .label("Edited")
+            .tooltip_text("You edited this hunk; Reject will also revert your edit")
+            .css_classes(["warning", "edited"])
+            .visible(false)
+            .build();
         let (accept, accept_key) = bar_button("Accept", "accept");
         let (reject, reject_key) = bar_button("Reject", "reject");
+        let nav_button = |icon: &str, action: &str, what: &str| {
+            let tooltip = match review_ui::default_shortcut_label(action) {
+                Some(s) => format!("{what} ({s})"),
+                None => what.to_owned(),
+            };
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(&tooltip)
+                .action_name(action)
+                .css_classes(["flat", "nav"])
+                .focus_on_click(false)
+                .focusable(false)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(what)]);
+            button
+        };
+        let prev = nav_button("go-up-symbolic", "win.review-prev", "Previous change");
         let position = gtk::Label::builder()
             .css_classes(["position", "numeric"])
             .build();
+        let next = nav_button("go-down-symbolic", "win.review-next", "Next change");
         for (button, decision) in [(&accept, Decision::Accept), (&reject, Decision::Reject)] {
             let review = review.clone();
             button.connect_clicked(move |_| {
@@ -1420,11 +1529,15 @@ impl ReviewBar {
                 }
             });
         }
+        root.append(&edited);
         root.append(&accept);
         root.append(&reject);
+        root.append(&prev);
         root.append(&position);
+        root.append(&next);
         let bar = Self {
             root,
+            edited,
             accept,
             reject,
             accept_key,
@@ -1458,6 +1571,7 @@ impl ReviewBar {
 
     fn show(&self, block: &Block) {
         self.hunk.set(Some(block.id));
+        self.edited.set_visible(block.touched);
         self.position
             .set_text(&format!("{}/{}", block.index + 1, block.count));
         self.root.set_visible(true);
@@ -1744,13 +1858,16 @@ fn wrap_width(view: &TexView) -> Option<i32> {
     (width > 20).then_some(width)
 }
 
-/// The deleted words of `hunk`: line of `old_text` and byte range within it.
+/// The deleted words of `hunk`: line of `old_text` and byte range within it (sorted by line).
 fn old_words(hunk: &Hunk) -> Vec<(u32, Range<u32>)> {
-    hunk.words
+    let mut out: Vec<(u32, Range<u32>)> = hunk
+        .words
         .iter()
         .filter(|w| w.side == Side::Old)
         .map(|w| (w.line, w.bytes.clone()))
-        .collect()
+        .collect();
+    out.sort_by_key(|(line, range)| (*line, range.start));
+    out
 }
 
 /// The lines of deleted text as drawn: without their line ends (`"\n"` or `"\r\n"`, which
@@ -1808,6 +1925,7 @@ fn phantom_chunks(
     };
     let mut chunks = Vec::with_capacity(lines.len().div_ceil(PHANTOM_CHUNK_LINES));
     let mut y = 0;
+    let mut word_idx = 0usize;
     for chunk in lines.chunks(PHANTOM_CHUNK_LINES) {
         let mut text = String::new();
         let attrs = pango::AttrList::new();
@@ -1825,10 +1943,16 @@ fn phantom_chunks(
                 attrs.insert(style);
                 continue;
             };
+            let line_num = *number as u32;
             if let Some(syntax) = syntax {
-                syntax.insert_attrs(&attrs, *number as u32, line, base as u32);
+                syntax.insert_attrs(&attrs, line_num, line, base as u32);
             }
-            for (_, bytes) in words.iter().filter(|(l, _)| *l as usize == *number) {
+            while word_idx < words.len() && words[word_idx].0 < line_num {
+                word_idx += 1;
+            }
+            while word_idx < words.len() && words[word_idx].0 == line_num {
+                let bytes = &words[word_idx].1;
+                word_idx += 1;
                 let start = base + (bytes.start as usize).min(line.len());
                 let end = base + (bytes.end as usize).min(line.len());
                 if start >= end {
@@ -1858,20 +1982,6 @@ fn phantom_chunks(
         y += height;
     }
     chunks
-}
-
-/// "−3 lines" in a smaller italic version of the view's font.
-fn hidden_label(view: &TexView, lines: u32) -> pango::Layout {
-    let text = match lines {
-        1 => "−1 line hidden".to_owned(),
-        n => format!("−{n} lines hidden"),
-    };
-    let layout = view.create_pango_layout(Some(&text));
-    let attrs = pango::AttrList::new();
-    attrs.insert(pango::AttrFloat::new_scale(0.8));
-    attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
-    layout.set_attributes(Some(&attrs));
-    layout
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> graphene::Rect {
@@ -1906,7 +2016,7 @@ impl Palette {
             .and_then(|s| color(s.background()));
         let dark = base.map_or_else(
             || adw::StyleManager::default().is_dark(),
-            |b| luminance(&b) < 0.5,
+            |b| super::rgba_luminance(&b) < 0.5,
         );
         let base = base.unwrap_or(if dark {
             gdk::RGBA::new(0.12, 0.12, 0.12, 1.0)
@@ -1923,14 +2033,6 @@ impl Palette {
             } else {
                 gdk::RGBA::BLACK
             });
-        let rgba = |r: u8, g: u8, b: u8, a: f32| {
-            gdk::RGBA::new(
-                f32::from(r) / 255.0,
-                f32::from(g) / 255.0,
-                f32::from(b) / 255.0,
-                a,
-            )
-        };
         let with_alpha = |c: gdk::RGBA, a: f32| gdk::RGBA::new(c.red(), c.green(), c.blue(), a);
         let accent = adw::StyleManager::default().accent_color_rgba();
         if dark {
@@ -1939,13 +2041,13 @@ impl Palette {
                 dark,
                 band: with_alpha(fg, 0.05),
                 rule: with_alpha(fg, 0.08),
-                deleted_bg: rgba(0xf6, 0x61, 0x51, 0.17),
-                deleted_fg: rgba(0xff, 0x9e, 0x94, 1.0),
-                deleted_mark: rgba(0xf6, 0x61, 0x51, 1.0),
-                added: rgba(0x57, 0xe3, 0x89, 0.14),
-                added_word: rgba(0x57, 0xe3, 0x89, 0.30),
-                added_mark: rgba(0x57, 0xe3, 0x89, 1.0),
-                touched: rgba(0xf8, 0xc8, 0x3c, 1.0),
+                deleted_bg: super::rgba_u8(0xf6, 0x61, 0x51, 0.17),
+                deleted_fg: super::rgba_u8(0xff, 0x9e, 0x94, 1.0),
+                deleted_mark: super::rgba_u8(0xf6, 0x61, 0x51, 1.0),
+                added: super::rgba_u8(0x57, 0xe3, 0x89, 0.14),
+                added_word: super::rgba_u8(0x57, 0xe3, 0x89, 0.30),
+                added_mark: super::rgba_u8(0x57, 0xe3, 0x89, 1.0),
+                touched: super::rgba_u8(0xf8, 0xc8, 0x3c, 1.0),
                 outline: accent,
             }
         } else {
@@ -1954,52 +2056,39 @@ impl Palette {
                 dark,
                 band: with_alpha(fg, 0.04),
                 rule: with_alpha(fg, 0.08),
-                deleted_bg: rgba(0xe0, 0x1b, 0x24, 0.12),
-                deleted_fg: rgba(0xa5, 0x1d, 0x2d, 1.0),
-                deleted_mark: rgba(0xe0, 0x1b, 0x24, 1.0),
-                added: rgba(0x2e, 0xc2, 0x7e, 0.18),
-                added_word: rgba(0x2e, 0xc2, 0x7e, 0.35),
-                added_mark: rgba(0x26, 0xa2, 0x69, 1.0),
-                touched: rgba(0xe5, 0xa5, 0x0a, 1.0),
+                deleted_bg: super::rgba_u8(0xe0, 0x1b, 0x24, 0.12),
+                deleted_fg: super::rgba_u8(0xa5, 0x1d, 0x2d, 1.0),
+                deleted_mark: super::rgba_u8(0xe0, 0x1b, 0x24, 1.0),
+                added: super::rgba_u8(0x2e, 0xc2, 0x7e, 0.18),
+                added_word: super::rgba_u8(0x2e, 0xc2, 0x7e, 0.35),
+                added_mark: super::rgba_u8(0x26, 0xa2, 0x69, 1.0),
+                touched: super::rgba_u8(0xe5, 0xa5, 0x0a, 1.0),
                 outline: accent,
             }
         }
     }
 }
 
-fn luminance(c: &gdk::RGBA) -> f32 {
-    0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
-}
-
 /// Styles of the action bars and the header summary; installed once per display.
-pub fn install_css(display: &gdk::Display) {
-    thread_local! {
-        static INSTALLED: Cell<bool> = const { Cell::new(false) };
-    }
-    if INSTALLED.with(|i| i.replace(true)) {
-        return;
-    }
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(REVIEW_CSS);
-    gtk::style_context_add_provider_for_display(
-        display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+pub fn install_css(_display: &gdk::Display) {
+    crate::build_ui::install_css_once("review-overlay", REVIEW_CSS);
 }
 
 const REVIEW_CSS: &str = "
 .lemma-review-bar { font-family: initial; font-size: 0.8rem; }
 .lemma-review-bar > button { min-height: 0; min-width: 0; padding: 1px 8px; margin: 0;
                              border-radius: 5px; font-weight: 600; box-shadow: none; }
-.lemma-review-bar > button.accept { background-color: alpha(@success_color, 0.16);
-                                    color: @success_color; }
-.lemma-review-bar > button.accept:hover { background-color: alpha(@success_color, 0.28); }
-.lemma-review-bar > button.reject { background-color: alpha(@error_color, 0.13);
-                                    color: @error_color; }
-.lemma-review-bar > button.reject:hover { background-color: alpha(@error_color, 0.25); }
+.lemma-review-bar > button.accept { background-color: color-mix(in srgb, var(--success-color) 16%, transparent);
+                                    color: var(--success-color); }
+.lemma-review-bar > button.accept:hover { background-color: color-mix(in srgb, var(--success-color) 28%, transparent); }
+.lemma-review-bar > button.reject { background-color: color-mix(in srgb, var(--error-color) 13%, transparent);
+                                    color: var(--error-color); }
+.lemma-review-bar > button.reject:hover { background-color: color-mix(in srgb, var(--error-color) 25%, transparent); }
+.lemma-review-bar > button.nav { padding: 1px 3px; font-weight: normal; }
+.lemma-review-bar > button.nav image { -gtk-icon-size: 12px; }
 .lemma-review-bar .key { font-weight: normal; opacity: 0.75; }
-.lemma-review-bar .position { opacity: 0.6; margin: 0 2px 0 4px; }
+.lemma-review-bar .edited { font-weight: 600; margin: 0 2px; }
+.lemma-review-bar .position { opacity: 0.65; margin: 0 2px; }
 ";
 
 #[cfg(test)]

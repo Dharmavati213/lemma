@@ -13,8 +13,8 @@
 use crate::structure::args::{LineCounter, strip_outer_braces};
 use std::collections::HashMap;
 
-/// One `@kind{key, ...}` entry with the fields shown in completion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One `@kind{key, ...}` entry with the fields shown in completion and hover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BibEntry {
     /// The citation key, as written.
     pub key: String,
@@ -25,6 +25,20 @@ pub struct BibEntry {
     /// `year`, or the leading year of biblatex's `date` (`2020-05-01` → `2020`).
     pub year: Option<String>,
     pub title: Option<String>,
+    /// Publication venue: `journal`, else `journaltitle`, else `booktitle`, else `publisher`.
+    pub venue: Option<String>,
+    /// Volume (`volume`).
+    pub volume: Option<String>,
+    /// Page range (`pages`).
+    pub pages: Option<String>,
+    /// Preprint identifier (`eprint`).
+    pub eprint: Option<String>,
+    /// Preprint archive prefix (`archiveprefix` / `eprinttype`).
+    pub archive_prefix: Option<String>,
+    /// Preprint primary class (`primaryclass` / `eprintclass`).
+    pub primary_class: Option<String>,
+    /// Digital Object Identifier (`doi`).
+    pub doi: Option<String>,
     /// 0-based line of the `@`.
     pub line: u32,
 }
@@ -72,6 +86,18 @@ struct Fields {
     year: Option<String>,
     date: Option<String>,
     title: Option<String>,
+    journal: Option<String>,
+    journaltitle: Option<String>,
+    booktitle: Option<String>,
+    publisher: Option<String>,
+    volume: Option<String>,
+    pages: Option<String>,
+    eprint: Option<String>,
+    archive_prefix: Option<String>,
+    eprinttype: Option<String>,
+    primary_class: Option<String>,
+    eprintclass: Option<String>,
+    doi: Option<String>,
 }
 
 impl Fields {
@@ -87,6 +113,17 @@ impl Fields {
             author: self.author.or(self.editor),
             year,
             title: self.title,
+            venue: self
+                .journal
+                .or(self.journaltitle)
+                .or(self.booktitle)
+                .or(self.publisher),
+            volume: self.volume,
+            pages: self.pages,
+            eprint: self.eprint,
+            archive_prefix: self.archive_prefix.or(self.eprinttype),
+            primary_class: self.primary_class.or(self.eprintclass),
+            doi: self.doi,
             line,
         }
     }
@@ -142,7 +179,7 @@ impl Parser<'_> {
         if type_end == i {
             return Err(at + 1);
         }
-        let kind = self.s[i..type_end].to_ascii_lowercase();
+        let kind_str = &self.s[i..type_end];
         let open = self.skip_ws(type_end);
         let close = match self.byte(open) {
             b'{' => b'}',
@@ -150,51 +187,46 @@ impl Parser<'_> {
             _ => return Err(open),
         };
         let i = open + 1;
-        match kind.as_str() {
-            "comment" => {
-                // Up to the matching delimiter, so a commented-out entry stays hidden. Without
-                // one, BibTeX's rule applies: the rest is junk up to the next `@`.
-                let end = if close == b'}' {
-                    self.balanced(open, false).ok()
-                } else {
-                    memchr::memchr(b')', &self.b[i..]).map(|o| i + o + 1)
-                };
-                Ok((None, end.unwrap_or(i)))
+        if kind_str.eq_ignore_ascii_case("comment") {
+            // Up to the matching delimiter, so a commented-out entry stays hidden. Without
+            // one, BibTeX's rule applies: the rest is junk up to the next `@`.
+            let end = if close == b'}' {
+                self.balanced(open, false).ok()
+            } else {
+                memchr::memchr(b')', &self.b[i..]).map(|o| i + o + 1)
+            };
+            Ok((None, end.unwrap_or(i)))
+        } else if kind_str.eq_ignore_ascii_case("preamble") {
+            let j = self.skip_value(i)?;
+            let j = self.skip_ws(j);
+            if self.byte(j) != close {
+                return Err(j);
             }
-            "preamble" => {
-                let (_, j) = self.value(i)?;
-                let j = self.skip_ws(j);
-                if self.byte(j) != close {
-                    return Err(j);
-                }
-                Ok((None, j + 1))
+            Ok((None, j + 1))
+        } else if kind_str.eq_ignore_ascii_case("string") {
+            let mut j = self.skip_ws(i);
+            let name_end = self.ident(j);
+            if name_end == j {
+                return Err(j);
             }
-            "string" => {
-                let mut j = self.skip_ws(i);
-                let name_end = self.ident(j);
-                if name_end == j {
-                    return Err(j);
-                }
-                let name = self.s[j..name_end].to_ascii_lowercase();
-                j = self.skip_ws(name_end);
-                if self.byte(j) != b'=' {
-                    return Err(j);
-                }
-                let (value, j) = self.value(j + 1)?;
-                let j = self.skip_ws(j);
-                if self.byte(j) != close {
-                    return Err(j);
-                }
-                self.strings.insert(name, value);
-                Ok((None, j + 1))
+            let name = self.s[j..name_end].to_ascii_lowercase();
+            j = self.skip_ws(name_end);
+            if self.byte(j) != b'=' {
+                return Err(j);
             }
-            _ => {
-                let fields = Fields {
-                    kind,
-                    ..Fields::default()
-                };
-                self.entry(i, close, fields).map(|(f, end)| (Some(f), end))
+            let (value, j) = self.value(j + 1, false)?;
+            let j = self.skip_ws(j);
+            if self.byte(j) != close {
+                return Err(j);
             }
+            self.strings.insert(name, value);
+            Ok((None, j + 1))
+        } else {
+            let fields = Fields {
+                kind: kind_str.to_ascii_lowercase(),
+                ..Fields::default()
+            };
+            self.entry(i, close, fields).map(|(f, end)| (Some(f), end))
         }
     }
 
@@ -233,32 +265,78 @@ impl Parser<'_> {
             if name_end == j {
                 return Err(j);
             }
-            let name = self.s[j..name_end].to_ascii_lowercase();
+            let name = &self.s[j..name_end];
             j = self.skip_ws(name_end);
             if self.byte(j) != b'=' {
                 return Err(j);
             }
-            let (value, k) = self.value(j + 1)?;
-            j = self.skip_ws(k);
-            if !matches!(self.byte(j), b',') && self.byte(j) != close {
-                return Err(j);
-            }
-            let slot = match name.as_str() {
-                "author" => &mut fields.author,
-                "editor" => &mut fields.editor,
-                "year" => &mut fields.year,
-                "date" => &mut fields.date,
-                "title" => &mut fields.title,
-                _ => continue,
+            let is_name_list =
+                name.eq_ignore_ascii_case("author") || name.eq_ignore_ascii_case("editor");
+            let slot = if name.eq_ignore_ascii_case("author") {
+                Some(&mut fields.author)
+            } else if name.eq_ignore_ascii_case("editor") {
+                Some(&mut fields.editor)
+            } else if name.eq_ignore_ascii_case("year") {
+                Some(&mut fields.year)
+            } else if name.eq_ignore_ascii_case("date") {
+                Some(&mut fields.date)
+            } else if name.eq_ignore_ascii_case("title") {
+                Some(&mut fields.title)
+            } else if name.eq_ignore_ascii_case("journal") {
+                Some(&mut fields.journal)
+            } else if name.eq_ignore_ascii_case("journaltitle") {
+                Some(&mut fields.journaltitle)
+            } else if name.eq_ignore_ascii_case("booktitle") {
+                Some(&mut fields.booktitle)
+            } else if name.eq_ignore_ascii_case("publisher") {
+                Some(&mut fields.publisher)
+            } else if name.eq_ignore_ascii_case("volume") {
+                Some(&mut fields.volume)
+            } else if name.eq_ignore_ascii_case("pages") {
+                Some(&mut fields.pages)
+            } else if name.eq_ignore_ascii_case("eprint") {
+                Some(&mut fields.eprint)
+            } else if name.eq_ignore_ascii_case("archiveprefix") {
+                Some(&mut fields.archive_prefix)
+            } else if name.eq_ignore_ascii_case("eprinttype") {
+                Some(&mut fields.eprinttype)
+            } else if name.eq_ignore_ascii_case("primaryclass") {
+                Some(&mut fields.primary_class)
+            } else if name.eq_ignore_ascii_case("eprintclass") {
+                Some(&mut fields.eprintclass)
+            } else if name.eq_ignore_ascii_case("doi") {
+                Some(&mut fields.doi)
+            } else {
+                None
             };
-            if slot.is_none() && !value.is_empty() {
-                *slot = Some(value);
+            match slot {
+                Some(slot) if slot.is_none() => {
+                    let (value, k) = self.value(j + 1, is_name_list)?;
+                    j = self.skip_ws(k);
+                    if !matches!(self.byte(j), b',') && self.byte(j) != close {
+                        return Err(j);
+                    }
+                    if !value.is_empty() {
+                        *slot = Some(value);
+                    }
+                }
+                _ => {
+                    let k = self.skip_value(j + 1)?;
+                    j = self.skip_ws(k);
+                    if !matches!(self.byte(j), b',') && self.byte(j) != close {
+                        return Err(j);
+                    }
+                }
             }
         }
     }
 
     /// A field value: parts joined by `#`. Returns the cleaned text and the index after it.
-    fn value(&self, i: usize) -> Result<(String, usize), Failed> {
+    ///
+    /// For `author`/`editor` name lists (`preserve_name_braces`), one layer of protecting `{…}` is
+    /// kept when the outer braces wrap a corporate name containing `and`, `others`, or `,` so
+    /// downstream brace-aware author splitters do not split it.
+    fn value(&self, i: usize, preserve_name_braces: bool) -> Result<(String, usize), Failed> {
         let mut raw = String::new();
         let mut j = i;
         loop {
@@ -296,9 +374,60 @@ impl Parser<'_> {
                 break;
             }
         }
-        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        let value = strip_outer_braces(&collapsed);
-        Ok((value.to_owned(), j))
+        let mut collapsed = String::with_capacity(raw.len());
+        for word in raw.split_whitespace() {
+            if !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            collapsed.push_str(word);
+        }
+        let stripped = strip_outer_braces(&collapsed);
+        let value = if stripped.len() == collapsed.len() {
+            collapsed
+        } else if preserve_name_braces {
+            let mut inner = stripped;
+            loop {
+                let next = strip_outer_braces(inner);
+                if next.len() == inner.len() {
+                    break;
+                }
+                inner = next;
+            }
+            if !inner.is_empty() && needs_author_braces(inner) {
+                format!("{{{inner}}}")
+            } else {
+                inner.to_owned()
+            }
+        } else {
+            stripped.to_owned()
+        };
+        Ok((value, j))
+    }
+
+    /// Skips a field value (`{…}`, `"…"`, number or identifier, possibly concatenated with `#`)
+    /// without allocating, returning the index after it. Fails at the same offset as [`Self::value`].
+    fn skip_value(&self, i: usize) -> Result<usize, Failed> {
+        let mut j = i;
+        loop {
+            j = self.skip_ws(j);
+            match self.byte(j) {
+                b'{' => j = self.balanced(j, true)?,
+                b'"' => j = self.quoted(j)?,
+                _ => {
+                    let end = self.ident(j);
+                    if end == j {
+                        return Err(j);
+                    }
+                    j = end;
+                }
+            }
+            let k = self.skip_ws(j);
+            if self.byte(k) == b'#' {
+                j = k + 1;
+            } else {
+                return Ok(j);
+            }
+        }
     }
 
     /// The index after the `}` matching the `{` at `i`. With `guard`, a line starting with `@`
@@ -351,4 +480,12 @@ impl Parser<'_> {
         }
         self.byte(j) == b'@'
     }
+}
+
+/// True when a braced BibTeX `author`/`editor` value would be split on `and`, `others`, or `,`
+/// if its protecting braces were stripped.
+fn needs_author_braces(s: &str) -> bool {
+    s.contains(',')
+        || s.split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("others"))
 }

@@ -2,8 +2,13 @@
 //! (a loopback port on Windows, see `transport.rs`).
 //! ALL agent-client-protocol usage lives in acp.rs; nothing else in the workspace imports that crate.
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 mod acp;
 pub mod keys;
@@ -12,9 +17,8 @@ pub mod mcp;
 pub mod messages;
 mod transport;
 
-pub use acp::{
-    ELEVATED_MODES, EXIT_GRACE, INSTRUCTIONS_TAG, OFFERED_MODES, STDERR_RING_BYTES, TERM_GRACE,
-};
+pub(crate) use acp::ELEVATED_MODES;
+pub use acp::{INSTRUCTIONS_TAG, OFFERED_MODES, is_elevating_option};
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -401,6 +405,33 @@ pub struct AgentHandle {
 ///   offer, the stderr ring, the shutdown sequence): the module docs of `src/acp.rs`.
 pub fn spawn(cfg: AgentConfig) -> std::io::Result<AgentHandle> {
     acp::spawn(cfg)
+}
+
+/// Locks `m`, recovering from poisoning.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Debug log of raw protocol traffic (`>>` / `<<` / `!!`). Created with mode 0600 on Unix.
+#[derive(Clone)]
+pub(crate) struct RawLog(Arc<Mutex<File>>);
+
+impl RawLog {
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self(Arc::new(Mutex::new(file))))
+    }
+
+    pub(crate) fn line(&self, direction: &str, line: &str) {
+        let mut file = lock(&self.0);
+        let _ = writeln!(file, "{direction} {line}");
+    }
 }
 
 #[cfg(test)]

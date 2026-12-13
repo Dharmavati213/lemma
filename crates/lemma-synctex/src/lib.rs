@@ -8,7 +8,7 @@
 //! the page and y growing downwards; pages are 1-based.
 #![warn(missing_docs)]
 
-pub mod ffi;
+mod ffi;
 mod inputs;
 mod scanner;
 

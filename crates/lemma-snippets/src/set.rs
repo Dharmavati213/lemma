@@ -153,6 +153,20 @@ fn text_before<'a>(line_before: &'a str, prefix: &str) -> &'a str {
 #[derive(Clone, Debug)]
 pub struct SnippetSet {
     items: Vec<Compiled>,
+    /// Indices into `items` of auto snippets whose trigger ends with ASCII byte `b`,
+    /// ordered by `(Reverse(trigger.len()), Reverse(priority), index)` so the first match wins.
+    auto_ascii: Box<[Vec<usize>; 128]>,
+    /// Indices into `items` of auto snippets whose trigger ends with a non-ASCII byte,
+    /// in the same winning order.
+    auto_non_ascii: Vec<usize>,
+    /// Indices into `items` of manual (non-auto) snippets, in entry order.
+    manual_indices: Vec<usize>,
+    /// Indices into `items` of manual snippets whose trigger ends with ASCII byte `b`,
+    /// ordered identically to `auto_ascii` for O(bucket) exact-match lookups.
+    manual_ascii: Box<[Vec<usize>; 128]>,
+    /// Indices into `items` of manual snippets whose trigger ends with a non-ASCII byte,
+    /// in the same winning order.
+    manual_non_ascii: Vec<usize>,
 }
 
 /// A snippet that matches the text before the cursor.
@@ -169,10 +183,63 @@ pub struct SnippetMatch<'a> {
 }
 
 impl SnippetSet {
-    /// The 71 curated default snippets (`data/snippets.default.toml`, via include_str!).
+    /// The 101 curated default snippets (`data/snippets.default.toml`, via include_str!).
     pub fn defaults() -> Self {
         Self::from_toml(DEFAULTS_TOML)
             .expect("data/snippets.default.toml is valid (checked by the crate's tests)")
+    }
+
+    fn from_items(items: Vec<Compiled>) -> Self {
+        let mut auto_ascii: Box<[Vec<usize>; 128]> = Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut auto_non_ascii = Vec::new();
+        let mut manual_indices = Vec::new();
+        let mut manual_ascii: Box<[Vec<usize>; 128]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut manual_non_ascii = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            let last = *item
+                .def
+                .trigger
+                .as_bytes()
+                .last()
+                .expect("validated non-empty trigger");
+            if item.def.auto {
+                if last < 128 {
+                    auto_ascii[usize::from(last)].push(idx);
+                } else {
+                    auto_non_ascii.push(idx);
+                }
+            } else {
+                manual_indices.push(idx);
+                if last < 128 {
+                    manual_ascii[usize::from(last)].push(idx);
+                } else {
+                    manual_non_ascii.push(idx);
+                }
+            }
+        }
+        let sort_bucket = |bucket: &mut Vec<usize>| {
+            bucket.sort_unstable_by_key(|&i| {
+                let d = &items[i].def;
+                (Reverse(d.trigger.len()), Reverse(d.priority), i)
+            });
+        };
+        for bucket in auto_ascii.iter_mut() {
+            sort_bucket(bucket);
+        }
+        sort_bucket(&mut auto_non_ascii);
+        for bucket in manual_ascii.iter_mut() {
+            sort_bucket(bucket);
+        }
+        sort_bucket(&mut manual_non_ascii);
+        Self {
+            items,
+            auto_ascii,
+            auto_non_ascii,
+            manual_indices,
+            manual_ascii,
+            manual_non_ascii,
+        }
     }
 
     /// Parses a snippets.toml file. Every entry is validated; the first invalid one is reported.
@@ -184,7 +251,7 @@ impl SnippetSet {
             .into_iter()
             .map(Compiled::new)
             .collect::<Result<_, _>>()?;
-        Ok(Self { items })
+        Ok(Self::from_items(items))
     }
 
     /// User entries replace defaults with the same (trigger, context, auto).
@@ -200,7 +267,7 @@ impl SnippetSet {
                 .into_iter()
                 .filter(|c| !replaced.contains(&key(&c.def))),
         );
-        Self { items }
+        Self::from_items(items)
     }
 
     /// Number of snippets.
@@ -218,24 +285,48 @@ impl SnippetSet {
         self.items.iter()
     }
 
+    fn match_buckets(
+        &self,
+        ascii: &[Vec<usize>; 128],
+        non_ascii: &[usize],
+        line_before: &str,
+        ctx: &Context,
+    ) -> Option<SnippetMatch<'_>> {
+        let &last = line_before.as_bytes().last()?;
+        let bucket = if last < 128 {
+            &ascii[usize::from(last)]
+        } else {
+            non_ascii
+        };
+        for &idx in bucket {
+            let c = &self.items[idx];
+            let Some(before) = line_before.strip_suffix(c.def.trigger.as_str()) else {
+                continue;
+            };
+            // Each bucket is ordered by (longest trigger, highest priority, earliest entry),
+            // so the first matching candidate is the winner.
+            if c.fits(before, ctx) {
+                return Some(c.as_match(c.def.trigger.len()));
+            }
+        }
+        None
+    }
+
     /// Autosnippet check after ONE typed character. `line_before` = line text up to the cursor (inclusive of the typed char).
     /// Rules: never right after `\`; wordTrig (char before trigger not [A-Za-z0-9_] unless at line start);
     /// line_begin (only whitespace before the trigger); Cond::Math = `Context::Math`;
     /// Cond::Text = Text|TextInMath; never in Comment/Verbatim. The longest trigger wins, then the
     /// highest priority, then the earliest entry.
     pub fn auto_match(&self, line_before: &str, ctx: &Context) -> Option<SnippetMatch<'_>> {
-        let rank = |c: &Compiled| (c.def.trigger.len(), c.def.priority);
-        let mut best: Option<&Compiled> = None;
-        for c in self.items.iter().filter(|c| c.def.auto) {
-            let Some(before) = line_before.strip_suffix(c.def.trigger.as_str()) else {
-                continue;
-            };
-            // Strictly greater, so the earliest entry wins a tie.
-            if c.fits(before, ctx) && best.is_none_or(|b| rank(c) > rank(b)) {
-                best = Some(c);
-            }
-        }
-        best.map(|c| c.as_match(c.def.trigger.len()))
+        self.match_buckets(&self.auto_ascii, &self.auto_non_ascii, line_before, ctx)
+    }
+
+    /// The best manual (non-auto) snippet whose trigger is a suffix of `line_before` and fits the
+    /// position and context rules of [`Self::auto_match`]: longest trigger wins, then highest
+    /// priority, then earliest entry. `trigger_len` covers the whole trigger. Runs in O(bucket)
+    /// with zero heap allocations.
+    pub fn exact_manual_match(&self, line_before: &str, ctx: &Context) -> Option<SnippetMatch<'_>> {
+        self.match_buckets(&self.manual_ascii, &self.manual_non_ascii, line_before, ctx)
     }
 
     /// Manual snippets for the completion popup / Tab expansion: the non-auto snippets whose
@@ -246,9 +337,10 @@ impl SnippetSet {
     pub fn manual(&self, prefix: &str, line_before: &str, ctx: &Context) -> Vec<SnippetMatch<'_>> {
         let before = text_before(line_before, prefix);
         let mut out: Vec<_> = self
-            .items
+            .manual_indices
             .iter()
-            .filter(|c| !c.def.auto && c.def.trigger.starts_with(prefix) && c.fits(before, ctx))
+            .map(|&i| &self.items[i])
+            .filter(|c| c.def.trigger.starts_with(prefix) && c.fits(before, ctx))
             .map(|c| c.as_match(prefix.len()))
             .collect();
         out.sort_by_key(|m| Reverse(m.def.priority));
@@ -259,9 +351,10 @@ impl SnippetSet {
     /// Checks the manual line_begin snippets' position rules only, not their [`Cond`].
     pub fn is_exact_line_begin_trigger(&self, prefix: &str, line_before: &str) -> bool {
         let before = text_before(line_before, prefix);
-        self.items.iter().any(|c| {
-            !c.def.auto && c.def.line_begin && c.def.trigger == prefix && c.fits_position(before)
-        })
+        self.manual_indices
+            .iter()
+            .map(|&i| &self.items[i])
+            .any(|c| c.def.line_begin && c.def.trigger == prefix && c.fits_position(before))
     }
 }
 
@@ -271,7 +364,7 @@ mod tests {
 
     #[test]
     fn defaults_parse() {
-        assert_eq!(SnippetSet::defaults().len(), 71);
+        assert_eq!(SnippetSet::defaults().len(), 101);
     }
 
     #[test]
@@ -288,5 +381,128 @@ mod tests {
         assert_eq!(text_before("  thm", "thm"), "  ");
         assert_eq!(text_before("  ", "thm"), "  ");
         assert_eq!(text_before("x", ""), "x");
+    }
+
+    #[test]
+    fn non_ascii_auto_triggers_match_in_rank_order() {
+        let set = SnippetSet::from_toml(
+            "[[snippet]]\ntrigger = 'é'\nbody = 'short'\nauto = true\nword_trig = false\n\
+             [[snippet]]\ntrigger = 'aé'\nbody = 'long'\nauto = true\nword_trig = false\n",
+        )
+        .unwrap();
+        let m = set.auto_match("xaé", &Context::Text).unwrap();
+        assert_eq!(m.def.trigger, "aé");
+        let m = set.auto_match("xé", &Context::Text).unwrap();
+        assert_eq!(m.def.trigger, "é");
+    }
+
+    #[test]
+    fn exact_manual_match_ranking_and_context_checks() {
+        let set = SnippetSet::from_toml(
+            "[[snippet]]\ntrigger = 'sec'\nbody = 'low'\npriority = 10\n\
+             [[snippet]]\ntrigger = 'sec'\nbody = 'high'\npriority = 50\n\
+             [[snippet]]\ntrigger = 'sec'\nbody = 'tie-later'\npriority = 50\n\
+             [[snippet]]\ntrigger = 'ssec'\nbody = 'longer'\npriority = 1\n\
+             [[snippet]]\ntrigger = 'auto'\nbody = 'auto-only'\nauto = true\n\
+             [[snippet]]\ntrigger = 'lb'\nbody = 'line-begin'\nline_begin = true\n\
+             [[snippet]]\ntrigger = 'mm'\nbody = 'math-only'\ncontext = 'math'\n\
+             [[snippet]]\ntrigger = 'é'\nbody = 'short-u'\nword_trig = false\n\
+             [[snippet]]\ntrigger = 'aé'\nbody = 'long-u'\nword_trig = false\n",
+        )
+        .unwrap();
+        let math = Context::Math {
+            display: false,
+            env: None,
+        };
+
+        // Higher priority beats lower, earlier entry beats equal priority.
+        let m = set.exact_manual_match("see sec", &Context::Text).unwrap();
+        assert_eq!(m.def.body, "high");
+        assert_eq!(m.trigger_len, 3);
+
+        // Longest trigger beats shorter trigger even with lower priority.
+        let m = set.exact_manual_match("ssec", &Context::Text).unwrap();
+        assert_eq!(m.def.body, "longer");
+        assert_eq!(m.trigger_len, 4);
+
+        // word_trig, backslash, line_begin, auto-exclusion, and context checks.
+        assert!(set.exact_manual_match("insec", &Context::Text).is_none());
+        assert!(set.exact_manual_match("\\sec", &Context::Text).is_none());
+        assert!(set.exact_manual_match("auto", &Context::Text).is_none());
+        assert!(set.exact_manual_match("  lb", &Context::Text).is_some());
+        assert!(set.exact_manual_match("x lb", &Context::Text).is_none());
+        assert!(set.exact_manual_match("mm", &Context::Text).is_none());
+        assert!(set.exact_manual_match("mm", &math).is_some());
+        assert!(set.exact_manual_match("sec", &Context::Comment).is_none());
+        assert!(set.exact_manual_match("sec", &Context::Verbatim).is_none());
+        assert!(set.exact_manual_match("", &Context::Text).is_none());
+
+        // Non-ASCII manual bucket ranking.
+        let m = set.exact_manual_match("xaé", &Context::Text).unwrap();
+        assert_eq!(m.def.body, "long-u");
+        let m = set.exact_manual_match("xé", &Context::Text).unwrap();
+        assert_eq!(m.def.body, "short-u");
+    }
+
+    #[test]
+    fn exact_manual_match_matches_reference_on_defaults() {
+        let set = SnippetSet::defaults();
+        let naive = |line_before: &str, ctx: &Context| -> Option<(&str, usize, &str)> {
+            let mut best: Option<SnippetMatch<'_>> = None;
+            for compiled in set.iter().filter(|c| !c.def.auto) {
+                let trigger = compiled.def.trigger.as_str();
+                if !line_before.ends_with(trigger) {
+                    continue;
+                }
+                let found = set
+                    .manual(trigger, line_before, ctx)
+                    .into_iter()
+                    .find(|m| std::ptr::eq(m.def, &compiled.def));
+                let Some(m) = found else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|b| {
+                    (m.def.trigger.len(), m.def.priority) > (b.def.trigger.len(), b.def.priority)
+                }) {
+                    best = Some(m);
+                }
+            }
+            best.map(|m| (m.def.trigger.as_str(), m.trigger_len, m.def.body.as_str()))
+        };
+        let contexts = [
+            Context::Text,
+            Context::TextInMath,
+            Context::Math {
+                display: false,
+                env: None,
+            },
+            Context::Comment,
+            Context::Verbatim,
+        ];
+        let mut samples: Vec<String> = vec![
+            "".into(),
+            "  thm".into(),
+            "x thm".into(),
+            "  th".into(),
+            "eqs".into(),
+            "see sec".into(),
+            "insec".into(),
+            "\\sec".into(),
+            "x ff".into(),
+        ];
+        for c in set.iter() {
+            samples.push(c.def.trigger.clone());
+            samples.push(format!("  {}", c.def.trigger));
+            samples.push(format!("x {}", c.def.trigger));
+            samples.push(format!("x{}", c.def.trigger));
+        }
+        for ctx in &contexts {
+            for sample in &samples {
+                let fast = set
+                    .exact_manual_match(sample, ctx)
+                    .map(|m| (m.def.trigger.as_str(), m.trigger_len, m.def.body.as_str()));
+                assert_eq!(fast, naive(sample, ctx), "sample={sample:?} ctx={ctx:?}");
+            }
+        }
     }
 }

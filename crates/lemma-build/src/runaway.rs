@@ -27,7 +27,7 @@ pub fn locate_runaway(runaway_text: &str, sources: &[(PathBuf, String)]) -> Opti
         .collect();
     let mut len = needle.len();
     loop {
-        let prefix = &needle[..floor_char_boundary(&needle, len)];
+        let prefix = &needle[..needle.floor_char_boundary(len)];
         for ((path, _), source) in sources.iter().zip(&squashed) {
             if let Some(at) = source.text.find(prefix) {
                 return Some((path.clone(), source.line_of(at)));
@@ -113,13 +113,6 @@ impl Squashed {
         let line = self.line_starts.partition_point(|&start| start <= at);
         u32::try_from(line).unwrap_or(u32::MAX)
     }
-}
-
-fn floor_char_boundary(s: &str, mut at: usize) -> usize {
-    while !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
 }
 
 #[cfg(test)]

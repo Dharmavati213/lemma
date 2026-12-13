@@ -426,13 +426,6 @@ pub fn join_would_hang(buffer: &impl IsA<gtk::TextBuffer>, line: i32) -> bool {
     first.offset() >= tail.offset() && first.offset() < end.offset()
 }
 
-/// True for the ex command `:j[oin][!]` without a range or arguments.
-pub fn is_join_command(command: &str) -> bool {
-    let name = command.trim().trim_start_matches(':').trim();
-    let name = name.strip_suffix('!').unwrap_or(name);
-    matches!(name, "j" | "jo" | "joi" | "join")
-}
-
 /// An address of an ex range, as far as [`join_command_lines`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Address {
@@ -735,16 +728,6 @@ mod tests {
         );
         assert_eq!(s("/needle", "").mode, VimMode::CommandLine);
         assert_eq!(VimMode::VisualLine.label(), "V-LINE");
-    }
-
-    #[test]
-    fn join_commands() {
-        for command in [":j", "join", ":join!", " :jo "] {
-            assert!(is_join_command(command), "{command}");
-        }
-        for command in [":jumps", ":j 3", ":%j", ":w"] {
-            assert!(!is_join_command(command), "{command}");
-        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! All positions are byte offsets into the same `&[u8]`. The readers never panic on malformed input:
 //! they return `None` and let the caller resume scanning after the command.
 
+use crate::lex::utf8_len;
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -467,16 +468,6 @@ pub(crate) fn control_sequence(b: &[u8], i: usize) -> Option<(Range<usize>, usiz
         j += utf8_len(b[start]);
     }
     Some((start..j.min(b.len()), j.min(b.len())))
-}
-
-/// Length of the UTF-8 sequence that starts with `lead` (1 for any other byte).
-pub(crate) fn utf8_len(lead: u8) -> usize {
-    match lead {
-        0xf0..=0xff => 4,
-        0xe0..=0xef => 3,
-        0xc0..=0xdf => 2,
-        _ => 1,
-    }
 }
 
 /// Reads a defined command name: `\foo`, `{\foo}` or `{ \foo }`. Returns the name without the

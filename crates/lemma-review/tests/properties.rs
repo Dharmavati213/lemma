@@ -1125,7 +1125,7 @@ impl Buffer {
             }
             Step::AltU => {
                 self.recompute();
-                let action = self.s.review.undo_review_action(&self.s.text);
+                let action = self.s.review.undo_last_review_action(&self.s.text);
                 if let Some(UndoAction::Edits(edits)) = action {
                     self.act(&edits, Origin::Review);
                 }

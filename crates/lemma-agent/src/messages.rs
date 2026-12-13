@@ -64,20 +64,17 @@
 
 use crate::keys::ApiKey;
 use crate::{
-    AgentCmd, AgentEvent, AgentHandle, ConfigOpt, PromptBlock, StopReason, ToolCall, ToolContent,
-    ToolReply, ToolStatus, Usd, mcp,
+    AgentCmd, AgentEvent, AgentHandle, ConfigOpt, PromptBlock, RawLog, StopReason, ToolCall,
+    ToolContent, ToolReply, ToolStatus, Usd, mcp,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -451,6 +448,11 @@ enum Input {
         request: u64,
         event: HttpEvent,
     },
+    /// The editor answered (or dropped, `None`) a pending tool call.
+    ToolReply {
+        call: u64,
+        reply: Option<ToolReply>,
+    },
 }
 
 enum HttpEvent {
@@ -576,7 +578,7 @@ impl Agent {
                         // Cancel without a turn, permissions (never asked), config, modes.
                         let _ = self.turn_cmd(cmd);
                     }
-                    Input::Http { .. } => {}
+                    Input::Http { .. } | Input::ToolReply { .. } => {}
                 }
             }
         }));
@@ -690,7 +692,7 @@ impl Agent {
                     }
                 }
                 Some(Input::CmdsClosed) => return Some(Interrupt::Shutdown),
-                Some(Input::Http { .. }) | None => {}
+                Some(Input::Http { .. } | Input::ToolReply { .. }) | None => {}
             }
         }
         None
@@ -896,8 +898,9 @@ impl Agent {
     fn call_tool(&mut self, req: crate::EditorRequest) -> Result<ToolReply, Interrupt> {
         let deadline = Instant::now() + self.cfg.timeouts.for_request(&req);
         let (reply, rx) = mpsc::sync_channel(1);
+        let call_id = mcp::next_call_id();
         let call = ToolCall {
-            call: mcp::next_call_id(),
+            call: call_id,
             req,
             reply,
         };
@@ -907,29 +910,36 @@ impl Agent {
                 true,
             ));
         }
+        let inbox_tx = self.inbox_tx.clone();
+        if let Err(e) = thread::Builder::new()
+            .name("lemma-api-tool".into())
+            .spawn(move || {
+                let _ = inbox_tx.send(Input::ToolReply {
+                    call: call_id,
+                    reply: rx.recv().ok(),
+                });
+            })
+        {
+            return Ok(text_reply(
+                &format!("cannot wait for tool reply: {e}"),
+                true,
+            ));
+        }
         loop {
-            match rx.try_recv() {
-                Ok(reply) => return Ok(reply),
-                Err(TryRecvError::Disconnected) => {
-                    return Ok(text_reply(
-                        "the editor dropped the request without answering",
-                        true,
-                    ));
+            match self.next_input(Some(deadline)) {
+                Some(Input::ToolReply { call, reply }) if call == call_id => {
+                    return Ok(reply.unwrap_or_else(|| {
+                        text_reply("the editor dropped the request without answering", true)
+                    }));
                 }
-                Err(TryRecvError::Empty) => {}
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(text_reply(mcp::TIMEOUT_TEXT, true));
-            }
-            match self.next_input(Some((now + mcp::POLL_SLICE / 5).min(deadline))) {
                 Some(Input::Cmd(cmd)) => {
                     if let Some(i) = self.turn_cmd(cmd) {
                         return Err(i);
                     }
                 }
                 Some(Input::CmdsClosed) => return Err(Interrupt::Shutdown),
-                Some(Input::Http { .. }) | None => {}
+                Some(Input::Http { .. } | Input::ToolReply { .. }) => {}
+                None => return Ok(text_reply(mcp::TIMEOUT_TEXT, true)),
             }
         }
     }
@@ -1050,6 +1060,7 @@ impl Agent {
                     }
                 }
                 Input::CmdsClosed => break Err(Attempt::Interrupted(Interrupt::Shutdown)),
+                Input::ToolReply { .. } => {}
                 Input::Http { request, .. } if request != id => {}
                 Input::Http { event, .. } => match event {
                     HttpEvent::Status {
@@ -1678,30 +1689,6 @@ fn error_message(body: &str) -> String {
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| body.trim().chars().take(300).collect())
-}
-
-// ============================================================================== raw log
-
-/// Debug log of request bodies and SSE lines (0600). Never holds headers or the key.
-#[derive(Clone)]
-struct RawLog(Arc<Mutex<File>>);
-
-impl RawLog {
-    fn create(path: &Path) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path)?;
-        #[cfg(unix)]
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self(Arc::new(Mutex::new(file))))
-    }
-
-    fn line(&self, direction: &str, line: &str) {
-        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = writeln!(file, "{direction} {line}");
-    }
 }
 
 #[cfg(test)]

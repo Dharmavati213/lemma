@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 /// The word lists [`CompletionDb::builtin`] loads (with the packages they include): the LaTeX
 /// kernel, amsmath (with amstext, amsopn, amsbsy), amssymb (with amsfonts) and amsthm.
-pub const BUILTIN_PACKAGES: &[&str] = &[
+const BUILTIN_PACKAGES: &[&str] = &[
     "latex-document",
     "latex-dev",
     "amsmath",
@@ -58,7 +58,7 @@ impl Default for CompletionDb {
 }
 
 impl CompletionDb {
-    /// The built-in L1 tables: [`BUILTIN_PACKAGES`] and the packages they include.
+    /// The built-in L1 tables: the kernel, amsmath, amssymb, amsthm, and the packages they include.
     pub fn builtin() -> Self {
         let mut db = Self::empty();
         for name in BUILTIN_PACKAGES {
@@ -126,7 +126,7 @@ impl CompletionDb {
     }
 
     /// Whether the tables of `package` are loaded.
-    pub fn is_loaded(&self, package: &str) -> bool {
+    pub(crate) fn is_loaded(&self, package: &str) -> bool {
         self.loaded.iter().any(|p| p.name == package)
     }
 
@@ -140,31 +140,9 @@ impl CompletionDb {
         tables::packages()
     }
 
-    /// Whether `package`'s tables are static (the core packages that [`Self::builtin`] loads,
-    /// with their includes) rather than compressed.
-    pub fn is_static_package(package: &str) -> bool {
-        tables::is_static(package)
-    }
-
-    /// The packages whose compressed tables were decompressed so far in this process (by
-    /// [`Self::load_packages`] in any database), in order. Each is decompressed once.
-    pub fn decompressed_packages() -> Vec<&'static str> {
-        tables::decompressed()
-    }
-
-    /// The size in bytes of the compressed tables embedded in the binary.
-    pub fn packed_size() -> usize {
-        tables::packed_size()
-    }
-
     /// The number of distinct commands and environments loaded.
     pub fn counts(&self) -> (usize, usize) {
         (self.commands.len(), self.environments.len())
-    }
-
-    /// True when no tables are loaded.
-    pub fn is_empty(&self) -> bool {
-        self.loaded.is_empty()
     }
 
     /// Every loaded command, in load order.
@@ -227,37 +205,38 @@ impl CompletionDb {
 /// [`CompletionDb::load_packages`] as `class-<name>`.
 pub fn document_class(text: &str) -> Option<&str> {
     const CMD: &str = "\\documentclass";
-    let mut from = 0;
-    while let Some(found) = text[from..].find(CMD) {
-        let at = from + found;
-        from = at + CMD.len();
-        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-        if in_comment(&text[line_start..at]) {
+    const BEGIN_DOC: &str = "\\begin{document}";
+    let mut i = 0;
+    while let Some(off) = text[i..].find(['\\', '%']) {
+        i += off;
+        let tail = &text[i..];
+        if tail.starts_with('%') {
+            i += tail.find('\n').map_or(tail.len(), |n| n + 1);
             continue;
         }
-        if text[..at].contains("\\begin{document}") {
+        if let Some(after) = tail.strip_prefix(CMD) {
+            if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let mut rest = skip_blanks(after);
+                if let Some(options) = rest.strip_prefix('[') {
+                    rest = skip_blanks(&options[options.find(']')? + 1..]);
+                }
+                let arg = rest.strip_prefix('{')?;
+                let name = arg[..arg.find('}')?].trim();
+                return (!name.is_empty()).then_some(name);
+            }
+            i += CMD.len();
+            continue;
+        }
+        if tail.starts_with(BEGIN_DOC) {
             return None;
         }
-        let mut rest = skip_blanks(&text[from..]);
-        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            continue; // `\documentclassx`
+        // Step past `\` and the following character (`\%`, `\\`, etc.).
+        i += 1;
+        if let Some(ch) = text[i..].chars().next() {
+            i += ch.len_utf8();
         }
-        if let Some(options) = rest.strip_prefix('[') {
-            rest = skip_blanks(&options[options.find(']')? + 1..]);
-        }
-        let arg = rest.strip_prefix('{')?;
-        let name = arg[..arg.find('}')?].trim();
-        return (!name.is_empty()).then_some(name);
     }
     None
-}
-
-/// Whether text that ends a line prefix contains an unescaped `%` (the rest is a comment).
-fn in_comment(line_prefix: &str) -> bool {
-    let b = line_prefix.as_bytes();
-    b.iter().enumerate().any(|(i, &c)| {
-        c == b'%' && b[..i].iter().rev().take_while(|&&p| p == b'\\').count() % 2 == 0
-    })
 }
 
 /// `s` without leading whitespace and `%` comments.
@@ -318,6 +297,9 @@ mod tests {
             "amsthm",
         ] {
             assert!(loaded.contains(&p), "{p} not loaded: {loaded:?}");
+        }
+        for p in &loaded {
+            assert!(tables::is_static(p), "{p} is not static");
         }
         assert!(!db.is_loaded("hyperref"));
         assert!(db.command("frac").is_some());

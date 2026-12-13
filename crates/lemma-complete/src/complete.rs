@@ -7,10 +7,11 @@ use crate::text::{detex, short_authors, truncate};
 use crate::{CompletionDb, CompletionRequest, Insert, Item, ItemKind, Mode, WordList};
 use frizbee::{CaseMatching, Config, Matcher, Matching, SortStrategy};
 use lemma_snippets::{Chunk, SnippetSet, parse_body};
-use lemma_syntax::{BibEntry, Label, MacroDef, ProjectIndex};
+use lemma_syntax::{AuxInfo, BibEntry, FileIndex, Label, MacroDef, ProjectIndex};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 /// At most this many items are proposed.
 pub const MAX_ITEMS: usize = 50;
@@ -29,8 +30,10 @@ const WORD_PENALTY: i32 = -8;
 /// Commands the word lists mark unusual (`#*`) come after the usual ones; they are not offered
 /// before a letter is typed.
 const UNUSUAL_PENALTY: i32 = -10;
-/// `\eqref` prefers labels of equations.
-const EQREF_BONUS: i32 = 4;
+/// `\eqref` prefers labels of equations decisively over non-equation labels (above `PROJECT_BONUS`).
+const EQREF_BONUS: i32 = 20;
+/// Direct key/name matches for labels and citations outrank metadata-only haystack matches.
+const KEY_MATCH_BONUS: i32 = 32;
 /// In math, commands and environments of no particular mode that belong in text (`\frame`,
 /// `\footref`, `itemize`) come after the ones that belong in formulas (a two-letter prefix
 /// match scores about 44, so `\fr` lists them after `\mathfrak`; a name typed in full still
@@ -48,8 +51,15 @@ const EQUATION_ENVS: &[&str] = &[
     "multline",
     "flalign",
     "alignat",
+    "xalignat",
+    "xxalignat",
     "eqnarray",
     "subequations",
+    "dmath",
+    "dgroup",
+    "IEEEeqnarray",
+    "empheq",
+    "numcases",
 ];
 
 /// Image extensions offered after `\includegraphics`.
@@ -75,6 +85,313 @@ pub struct Completer {
     tick: u64,
     /// Project files relative to the root directory, `/`-separated.
     files: Vec<String>,
+    /// Derived project sets cached by `Arc`/`Weak` pointer identity on [`ProjectIndex`].
+    cache: ProjectCache,
+}
+
+#[derive(Debug, Default)]
+struct ProjectCache {
+    files_gen: u64,
+    files: Option<FilesCache>,
+    labels: Option<LabelsCache>,
+    bibs: Option<BibsCache>,
+}
+
+impl Clone for ProjectCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug)]
+struct FilesCache {
+    stamp: Vec<(PathBuf, Weak<FileIndex>)>,
+    /// User macros (excluding `@`), first definition of each name.
+    user_macro_names: Vec<Box<str>>,
+    /// `(file_idx, macro_idx)` into `idx.files.values()` for each entry in `user_macro_names`.
+    user_macro_locs: Vec<(usize, usize)>,
+    user_macro_set: HashSet<Box<str>>,
+    /// User environments and theorems, first definition of each name.
+    user_env_names: Vec<Box<str>>,
+    user_env_locs: Vec<(usize, usize)>,
+    user_env_set: HashSet<Box<str>>,
+    /// All environment names used in the project.
+    used_envs: HashSet<Box<str>>,
+    /// Sorted unique environment names used in the project that are not in `user_env_set`.
+    used_non_user_envs: Vec<Box<str>>,
+    /// All label names referenced in `\ref` etc.
+    referenced_labels: HashSet<Box<str>>,
+    /// All citation keys cited in `\cite` etc.
+    cited_keys: HashSet<Box<str>>,
+    /// Deduplicated labels from `idx.files` (path order, then line order).
+    file_label_names: Vec<Box<str>>,
+    file_label_locs: Vec<(usize, usize)>,
+    file_label_set: HashSet<Box<str>>,
+    /// Display titles declared by `\newtheorem{env}{Title}` / `\declaretheorem`, keyed by env name.
+    theorem_titles: HashMap<Box<str>, Box<str>>,
+}
+
+#[derive(Debug)]
+struct LabelsCache {
+    files_gen: u64,
+    aux_stamp: Weak<AuxInfo>,
+    names: Vec<Box<str>>,
+    /// Normalized search haystacks: `name + aux_number + detex(title)`.
+    haystacks: Vec<Box<str>>,
+    /// `Some((file_idx, label_idx))` for file-defined labels, `None` for `.aux`-only labels.
+    defs: Vec<Option<(usize, usize)>>,
+}
+
+#[derive(Debug)]
+struct BibsCache {
+    stamp: Vec<(PathBuf, Weak<Vec<BibEntry>>)>,
+    keys: Vec<Box<str>>,
+    /// Normalized search haystacks: `key + detex(author) + year + detex(title)`.
+    haystacks: Vec<Box<str>>,
+    /// `(bib_idx, entry_idx)` into `idx.bibs.values()`.
+    locs: Vec<(usize, usize)>,
+}
+
+fn files_match(stamp: &[(PathBuf, Weak<FileIndex>)], idx: &ProjectIndex) -> bool {
+    stamp.len() == idx.files.len()
+        && stamp
+            .iter()
+            .zip(idx.files.iter())
+            .all(|((p, w), (ip, arc))| p == ip && std::ptr::eq(w.as_ptr(), Arc::as_ptr(arc)))
+}
+
+impl ProjectCache {
+    fn ensure_files(&mut self, idx: &ProjectIndex) {
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|c| files_match(&c.stamp, idx))
+        {
+            return;
+        }
+        self.files_gen = self.files_gen.wrapping_add(1);
+        let stamp = idx
+            .files
+            .iter()
+            .map(|(p, arc)| (p.clone(), Arc::downgrade(arc)))
+            .collect();
+        let mut user_macro_names = Vec::new();
+        let mut user_macro_locs = Vec::new();
+        let mut user_macro_set: HashSet<Box<str>> = HashSet::new();
+        let mut user_env_names = Vec::new();
+        let mut user_env_locs = Vec::new();
+        let mut user_env_set: HashSet<Box<str>> = HashSet::new();
+        let mut used_envs: HashSet<Box<str>> = HashSet::new();
+        let mut referenced_labels: HashSet<Box<str>> = HashSet::new();
+        let mut cited_keys: HashSet<Box<str>> = HashSet::new();
+        let mut file_label_names = Vec::new();
+        let mut file_label_locs = Vec::new();
+        let mut file_label_set: HashSet<Box<str>> = HashSet::new();
+        let mut theorem_titles: HashMap<Box<str>, Box<str>> = HashMap::new();
+
+        for (fi, file) in idx.files.values().enumerate() {
+            for (mi, m) in file.macros.iter().enumerate() {
+                if m.name.is_empty() {
+                    continue;
+                }
+                if m.is_env || m.is_theorem {
+                    if m.is_theorem
+                        && !theorem_titles.contains_key(m.name.as_str())
+                        && let Some(body) = m.body.as_deref()
+                    {
+                        let title = detex(body);
+                        if !title.is_empty() {
+                            theorem_titles
+                                .insert(Box::from(m.name.as_str()), title.into_boxed_str());
+                        }
+                    }
+                    if !user_env_set.contains(m.name.as_str()) {
+                        let name: Box<str> = Box::from(m.name.as_str());
+                        user_env_set.insert(name.clone());
+                        user_env_names.push(name);
+                        user_env_locs.push((fi, mi));
+                    }
+                } else if !m.name.contains('@') && !user_macro_set.contains(m.name.as_str()) {
+                    let name: Box<str> = Box::from(m.name.as_str());
+                    user_macro_set.insert(name.clone());
+                    user_macro_names.push(name);
+                    user_macro_locs.push((fi, mi));
+                }
+            }
+            for e in &file.envs {
+                if !used_envs.contains(e.name.as_str()) {
+                    used_envs.insert(Box::from(e.name.as_str()));
+                }
+            }
+            for r in &file.refs {
+                for name in &r.names {
+                    if !referenced_labels.contains(name.as_str()) {
+                        referenced_labels.insert(Box::from(name.as_str()));
+                    }
+                }
+            }
+            for c in &file.cites {
+                for key in &c.keys {
+                    if !cited_keys.contains(key.as_str()) {
+                        cited_keys.insert(Box::from(key.as_str()));
+                    }
+                }
+            }
+            for (li, label) in file.labels.iter().enumerate() {
+                if !file_label_set.contains(label.name.as_str()) {
+                    let name: Box<str> = Box::from(label.name.as_str());
+                    file_label_set.insert(name.clone());
+                    file_label_names.push(name);
+                    file_label_locs.push((fi, li));
+                }
+            }
+        }
+
+        let mut used_non_user_envs: Vec<Box<str>> = used_envs
+            .iter()
+            .filter(|n| !user_env_set.contains(n.as_ref()))
+            .cloned()
+            .collect();
+        used_non_user_envs.sort_unstable();
+
+        self.files = Some(FilesCache {
+            stamp,
+            user_macro_names,
+            user_macro_locs,
+            user_macro_set,
+            user_env_names,
+            user_env_locs,
+            user_env_set,
+            used_envs,
+            used_non_user_envs,
+            referenced_labels,
+            cited_keys,
+            file_label_names,
+            file_label_locs,
+            file_label_set,
+            theorem_titles,
+        });
+    }
+
+    fn ensure_labels(&mut self, idx: &ProjectIndex) {
+        self.ensure_files(idx);
+        let fresh = self.labels.as_ref().is_some_and(|c| {
+            c.files_gen == self.files_gen
+                && std::ptr::eq(c.aux_stamp.as_ptr(), Arc::as_ptr(&idx.aux))
+        });
+        if fresh {
+            return;
+        }
+        let files_cache = self.files.as_ref().expect("ensure_files populated cache");
+        let files: Vec<&FileIndex> = idx.files.values().map(Arc::as_ref).collect();
+        let cap = files_cache.file_label_names.len() + idx.aux.labels.len();
+        let mut names = Vec::with_capacity(cap);
+        let mut haystacks = Vec::with_capacity(cap);
+        let mut defs = Vec::with_capacity(cap);
+        for (name, &(fi, li)) in files_cache
+            .file_label_names
+            .iter()
+            .zip(&files_cache.file_label_locs)
+        {
+            let label = &files[fi].labels[li];
+            let mut hay = String::from(name.as_ref());
+            if let Some((number, _)) = idx.aux.labels.get(name.as_ref())
+                && !number.is_empty()
+            {
+                hay.push(' ');
+                hay.push_str(number);
+            }
+            if let Some(title) = label.title.as_deref() {
+                let t = detex(title);
+                if !t.is_empty() {
+                    hay.push(' ');
+                    hay.push_str(&t);
+                }
+            }
+            names.push(name.clone());
+            haystacks.push(hay.into_boxed_str());
+            defs.push(Some((fi, li)));
+        }
+        for (name, (number, _)) in &idx.aux.labels {
+            if !files_cache.file_label_set.contains(name.as_str()) {
+                let mut hay = name.clone();
+                if !number.is_empty() {
+                    hay.push(' ');
+                    hay.push_str(number);
+                }
+                names.push(Box::from(name.as_str()));
+                haystacks.push(hay.into_boxed_str());
+                defs.push(None);
+            }
+        }
+        self.labels = Some(LabelsCache {
+            files_gen: self.files_gen,
+            aux_stamp: Arc::downgrade(&idx.aux),
+            names,
+            haystacks,
+            defs,
+        });
+    }
+
+    fn ensure_bibs(&mut self, idx: &ProjectIndex) {
+        let fresh = self.bibs.as_ref().is_some_and(|c| {
+            c.stamp.len() == idx.bibs.len()
+                && c.stamp
+                    .iter()
+                    .zip(idx.bibs.iter())
+                    .all(|((p, w), (ip, arc))| {
+                        p == ip && std::ptr::eq(w.as_ptr(), Arc::as_ptr(arc))
+                    })
+        });
+        if fresh {
+            return;
+        }
+        let stamp = idx
+            .bibs
+            .iter()
+            .map(|(p, arc)| (p.clone(), Arc::downgrade(arc)))
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut keys = Vec::new();
+        let mut haystacks = Vec::new();
+        let mut locs = Vec::new();
+        for (bi, bib) in idx.bibs.values().enumerate() {
+            for (ei, entry) in bib.iter().enumerate() {
+                if seen.insert(entry.key.as_str()) {
+                    let mut hay = String::from(entry.key.as_str());
+                    if let Some(author) = entry.author.as_deref() {
+                        let a = detex(author);
+                        if !a.is_empty() {
+                            hay.push(' ');
+                            hay.push_str(&a);
+                        }
+                    }
+                    if let Some(year) = entry.year.as_deref()
+                        && !year.is_empty()
+                    {
+                        hay.push(' ');
+                        hay.push_str(year);
+                    }
+                    if let Some(title) = entry.title.as_deref() {
+                        let t = detex(title);
+                        if !t.is_empty() {
+                            hay.push(' ');
+                            hay.push_str(&t);
+                        }
+                    }
+                    keys.push(Box::from(entry.key.as_str()));
+                    haystacks.push(hay.into_boxed_str());
+                    locs.push((bi, ei));
+                }
+            }
+        }
+        self.bibs = Some(BibsCache {
+            stamp,
+            keys,
+            haystacks,
+            locs,
+        });
+    }
 }
 
 impl Default for Completer {
@@ -166,6 +483,46 @@ fn matches<S: AsRef<str>>(needle: &str, haystacks: &[S], config: &Config) -> Vec
         .collect()
 }
 
+/// Matches `needle` against primary `keys` (receiving [`KEY_MATCH_BONUS`]) and falls back to
+/// secondary metadata `haystacks` for entries whose key did not match directly.
+fn match_key_or_haystack<S: AsRef<str>>(
+    needle: &str,
+    keys: &[S],
+    haystacks: &[S],
+    config: &Config,
+) -> Vec<(usize, i32)> {
+    if needle.is_empty() {
+        return (0..keys.len()).map(|i| (i, 0)).collect();
+    }
+    let key_hits = matches(needle, keys, config);
+    let hay_hits = matches(needle, haystacks, config);
+    let mut out = Vec::with_capacity(hay_hits.len().max(key_hits.len()));
+    let (mut ki, mut hi) = (0, 0);
+    while ki < key_hits.len() || hi < hay_hits.len() {
+        match (key_hits.get(ki), hay_hits.get(hi)) {
+            (Some(&(k_idx, k_score)), Some(&(h_idx, _))) if k_idx == h_idx => {
+                out.push((k_idx, k_score + KEY_MATCH_BONUS));
+                ki += 1;
+                hi += 1;
+            }
+            (Some(&(k_idx, k_score)), Some(&(h_idx, _))) if k_idx < h_idx => {
+                out.push((k_idx, k_score + KEY_MATCH_BONUS));
+                ki += 1;
+            }
+            (Some(&(k_idx, k_score)), None) => {
+                out.push((k_idx, k_score + KEY_MATCH_BONUS));
+                ki += 1;
+            }
+            (_, Some(&(h_idx, h_score))) => {
+                out.push((h_idx, h_score));
+                hi += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
 impl Completer {
     /// A completer with no recency history.
     pub fn new() -> Self {
@@ -174,6 +531,7 @@ impl Completer {
             others: HashMap::new(),
             tick: 0,
             files: Vec::new(),
+            cache: ProjectCache::default(),
         }
     }
 
@@ -225,9 +583,23 @@ impl Completer {
         out: &mut Vec<Item>,
     ) {
         out.clear();
+        let target = request::target(db, req);
+        match &target {
+            Target::Command(_) | Target::Environment(_) | Target::Word(_) => {
+                self.cache.ensure_files(idx);
+            }
+            Target::Ref(_) => {
+                self.cache.ensure_labels(idx);
+            }
+            Target::Cite => {
+                self.cache.ensure_files(idx);
+                self.cache.ensure_bibs(idx);
+            }
+            Target::None | Target::File(_) | Target::Package(_) => {}
+        }
         let mut cands = Vec::new();
         let needle = req.prefix;
-        match request::target(db, req) {
+        match target {
             Target::None => {}
             Target::Command(mode) => self.commands(db, idx, words, needle, mode, &mut cands),
             Target::Environment(mode) => self.environments(db, idx, needle, mode, &mut cands),
@@ -238,7 +610,8 @@ impl Completer {
             Target::Word(mode) => self.words(snippets, idx, words, req, mode, &mut cands),
         }
         select_best(&mut cands, MAX_ITEMS);
-        out.extend(cands.into_iter().map(|c| c.into_item(idx)));
+        let theorem_titles = self.cache.files.as_ref().map(|f| &f.theorem_titles);
+        out.extend(cands.into_iter().map(|c| c.into_item(idx, theorem_titles)));
     }
 
     /// Boosts `label` in later rankings.
@@ -300,7 +673,7 @@ impl Completer {
     }
 
     fn commands<'a>(
-        &self,
+        &'a self,
         db: &'a CompletionDb,
         idx: &'a ProjectIndex,
         words: &WordList,
@@ -309,10 +682,11 @@ impl Completer {
         out: &mut Vec<Cand<'a>>,
     ) {
         let config = fuzzy_config(needle);
-        let user = user_macros(idx);
-        let user_names: Vec<&str> = user.iter().map(|m| m.name.as_str()).collect();
-        for (i, score) in matches(needle, &user_names, &config) {
-            let m = user[i];
+        let cache = self.cache.files.as_ref().expect("files cache populated");
+        let files: Vec<&'a FileIndex> = idx.files.values().map(Arc::as_ref).collect();
+        for (i, score) in matches(needle, &cache.user_macro_names, &config) {
+            let (fi, mi) = cache.user_macro_locs[i];
+            let m = &files[fi].macros[mi];
             let macro_mode = if m.is_math_operator {
                 Mode::MathOnly
             } else {
@@ -328,11 +702,10 @@ impl Completer {
             }
             push_ranked(out, score, common.rank, &m.name, Src::UserMacro(m));
         }
-        let user_set: HashSet<&str> = user_names.into_iter().collect();
         for (i, score) in matches(needle, &db.command_names, &config) {
             let DbCmd { cmd, builtin } = db.commands[i];
             let name = cmd.entry.name;
-            if user_set.contains(name)
+            if cache.user_macro_set.contains(name)
                 || !mode_allows(cmd.entry.mode, mode)
                 || (cmd.unusual && needle.is_empty())
             {
@@ -357,7 +730,7 @@ impl Completer {
     }
 
     fn environments<'a>(
-        &self,
+        &'a self,
         db: &'a CompletionDb,
         idx: &'a ProjectIndex,
         needle: &str,
@@ -365,25 +738,21 @@ impl Completer {
         out: &mut Vec<Cand<'a>>,
     ) {
         let config = fuzzy_config(needle);
-        let used: HashSet<&str> = idx
-            .files
-            .values()
-            .flat_map(|f| f.envs.iter().map(|e| e.name.as_str()))
-            .collect();
+        let cache = self.cache.files.as_ref().expect("files cache populated");
+        let files: Vec<&'a FileIndex> = idx.files.values().map(Arc::as_ref).collect();
         // The bonuses every source shares, and the common.txt rank.
         let shared = |name: &str| {
             let common = tables::common_environment(name);
-            let used = if used.contains(name) {
+            let used = if cache.used_envs.contains(name) {
                 PROJECT_BONUS
             } else {
                 0
             };
             (common.bonus + self.other_recency(name) + used, common.rank)
         };
-        let user = user_environments(idx);
-        let user_names: Vec<&str> = user.iter().map(|m| m.name.as_str()).collect();
-        for (i, score) in matches(needle, &user_names, &config) {
-            let m = user[i];
+        for (i, score) in matches(needle, &cache.user_env_names, &config) {
+            let (fi, mi) = cache.user_env_locs[i];
+            let m = &files[fi].macros[mi];
             // A theorem is a paragraph of text.
             let env_mode = if m.is_theorem {
                 Mode::TextOnly
@@ -396,11 +765,10 @@ impl Completer {
                 push_ranked(out, score, rank, &m.name, Src::UserEnv(m));
             }
         }
-        let user_set: HashSet<&str> = user_names.into_iter().collect();
         for (i, score) in matches(needle, &db.environment_names, &config) {
             let DbEnv { env, builtin } = db.environments[i];
             let name = env.entry.name;
-            if user_set.contains(name)
+            if cache.user_env_set.contains(name)
                 || !mode_allows(env.mode, mode)
                 || (env.unusual && needle.is_empty())
             {
@@ -419,12 +787,11 @@ impl Completer {
             }
             push_ranked(out, score, rank, name, Src::Env(env));
         }
-        let unknown: Vec<&str> = used
+        let unknown: Vec<&'a str> = cache
+            .used_non_user_envs
             .iter()
-            .copied()
-            .filter(|n| !user_set.contains(n) && db.environment(n).is_none())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .map(Box::as_ref)
+            .filter(|n| db.environment(n).is_none())
             .collect();
         for (i, score) in matches(needle, &unknown, &config) {
             let name = unknown[i];
@@ -433,69 +800,52 @@ impl Completer {
         }
     }
 
-    fn labels<'a>(&self, idx: &'a ProjectIndex, cmd: &str, needle: &str, out: &mut Vec<Cand<'a>>) {
-        let mut seen = HashSet::new();
-        let mut names: Vec<&str> = Vec::new();
-        let mut defs: Vec<Option<&Label>> = Vec::new();
-        for (_, label) in idx.all_labels() {
-            if seen.insert(label.name.as_str()) {
-                names.push(&label.name);
-                defs.push(Some(label));
-            }
-        }
-        // Labels known only from the last build (files that are not indexed).
-        for name in idx.aux.labels.keys() {
-            if seen.insert(name.as_str()) {
-                names.push(name);
-                defs.push(None);
-            }
-        }
-        let referenced: HashSet<&str> = idx
-            .files
-            .values()
-            .flat_map(|f| {
-                f.refs
-                    .iter()
-                    .flat_map(|r| r.names.iter().map(String::as_str))
-            })
-            .collect();
+    fn labels<'a>(
+        &'a self,
+        idx: &'a ProjectIndex,
+        cmd: &str,
+        needle: &str,
+        out: &mut Vec<Cand<'a>>,
+    ) {
+        let files_cache = self.cache.files.as_ref().expect("files cache populated");
+        let labels_cache = self.cache.labels.as_ref().expect("labels cache populated");
+        let files: Vec<&'a FileIndex> = idx.files.values().map(Arc::as_ref).collect();
         let eqref = cmd.trim_end_matches('*').eq_ignore_ascii_case("eqref");
-        for (i, score) in matches(needle, &names, &fuzzy_config(needle)) {
-            let (name, def) = (names[i], defs[i]);
+        let config = fuzzy_config(needle);
+        for (i, score) in match_key_or_haystack(
+            needle,
+            &labels_cache.names,
+            &labels_cache.haystacks,
+            &config,
+        ) {
+            let name: &'a str = &labels_cache.names[i];
+            let def = labels_cache.defs[i].map(|(fi, li)| &files[fi].labels[li]);
             let mut score = score + self.other_recency(name);
-            if referenced.contains(name) {
+            if files_cache.referenced_labels.contains(name) {
                 score += PROJECT_BONUS;
             }
-            if eqref && def.is_some_and(|d| is_equation_env(d.env.as_deref())) {
+            if eqref && is_equation_label(name, def.and_then(|d| d.env.as_deref())) {
                 score += EQREF_BONUS;
             }
             push(out, score, "", Src::Label { name, def });
         }
     }
 
-    fn citations<'a>(&self, idx: &'a ProjectIndex, needle: &str, out: &mut Vec<Cand<'a>>) {
-        let mut seen = HashSet::new();
-        let entries: Vec<&BibEntry> = idx
-            .all_bib()
-            .into_iter()
-            .filter(|e| seen.insert(e.key.as_str()))
-            .collect();
-        let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
-        let cited: HashSet<&str> = idx
-            .files
-            .values()
-            .flat_map(|f| {
-                f.cites
-                    .iter()
-                    .flat_map(|c| c.keys.iter().map(String::as_str))
-            })
-            .collect();
-        for (i, score) in matches(needle, &keys, &fuzzy_config(needle)) {
-            let mut score = score + self.other_recency(keys[i]);
-            if cited.contains(keys[i]) {
+    fn citations<'a>(&'a self, idx: &'a ProjectIndex, needle: &str, out: &mut Vec<Cand<'a>>) {
+        let files_cache = self.cache.files.as_ref().expect("files cache populated");
+        let bibs_cache = self.cache.bibs.as_ref().expect("bibs cache populated");
+        let bibs: Vec<&'a [BibEntry]> = idx.bibs.values().map(|v| v.as_slice()).collect();
+        let config = fuzzy_config(needle);
+        for (i, score) in
+            match_key_or_haystack(needle, &bibs_cache.keys, &bibs_cache.haystacks, &config)
+        {
+            let key = &bibs_cache.keys[i];
+            let (bi, ei) = bibs_cache.locs[i];
+            let mut score = score + self.other_recency(key);
+            if files_cache.cited_keys.contains(key.as_ref()) {
                 score += PROJECT_BONUS;
             }
-            push(out, score, "", Src::Cite(entries[i]));
+            push(out, score, "", Src::Cite(&bibs[bi][ei]));
         }
     }
 
@@ -544,9 +894,18 @@ impl Completer {
     ) {
         let prefix = req.prefix;
         let manual = snippets.manual(prefix, req.line_before, req.ctx);
+        let files_cache = self.cache.files.as_ref().expect("files cache populated");
         let chunks_of = |m: &lemma_snippets::SnippetMatch<'a>| -> &'a [Chunk] {
             match (m.def.required_macro(), m.alt_chunks) {
-                (Some(name), Some(alt)) if !macro_defined(idx, name) => alt,
+                (Some(name), Some(alt))
+                    if !(if name.contains('@') {
+                        macro_defined(idx, name)
+                    } else {
+                        files_cache.user_macro_set.contains(name)
+                    }) =>
+                {
+                    alt
+                }
                 _ => m.chunks,
             }
         };
@@ -579,16 +938,18 @@ impl Completer {
         if mode != ModeCtx::Text || prefix.chars().count() < MIN_WORD_PREFIX {
             return;
         }
-        let list = words.words();
+        let config = prefix_config();
         let mut found: Vec<Cand<'a>> = Vec::new();
-        for (i, score) in matches(prefix, list, &prefix_config()) {
-            let word: &'a str = &list[i];
-            if word == prefix {
-                continue;
+        words.for_each_word_slice(|list| {
+            for (i, score) in matches(prefix, list, &config) {
+                let word: &'a str = &list[i];
+                if word == prefix {
+                    continue;
+                }
+                let score = score + WORD_PENALTY + self.other_recency(word);
+                push(&mut found, score, word, Src::Word(word));
             }
-            let score = score + WORD_PENALTY + self.other_recency(word);
-            push(&mut found, score, word, Src::Word(word));
-        }
+        });
         select_best(&mut found, MAX_WORDS);
         let base = out.len() as u32;
         out.extend(found.into_iter().enumerate().map(|(i, mut c)| {
@@ -634,30 +995,6 @@ fn select_best(cands: &mut Vec<Cand>, n: usize) {
     cands.sort_unstable_by(rank);
 }
 
-/// The project's macros (not environments or theorems), first definition of each name.
-/// Internal names (`\my@helper`, from a local package or a `\makeatletter` block) are left out:
-/// a document can only use them between `\makeatletter` and `\makeatother`.
-fn user_macros(idx: &ProjectIndex) -> Vec<&MacroDef> {
-    let mut seen = HashSet::new();
-    idx.files
-        .values()
-        .flat_map(|f| f.macros.iter())
-        .filter(|m| !m.is_env && !m.is_theorem && !m.name.is_empty() && !m.name.contains('@'))
-        .filter(|m| seen.insert(m.name.as_str()))
-        .collect()
-}
-
-/// The project's environments and theorems, first definition of each name.
-fn user_environments(idx: &ProjectIndex) -> Vec<&MacroDef> {
-    let mut seen = HashSet::new();
-    idx.files
-        .values()
-        .flat_map(|f| f.macros.iter())
-        .filter(|m| (m.is_env || m.is_theorem) && !m.name.is_empty())
-        .filter(|m| seen.insert(m.name.as_str()))
-        .collect()
-}
-
 /// Whether the project defines macro `name` (for a snippet's `if_undefined` body).
 fn macro_defined(idx: &ProjectIndex, name: &str) -> bool {
     idx.files.values().any(|f| {
@@ -669,6 +1006,14 @@ fn macro_defined(idx: &ProjectIndex, name: &str) -> bool {
 
 fn is_equation_env(env: Option<&str>) -> bool {
     env.is_some_and(|e| EQUATION_ENVS.contains(&e.trim_end_matches('*')))
+}
+
+fn is_equation_label(name: &str, env: Option<&str>) -> bool {
+    is_equation_env(env)
+        || name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("eq:"))
+        || name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("eqn:"))
 }
 
 /// The `.tex` and `.bib` files of the index, relative to their common directory.
@@ -727,7 +1072,11 @@ fn file_insert(cmd: &str, file: &str) -> Option<String> {
 }
 
 impl Cand<'_> {
-    fn into_item(self, idx: &ProjectIndex) -> Item {
+    fn into_item(
+        self,
+        idx: &ProjectIndex,
+        theorem_titles: Option<&HashMap<Box<str>, Box<str>>>,
+    ) -> Item {
         let score = self.score;
         let item = |label: String, insert: Insert, kind, detail, glyph| Item {
             label,
@@ -823,7 +1172,7 @@ impl Cand<'_> {
                 name.to_owned(),
                 Insert::Text(name.to_owned()),
                 ItemKind::Label,
-                label_detail(idx, name, def),
+                label_detail(idx, name, def, theorem_titles),
                 None,
             ),
             Src::Cite(entry) => item(
@@ -863,22 +1212,36 @@ fn insert_of(body: &str) -> Insert {
     }
 }
 
-/// `3.2 · theorem · Main result`, `(1) · equation`: the `.aux` number (in parentheses for
-/// equations), the environment and the title.
-fn label_detail(idx: &ProjectIndex, name: &str, def: Option<&Label>) -> Option<String> {
+/// `3.2 · Theorem · Main result`, `(1) · equation`: the `.aux` number (in parentheses for
+/// equations), the environment (resolved to its `\newtheorem` display title when abbreviated) and
+/// the title.
+fn label_detail(
+    idx: &ProjectIndex,
+    name: &str,
+    def: Option<&Label>,
+    theorem_titles: Option<&HashMap<Box<str>, Box<str>>>,
+) -> Option<String> {
     let env = def.and_then(|d| d.env.as_deref());
     let mut parts = Vec::new();
     if let Some((number, _)) = idx.aux.labels.get(name)
         && !number.is_empty()
     {
-        parts.push(if is_equation_env(env) {
+        parts.push(if is_equation_label(name, env) {
             format!("({number})")
         } else {
             number.clone()
         });
     }
     if let Some(env) = env {
-        parts.push(env.to_owned());
+        let display = theorem_titles
+            .and_then(|map| {
+                map.get(env)
+                    .or_else(|| env.strip_suffix('*').and_then(|base| map.get(base)))
+            })
+            .map(Box::as_ref)
+            .filter(|title| !title.eq_ignore_ascii_case(env))
+            .unwrap_or(env);
+        parts.push(display.to_owned());
     }
     if let Some(title) = def.and_then(|d| d.title.as_deref()) {
         let title = detex(title);
@@ -973,5 +1336,80 @@ mod tests {
             c.others
                 .contains_key(format!("label{}", RECENCY_CAP + 9).as_str())
         );
+    }
+
+    #[test]
+    fn project_cache_tracks_updates_and_stays_send_sync() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<Completer>();
+
+        let db = CompletionDb::builtin();
+        let snippets = SnippetSet::defaults();
+        let words = WordList::default();
+        let mut completer = Completer::new();
+        let mut idx = ProjectIndex::default();
+        let mut out = Vec::new();
+
+        // Initial file with one macro and one label.
+        idx.update_file(
+            PathBuf::from("/p/a.tex"),
+            Arc::new(lemma_syntax::index_file(
+                "\\newcommand{\\foo}{x}\n\\label{lab:a}\n",
+            )),
+        );
+        let ctx_math = lemma_syntax::Context::Math {
+            display: false,
+            env: None,
+        };
+        let req_cmd = CompletionRequest::new(&ctx_math, r"$\fo");
+        completer.complete(&db, &snippets, &idx, &words, &req_cmd, &mut out);
+        assert!(out.iter().any(|i| i.label == "\\foo"));
+
+        // Replacing the Arc invalidates the cache immediately.
+        idx.update_file(
+            PathBuf::from("/p/a.tex"),
+            Arc::new(lemma_syntax::index_file(
+                "\\newcommand{\\bar}{y}\n\\label{lab:b}\n",
+            )),
+        );
+        completer.complete(&db, &snippets, &idx, &words, &req_cmd, &mut out);
+        assert!(!out.iter().any(|i| i.label == "\\foo"));
+        let req_bar = CompletionRequest::new(&ctx_math, r"$\ba");
+        completer.complete(&db, &snippets, &idx, &words, &req_bar, &mut out);
+        assert!(out.iter().any(|i| i.label == "\\bar"));
+
+        // Aux updates invalidate only the labels cache and surface new aux-only labels.
+        let ctx_ref = lemma_syntax::Context::Arg {
+            cmd: "ref".into(),
+            idx: 0,
+            kind: lemma_syntax::ArgKind::Ref,
+            start: 5,
+        };
+        let req_ref = CompletionRequest::new(&ctx_ref, r"\ref{lab:");
+        completer.complete(&db, &snippets, &idx, &words, &req_ref, &mut out);
+        assert!(out.iter().any(|i| i.label == "lab:b"));
+        assert!(!out.iter().any(|i| i.label == "lab:aux"));
+
+        idx.aux = Arc::new(lemma_syntax::parse_aux("\\newlabel{lab:aux}{{1}{1}}\n"));
+        completer.complete(&db, &snippets, &idx, &words, &req_ref, &mut out);
+        assert!(out.iter().any(|i| i.label == "lab:aux"));
+
+        // Bib updates invalidate the bibs cache.
+        let ctx_cite = lemma_syntax::Context::Arg {
+            cmd: "cite".into(),
+            idx: 0,
+            kind: lemma_syntax::ArgKind::Cite,
+            start: 6,
+        };
+        let req_cite = CompletionRequest::new(&ctx_cite, r"\cite{k");
+        completer.complete(&db, &snippets, &idx, &words, &req_cite, &mut out);
+        assert!(out.is_empty());
+
+        idx.bibs.insert(
+            PathBuf::from("/p/refs.bib"),
+            Arc::new(lemma_syntax::scan_bib("@book{knuth, title={TeX}}")),
+        );
+        completer.complete(&db, &snippets, &idx, &words, &req_cite, &mut out);
+        assert!(out.iter().any(|i| i.label == "knuth"));
     }
 }

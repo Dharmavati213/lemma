@@ -20,8 +20,6 @@ pub enum DiagSource {
     Biber,
     /// BibTeX's `.blg`.
     Bibtex,
-    /// makeindex / xindy.
-    Index,
     /// chktex warnings (M3, WP3.7; added by WP3.0 so WP3.2 and WP3.7 do not both edit this
     /// enum).
     Lint,

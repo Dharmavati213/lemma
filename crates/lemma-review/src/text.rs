@@ -94,20 +94,13 @@ pub(crate) fn common_suffix_bytes(a: &[u8], b: &[u8]) -> usize {
 ///
 /// The prefix bytes are identical, so a boundary in one string is a boundary in the other.
 pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
-    let mut n = common_prefix_bytes(a.as_bytes(), b.as_bytes());
-    while !a.is_char_boundary(n) {
-        n -= 1;
-    }
-    n
+    a.floor_char_boundary(common_prefix_bytes(a.as_bytes(), b.as_bytes()))
 }
 
 /// Longest common suffix of `a` and `b` that starts on a char boundary.
 pub(crate) fn common_suffix(a: &str, b: &str) -> usize {
-    let mut n = common_suffix_bytes(a.as_bytes(), b.as_bytes());
-    while !a.is_char_boundary(a.len() - n) {
-        n -= 1;
-    }
-    n
+    let n = common_suffix_bytes(a.as_bytes(), b.as_bytes());
+    a.len() - a.ceil_char_boundary(a.len() - n)
 }
 
 /// The smallest single edit turning `old` (found at byte `at`) into `new`: the common prefix and

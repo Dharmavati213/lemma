@@ -1,4 +1,4 @@
-//! The 71 curated defaults: counts, one fire test per autosnippet, and the fire / no-fire
+//! The 101 curated defaults: counts, one fire test per autosnippet, and the fire / no-fire
 //! table.
 
 mod common;
@@ -21,6 +21,8 @@ const MATH_AUTOS: &[(&str, &str, Option<&str>)] = &[
     ("cas", "\\begin{cases}\n  $1\n\\end{cases}$0", None),
     ("set", r"\{$1\}$0", None),
     ("cal", r"\mathcal{$1}$0", None),
+    ("scr", r"\mathscr{$1}$0", None),
+    ("op", r"\operatorname{$1}$0", None),
     ("bb", r"\mathbb{$1}$0", None),
     ("mfr", r"\mathfrak{$1}$0", None),
     ("ol", r"\overline{$1}$0", None),
@@ -33,16 +35,21 @@ const MATH_AUTOS: &[(&str, &str, Option<&str>)] = &[
     ("lr[", r"\left[ $1 \right]$0", None),
     ("lr{", r"\left\{ $1 \right\}$0", None),
     ("lr|", r"\left| $1 \right|$0", None),
+    ("lr<", r"\left\langle $1 \right\rangle$0", None),
     ("->", r"\to$0", None),
     ("=>", r"\implies$0", None),
     ("<=", r"\leq$0", None),
     (">=", r"\geq$0", None),
+    ("!=", r"\neq$0", None),
+    ("~=", r"\cong$0", None),
     ("map", r"\mapsto$0", None),
     ("inj", r"\hookrightarrow$0", None),
     ("surj", r"\twoheadrightarrow$0", None),
     ("iff", r"\iff$0", None),
     ("inn", r"\in$0", None),
     ("xx", r"\times$0", None),
+    ("ox", r"\otimes$0", None),
+    ("o+", r"\oplus$0", None),
     ("AA", r"\forall$0", None),
     ("EE", r"\exists$0", None),
     ("hom", r"\Hom$0", Some(r"\operatorname{Hom}$0")),
@@ -57,6 +64,23 @@ const MATH_AUTOS: &[(&str, &str, Option<&str>)] = &[
     ("RR", r"\R$0", Some(r"\mathbb{R}$0")),
     ("CC", r"\C$0", Some(r"\mathbb{C}$0")),
     ("KK", r"\K$0", Some(r"\mathbb{K}$0")),
+    ("FF", r"\F$0", Some(r"\mathbb{F}$0")),
+    (";a", r"\alpha$0", None),
+    (";b", r"\beta$0", None),
+    (";g", r"\gamma$0", None),
+    (";d", r"\delta$0", None),
+    (";e", r"\varepsilon$0", None),
+    (";l", r"\lambda$0", None),
+    (";m", r"\mu$0", None),
+    (";p", r"\pi$0", None),
+    (";s", r"\sigma$0", None),
+    (";f", r"\varphi$0", None),
+    (";w", r"\omega$0", None),
+    (";G", r"\Gamma$0", None),
+    (";D", r"\Delta$0", None),
+    (";L", r"\Lambda$0", None),
+    (";S", r"\Sigma$0", None),
+    (";O", r"\Omega$0", None),
 ];
 
 /// Text autosnippets, as in [`MATH_AUTOS`].
@@ -67,15 +91,17 @@ const TEXT_AUTOS: &[(&str, &str, Option<&str>)] = &[
 
 /// The autosnippets that expand inside a word (`word_trig = false`).
 const IN_WORD: &[&str] = &[
-    "td", "inv", "__", "lr(", "lr[", "lr{", "lr|", "->", "=>", "<=", ">=",
+    "td", "inv", "__", "lr(", "lr[", "lr{", "lr|", "lr<", "->", "=>", "<=", ">=", "!=", "~=",
+    "...", ";a", ";b", ";g", ";d", ";e", ";l", ";m", ";p", ";s", ";f", ";w", ";G", ";D", ";L",
+    ";S", ";O",
 ];
 
 const LINE_BEGIN_ENVS: &[&str] = &[
     "thm", "lem", "prop", "cor", "def", "rem", "pf", "eg", "eq", "eqs", "ali", "alis", "gat",
-    "beg", "itm", "enum", "ii", "fig",
+    "gats", "alid", "pmat", "bmat", "tcd", "beg", "itm", "enum", "ii", "fig",
 ];
 
-const SECTIONS: &[&str] = &["sec", "sub", "ssub"];
+const OTHER_MANUAL: &[&str] = &["sec", "sub", "ssub", "..."];
 
 fn sorted<'a>(it: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     let mut v: Vec<_> = it.into_iter().collect();
@@ -84,11 +110,11 @@ fn sorted<'a>(it: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 }
 
 #[test]
-fn defaults_load_exactly_71_in_four_groups() {
+fn defaults_load_exactly_101_in_four_groups() {
     let set = SnippetSet::defaults();
-    assert_eq!(set.len(), 71);
+    assert_eq!(set.len(), 101);
     assert!(!set.is_empty());
-    assert_eq!(set.iter().count(), 71);
+    assert_eq!(set.iter().count(), 101);
 
     let group = |pred: &dyn Fn(&lemma_snippets::SnippetDef) -> bool| {
         sorted(
@@ -101,14 +127,14 @@ fn defaults_load_exactly_71_in_four_groups() {
     let other_manual = group(&|d| !d.auto && !d.line_begin);
     let text_auto = group(&|d| d.auto && d.context == Cond::Text);
     let math_auto = group(&|d| d.auto && d.context == Cond::Math);
-    assert_eq!(line_begin_manual.len(), 18);
-    assert_eq!(other_manual.len(), 3);
+    assert_eq!(line_begin_manual.len(), 23);
+    assert_eq!(other_manual.len(), 4);
     assert_eq!(text_auto.len(), 2);
-    assert_eq!(math_auto.len(), 48);
-    assert_eq!(18 + 3 + 2 + 48, set.len(), "the groups cover every snippet");
+    assert_eq!(math_auto.len(), 72);
+    assert_eq!(23 + 4 + 2 + 72, set.len(), "the groups cover every snippet");
 
     assert_eq!(line_begin_manual, sorted(LINE_BEGIN_ENVS.iter().copied()));
-    assert_eq!(other_manual, sorted(SECTIONS.iter().copied()));
+    assert_eq!(other_manual, sorted(OTHER_MANUAL.iter().copied()));
     assert_eq!(text_auto, sorted(TEXT_AUTOS.iter().map(|r| r.0)));
     assert_eq!(math_auto, sorted(MATH_AUTOS.iter().map(|r| r.0)));
 }
@@ -118,8 +144,13 @@ fn manual_snippets_have_the_documented_flags() {
     let set = SnippetSet::defaults();
     for c in set.iter().filter(|c| !c.def.auto) {
         let d = &c.def;
-        assert_eq!(d.context, Cond::Any, "{}", d.trigger);
-        assert!(d.word_trig, "{}", d.trigger);
+        if d.trigger == "..." {
+            assert_eq!(d.context, Cond::Math, "{}", d.trigger);
+            assert!(!d.word_trig, "{}", d.trigger);
+        } else {
+            assert_eq!(d.context, Cond::Any, "{}", d.trigger);
+            assert!(d.word_trig, "{}", d.trigger);
+        }
         assert_eq!(
             d.priority,
             if d.line_begin { 2000 } else { 0 },

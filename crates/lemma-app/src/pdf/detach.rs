@@ -43,6 +43,7 @@ const SHARED_ACTIONS: &[&str] = &[
     "pdf-fit-width",
     "pdf-fit-page",
     "pdf-zoom-reset",
+    "pdf-zoom-set",
     "pdf-open-external",
     "pdf-show-in-folder",
     "pdf-invert",
@@ -168,16 +169,6 @@ fn detach_now(state: &Rc<WindowState>, detach: &Rc<Detach>) {
     state.pdf_pane.set_visible(false);
 
     let title = adw::WindowTitle::new("PDF Preview", "");
-    if let Some(pdf) = state.pdf.get().and_then(|p| p.pdf()) {
-        title.set_title(
-            &pdf.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "PDF Preview".into()),
-        );
-        if let Some(dir) = pdf.parent() {
-            title.set_subtitle(&tilde(dir));
-        }
-    }
     let attach = gtk::Button::builder()
         .child(
             &adw::ButtonContent::builder()
@@ -197,12 +188,17 @@ fn detach_now(state: &Rc<WindowState>, detach: &Rc<Detach>) {
     let (width, height) = detach.size.get();
     let window = adw::Window::builder()
         .application(&state.app)
-        .title("PDF Preview — Lemma")
+        .title("PDF Preview – Lemma")
         .default_width(width)
         .default_height(height)
         .content(&toolbar_view)
         .build();
     window.add_css_class("lemma-pdf-window");
+    update_window_title(
+        &window,
+        &title,
+        state.pdf.get().and_then(|p| p.pdf()).as_deref(),
+    );
 
     // The PDF actions of the main window, and Ctrl+F.
     let actions = gio::SimpleActionGroup::new();
@@ -248,19 +244,22 @@ fn detach_now(state: &Rc<WindowState>, detach: &Rc<Detach>) {
     let weak = Rc::downgrade(detach);
     window.connect_default_height_notify(move |w| remember_size(&weak, w));
     // A title for the PDF shown (it may change while detached). Disconnected when the view goes
-    // back: it runs on every scroll, and holds the title of a window that is gone.
+    // back: it runs on every scroll, so `last_generation` skips unchanged scroll steps without
+    // cloning `PathBuf`.
     if let Some(view) = &view {
         let weak = Rc::downgrade(state);
         let title = title.clone();
-        let handler = view.connect_changed(move |_| {
-            if let Some(state) = weak.upgrade()
-                && let Some(pdf) = state.pdf.get().and_then(|p| p.pdf())
-                && let Some(name) = pdf.file_name()
-            {
-                let name = name.to_string_lossy();
-                if title.title().as_str() != name {
-                    title.set_title(&name);
-                }
+        let window_weak = window.downgrade();
+        let last_generation = Cell::new(view.generation());
+        let handler = view.connect_changed(move |view| {
+            let generation = view.generation();
+            if last_generation.get() == generation {
+                return;
+            }
+            last_generation.set(generation);
+            if let (Some(state), Some(window)) = (weak.upgrade(), window_weak.upgrade()) {
+                let pdf = state.pdf.get().and_then(|p| p.pdf());
+                update_window_title(&window, &title, pdf.as_deref());
             }
         });
         if let Some(old) = detach.title_handler.replace(Some(handler)) {
@@ -296,14 +295,27 @@ fn detach_now(state: &Rc<WindowState>, detach: &Rc<Detach>) {
     tracing::info!("the PDF preview is in its own window");
 }
 
-/// `dir` with the home directory shown as `~`.
-fn tilde(dir: &std::path::Path) -> String {
-    let home = glib::home_dir();
-    match dir.strip_prefix(&home) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => dir.display().to_string(),
+fn update_window_title(
+    window: &adw::Window,
+    title: &adw::WindowTitle,
+    pdf: Option<&std::path::Path>,
+) {
+    let Some(pdf) = pdf else {
+        title.set_title("PDF Preview");
+        title.set_subtitle("");
+        window.set_title(Some("PDF Preview – Lemma"));
+        return;
+    };
+    let name = pdf
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "PDF Preview".into());
+    title.set_title(&name);
+    match pdf.parent() {
+        Some(dir) => title.set_subtitle(&crate::fsutil::tilde_path(dir)),
+        None => title.set_subtitle(""),
     }
+    window.set_title(Some(&format!("{name} – Lemma")));
 }
 
 fn remember_size(detach: &Weak<Detach>, window: &adw::Window) {

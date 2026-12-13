@@ -263,8 +263,7 @@ fn last_session_of(snapshot: &SessionFile, root: &Path) -> Option<LastSession> {
 
 /// The session file of the project at `root`: `sessions_dir/<fnv1a64(root) as 16 hex>.json`.
 pub fn file_for_root(sessions_dir: &Path, root: &Path) -> PathBuf {
-    let hash = fnv1a64(&[root.as_os_str().as_encoded_bytes()]);
-    sessions_dir.join(format!("{hash:016x}.json"))
+    sessions_dir.join(format!("{}.json", crate::fsutil::path_hash(root)))
 }
 
 /// Parses a session file.
@@ -867,7 +866,7 @@ impl Session {
             return (last.file.clone(), last.place);
         };
         let view = pdf.view();
-        let (Some(shown), Some(anchor)) = (pdf.pdf(), pdf_view::anchor_of(view)) else {
+        let (Some(shown), Some(anchor)) = (pdf.pdf(), view.anchor()) else {
             return (last.file.clone(), last.place);
         };
         if view.width() <= 0 || view.height() <= 0 {
@@ -1145,7 +1144,7 @@ impl Session {
         }
         order.extend(restored.iter().map(|(_, e, _)| e.clone()));
         for (position, editor) in order.iter().enumerate() {
-            if let Some(page) = page_of(state, editor)
+            if let Some(page) = state.page_of(editor)
                 && let Ok(position) = i32::try_from(position)
                 && state.tab_view.page_position(&page) != position
             {
@@ -1159,7 +1158,7 @@ impl Session {
             }
         }
         let select = first_active
-            .filter(|e| page_of(state, e).is_some())
+            .filter(|e| state.page_of(e).is_some())
             .or(saved_active)
             .or_else(|| restored.first().map(|(_, e, _)| e.clone()));
         if let Some(editor) = select {
@@ -1268,7 +1267,7 @@ impl Session {
         };
         self.pending_pdf.replace(Some((pdf, place)));
         let view = controller.view();
-        // Both wait until the place is applied (`pdf_place_done`).
+        // Both wait until the place is applied (`disconnect_pdf_handlers`).
         let weak = Rc::downgrade(self);
         let changed = view.connect_changed(move |_| {
             if let Some(s) = weak.upgrade() {
@@ -1325,7 +1324,7 @@ impl Session {
         {
             // Another PDF: its place is not this one.
             self.pending_pdf.replace(None);
-            self.pdf_place_done();
+            self.disconnect_pdf_handlers();
             return;
         }
         if view.layout().is_none() || !view.is_mapped() {
@@ -1343,7 +1342,7 @@ impl Session {
             return;
         }
         self.pending_pdf.replace(None);
-        self.pdf_place_done();
+        self.disconnect_pdf_handlers();
         // Without a zoom, the width is fitted unless the page was (also for a mode this version
         // does not know).
         let fit = match place.fit {
@@ -1356,15 +1355,11 @@ impl Session {
             None if fit == pdf_view::Fit::Page => view.set_fit_page(),
             None => view.set_fit_width(),
         }
-        if let Some(layout) = view.layout() {
-            let anchor = lemma_pdf::Anchor {
-                page: place.page,
-                frac: place.frac.clamp(0.0, 1.0),
-                x: place.x.max(0.0),
-            };
-            let y = layout.y_for_anchor(anchor, view.zoom());
-            view.set_scroll_position(anchor.x, y);
-        }
+        view.set_anchor(lemma_pdf::Anchor {
+            page: place.page,
+            frac: place.frac.clamp(0.0, 1.0),
+            x: place.x.max(0.0),
+        });
         if let Some(dark) = place.dark
             && view.is_dark() != dark
         {
@@ -1375,10 +1370,6 @@ impl Session {
             place.page + 1,
             view.zoom() * 100.0
         );
-    }
-
-    fn pdf_place_done(&self) {
-        self.disconnect_pdf_handlers();
     }
 
     /// Stops waiting for the PDF's place: the view's handlers of `want_pdf_place` go.
@@ -1440,13 +1431,6 @@ fn stored_path(path: &Path, root: &Path) -> Option<String> {
 /// The absolute path of a stored path.
 fn absolute(root: &Path, stored: &str) -> PathBuf {
     normalize(&root.join(stored))
-}
-
-fn page_of(state: &WindowState, editor: &Editor) -> Option<adw::TabPage> {
-    let widget = editor.widget().upcast_ref::<gtk::Widget>();
-    (0..state.tab_view.n_pages())
-        .map(|i| state.tab_view.nth_page(i))
-        .find(|page| &page.child() == widget)
 }
 
 /// The document line at the top of `editor`'s view; `None` while the view has never been laid
@@ -1536,11 +1520,7 @@ impl Writer {
         seq: u64,
         skip_identical: bool,
     ) -> Result<(), String> {
-        use std::io::Write as _;
-        let mut committed = self
-            .committed
-            .lock()
-            .map_err(|_| "a writer panicked".to_owned())?;
+        let mut committed = crate::fsutil::lock(&self.committed);
         if seq <= committed.0 {
             return Ok(());
         }
@@ -1555,53 +1535,9 @@ impl Writer {
             return Ok(());
         }
         let shown = |e: std::io::Error| format!("{}: {e}", file.display());
-        if let Some(dir) = file.parent() {
-            crate::fsutil::private_dir_builder()
-                .create(dir)
-                .map_err(shown)?;
-        }
-        // Unique in the process too: the windows of one process all write `last.json`.
-        static TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = file.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-        let written = crate::fsutil::private_file_options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(bytes))
-            .and_then(|()| rename_over(&tmp, file));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(shown(e));
-        }
+        crate::fsutil::write_atomic_private(file, bytes).map_err(shown)?;
         *committed = (seq, Some((file.to_path_buf(), hash)));
         Ok(())
-    }
-}
-
-/// How long [`rename_over`] tries again on Windows, and its pause between two tries.
-const RENAME_PATIENCE: Duration = Duration::from_millis(500);
-const RENAME_PAUSE: Duration = Duration::from_millis(20);
-
-/// Renames `tmp` over `file`. On Windows no file is replaced while a program holds it open (a
-/// virus scanner, a backup, another Lemma reading the session): such a hold mostly lasts
-/// milliseconds, so there the rename is tried again for [`RENAME_PATIENCE`] before it fails, as
-/// the save of a document is (`saver`). A session that was not written is written again only
-/// with the next change, and not at all when the window was closing. Blocking.
-fn rename_over(tmp: &Path, file: &Path) -> std::io::Result<()> {
-    let started = std::time::Instant::now();
-    loop {
-        match std::fs::rename(tmp, file) {
-            Err(e)
-                if cfg!(windows)
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
-                    && started.elapsed() < RENAME_PATIENCE =>
-            {
-                std::thread::sleep(RENAME_PAUSE);
-            }
-            result => return result,
-        }
     }
 }
 

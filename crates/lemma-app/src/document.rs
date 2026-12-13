@@ -30,6 +30,7 @@
 //! No text can hold U+0000 (GTK cannot): loading refuses such files and [`Document::apply_edits`]
 //! refuses such edits.
 
+use crate::hooks::{HookId, Hooks};
 use crate::saver::{self, DiskState, SaveError, Saver};
 use gtk::prelude::*;
 use lemma_core::{LineIndex, Origin, TextEdit};
@@ -61,7 +62,7 @@ enum DocKind {
 
 /// Handle returned by the `connect_*` methods, for [`Document::disconnect`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ObserverId(u64);
+pub struct ObserverId(HookId);
 
 /// An edit that does not fit the document's current text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,37 +116,10 @@ struct PendingScan {
     delta: Option<(u32, u32, u32)>,
 }
 
-/// A list of callbacks. Callbacks run on a snapshot of the list, so they may connect or disconnect.
-struct Observers<F: ?Sized>(RefCell<Vec<(ObserverId, Rc<F>)>>);
-
-impl<F: ?Sized> Default for Observers<F> {
-    fn default() -> Self {
-        Self(RefCell::new(Vec::new()))
-    }
-}
-
-impl<F: ?Sized> Observers<F> {
-    fn add(&self, id: ObserverId, f: Rc<F>) -> ObserverId {
-        self.0.borrow_mut().push((id, f));
-        id
-    }
-
-    fn remove(&self, id: ObserverId) {
-        self.0.borrow_mut().retain(|(i, _)| *i != id);
-    }
-
-    fn snapshot(&self) -> Vec<Rc<F>> {
-        self.0.borrow().iter().map(|(_, f)| f.clone()).collect()
-    }
-}
-
 /// A file's text plus everything kept in sync with it (ARCHITECTURE §4.1, §10.5).
 pub struct Document {
     path: PathBuf,
     kind: RefCell<DocKind>,
-    /// Location, and for a document read by `Workspace::open` the encoding and newline type
-    /// GtkSourceView's loader detected. (The saver keeps the charset it writes in itself.)
-    file: sourceview5::File,
     line_index: RefCell<LineIndex>,
     /// Scanner states per line, exact for the text while the document is open (see the module
     /// docs); `None` while it is closed and while a rebuild runs on the jobs thread.
@@ -181,29 +155,30 @@ pub struct Document {
     closing_changes: RefCell<Option<Vec<TextEdit>>>,
     /// A save of this version ended while a user action was open (see [`Document::mark_saved`]).
     saved_in_action: Cell<Option<u64>>,
-    next_observer: Cell<u64>,
-    edit_observers: Observers<EditObserver>,
-    lines_observers: Observers<LinesObserver>,
-    hunks_observers: Observers<HunksObserver>,
-    retag_observers: Observers<RetagObserver>,
-    changed_observers: Observers<EditObserver>,
-    apply_observers: Observers<ApplyObserver>,
+    edit_observers: Hooks<EditObserver>,
+    lines_observers: Hooks<LinesObserver>,
+    hunks_observers: Hooks<HunksObserver>,
+    retag_observers: Hooks<RetagObserver>,
+    changed_observers: Hooks<EditObserver>,
+    apply_observers: Hooks<ApplyObserver>,
     buffer_handlers: RefCell<Vec<glib::SignalHandlerId>>,
 }
 
 impl Document {
     /// A document whose text is `buffer`'s current content, saved as UTF-8 without checking the
-    /// file for external changes (`Workspace::open` records what it read). `file` is the one the
-    /// buffer was loaded with, if any.
-    pub fn new_open(path: PathBuf, buffer: sourceview5::Buffer, file: sourceview5::File) -> DocRef {
-        Self::new_open_with_scan(path, buffer, file, Arc::new(ScanConfig::default()))
+    /// file for external changes (`Workspace::open` records what it read).
+    pub fn new_open(
+        path: PathBuf,
+        buffer: sourceview5::Buffer,
+        _file: sourceview5::File,
+    ) -> DocRef {
+        Self::new_open_with_scan(path, buffer, Arc::new(ScanConfig::default()))
     }
 
     /// [`Document::new_open`] with the scanner rules `scan` (the workspace passes the window's).
     pub fn new_open_with_scan(
         path: PathBuf,
         buffer: sourceview5::Buffer,
-        file: sourceview5::File,
         scan: Arc<ScanConfig>,
     ) -> DocRef {
         let index = LineIndex::new(&buffer_text(&buffer));
@@ -212,7 +187,6 @@ impl Document {
             DocKind::Open {
                 buffer: buffer.clone(),
             },
-            file,
             index,
         ));
         doc.scan_config.replace(scan);
@@ -223,22 +197,14 @@ impl Document {
 
     /// A document that is not shown in any editor.
     pub fn new_closed(path: PathBuf, text: String) -> DocRef {
-        let file = sourceview5::File::new();
-        file.set_location(Some(&gio::File::for_path(&path)));
         let index = LineIndex::new(&text);
-        Rc::new(Self::new(
-            path,
-            DocKind::Closed { shadow: text },
-            file,
-            index,
-        ))
+        Rc::new(Self::new(path, DocKind::Closed { shadow: text }, index))
     }
 
-    fn new(path: PathBuf, kind: DocKind, file: sourceview5::File, index: LineIndex) -> Self {
+    fn new(path: PathBuf, kind: DocKind, index: LineIndex) -> Self {
         Self {
             path,
             kind: RefCell::new(kind),
-            file,
             line_index: RefCell::new(index),
             line_states: RefCell::new(None),
             scan_config: RefCell::new(Arc::new(ScanConfig::default())),
@@ -255,13 +221,12 @@ impl Document {
             user_action_open: Cell::new(false),
             closing_changes: RefCell::new(None),
             saved_in_action: Cell::new(None),
-            next_observer: Cell::new(0),
-            edit_observers: Observers::default(),
-            lines_observers: Observers::default(),
-            hunks_observers: Observers::default(),
-            retag_observers: Observers::default(),
-            changed_observers: Observers::default(),
-            apply_observers: Observers::default(),
+            edit_observers: Hooks::default(),
+            lines_observers: Hooks::default(),
+            hunks_observers: Hooks::default(),
+            retag_observers: Hooks::default(),
+            changed_observers: Hooks::default(),
+            apply_observers: Hooks::default(),
             buffer_handlers: RefCell::new(Vec::new()),
         }
     }
@@ -273,15 +238,7 @@ impl Document {
 
     /// The file name, for tab titles and messages.
     pub fn display_name(&self) -> String {
-        self.path.file_name().map_or_else(
-            || self.path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    }
-
-    /// GtkSourceView's file object: location, encoding, newline type.
-    pub fn file(&self) -> &sourceview5::File {
-        &self.file
+        crate::fsutil::display_name(&self.path)
     }
 
     /// The buffer, while the document is open in an editor.
@@ -330,6 +287,20 @@ impl Document {
         self.line_index.borrow()
     }
 
+    /// Total length of the document in UTF-8 bytes.
+    pub fn len_bytes(&self) -> usize {
+        self.line_index.borrow().text_len()
+    }
+
+    /// True when the open buffer's GTK line numbering equals the `\n` numbering of
+    /// [`Document::line_index`] (always true for a closed document).
+    pub(crate) fn gtk_lines_match(&self) -> bool {
+        match &*self.kind.borrow() {
+            DocKind::Open { buffer } => gtk_lines_match(buffer, &self.line_index.borrow()),
+            DocKind::Closed { .. } => true,
+        }
+    }
+
     /// The origin that the next change will carry.
     pub fn origin(&self) -> Origin {
         self.origin.get()
@@ -367,8 +338,15 @@ impl Document {
     pub fn iter_at_byte(&self, byte: usize) -> Option<gtk::TextIter> {
         let buffer = self.buffer()?;
         let index = self.line_index.borrow();
-        if byte > index.text_len() {
+        let text_len = index.text_len();
+        if byte > text_len {
             return None;
+        }
+        if byte == 0 {
+            return Some(buffer.start_iter());
+        }
+        if byte == text_len {
+            return Some(buffer.end_iter());
         }
         if !gtk_lines_match(&buffer, &index) {
             drop(index);
@@ -377,26 +355,45 @@ impl Document {
             return Some(buffer.iter_at_offset(i32::try_from(chars).ok()?));
         }
         let (line, col) = index.position(byte);
+        let line_bytes = if line + 1 < index.line_count() {
+            index.line_start(line + 1) - index.line_start(line)
+        } else {
+            text_len - index.line_start(line)
+        };
         drop(index);
-        let line = i32::try_from(line).ok()?;
+        let line_i32 = i32::try_from(line).ok()?;
+        let start = buffer.iter_at_line(line_i32)?;
+        if col == 0 {
+            return Some(start);
+        }
+        let col = col as usize;
+        let col_i32 = i32::try_from(col).ok()?;
+        let bytes_in_line = start.bytes_in_line();
+        if bytes_in_line == start.chars_in_line()
+            && usize::try_from(bytes_in_line).ok() == Some(line_bytes)
+        {
+            // Pure ASCII line without embedded objects: every byte offset is a char boundary.
+            return buffer.iter_at_line_index(line_i32, col_i32).or_else(|| {
+                // Between the `\r` and `\n` of a line break, which the line-index lookup refuses.
+                let mut iter = start;
+                iter.forward_chars(col_i32);
+                Some(iter)
+            });
+        }
         // GTK warns about an index inside a character, so check against the line's text
         // (with its line break, so a position between `\r` and `\n` is valid).
-        let start = buffer.iter_at_line(line)?;
         let mut next = start;
         next.forward_line();
         let text = buffer.slice(&start, &next, true);
-        let col = col as usize;
         if !text.is_char_boundary(col) {
             return None;
         }
-        buffer
-            .iter_at_line_index(line, i32::try_from(col).ok()?)
-            .or_else(|| {
-                // Between the `\r` and `\n` of a line break, which the line-index lookup refuses.
-                let mut iter = start;
-                iter.forward_chars(i32::try_from(text[..col].chars().count()).ok()?);
-                Some(iter)
-            })
+        buffer.iter_at_line_index(line_i32, col_i32).or_else(|| {
+            // Between the `\r` and `\n` of a line break, which the line-index lookup refuses.
+            let mut iter = start;
+            iter.forward_chars(i32::try_from(text[..col].chars().count()).ok()?);
+            Some(iter)
+        })
     }
 
     /// Applies `edits` (pre-edit offsets, descending `range.start`, non-overlapping) with
@@ -548,19 +545,92 @@ impl Document {
         if edits.iter().any(|e| e.text.contains('\0')) {
             return Err(EditError::NulCharacter);
         }
-        self.with_text(|text| {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let buffer = match &*self.kind.borrow() {
+            DocKind::Closed { shadow } => {
+                for edit in edits {
+                    let r = &edit.range;
+                    if r.start > r.end
+                        || r.end > shadow.len()
+                        || !shadow.is_char_boundary(r.start)
+                        || !shadow.is_char_boundary(r.end)
+                    {
+                        return Err(EditError::InvalidRange(edit.clone()));
+                    }
+                }
+                return Ok(());
+            }
+            DocKind::Open { buffer } => buffer.clone(),
+        };
+        let text_len = self.len_bytes();
+        for edit in edits {
+            let r = &edit.range;
+            if r.start > r.end || r.end > text_len {
+                return Err(EditError::InvalidRange(edit.clone()));
+            }
+        }
+        let index = self.line_index.borrow();
+        if !gtk_lines_match(&buffer, &index) {
+            drop(index);
+            let text = buffer_text(&buffer);
             for edit in edits {
                 let r = &edit.range;
-                if r.start > r.end
-                    || r.end > text.len()
-                    || !text.is_char_boundary(r.start)
-                    || !text.is_char_boundary(r.end)
-                {
+                if !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
                     return Err(EditError::InvalidRange(edit.clone()));
                 }
             }
-            Ok(())
-        })
+            return Ok(());
+        }
+        let line_count = index.line_count();
+        let mut cached: Option<(u32, glib::GString)> = None;
+        let mut is_boundary = |offset: usize| -> bool {
+            if offset == 0 || offset == text_len {
+                return true;
+            }
+            let (line, col) = index.position(offset);
+            if col == 0 {
+                return true;
+            }
+            let col = col as usize;
+            if let Some((cached_line, text)) = &cached
+                && *cached_line == line
+            {
+                return text.is_char_boundary(col);
+            }
+            let Ok(line_i32) = i32::try_from(line) else {
+                return false;
+            };
+            let Some(start) = buffer.iter_at_line(line_i32) else {
+                return false;
+            };
+            let line_bytes = if line + 1 < line_count {
+                index.line_start(line + 1) - index.line_start(line)
+            } else {
+                text_len - index.line_start(line)
+            };
+            let bytes_in_line = start.bytes_in_line();
+            if bytes_in_line == start.chars_in_line()
+                && usize::try_from(bytes_in_line).ok() == Some(line_bytes)
+            {
+                return col <= line_bytes;
+            }
+            let mut end = start;
+            if !end.forward_line() {
+                end = buffer.end_iter();
+            }
+            let text = buffer.slice(&start, &end, true);
+            let ok = text.is_char_boundary(col);
+            cached = Some((line, text));
+            ok
+        };
+        for edit in edits {
+            if !is_boundary(edit.range.start) || !is_boundary(edit.range.end) {
+                return Err(EditError::InvalidRange(edit.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Saves to disk (coalesced with saves already running, see [`crate::saver`]). Refuses with
@@ -660,18 +730,18 @@ impl Document {
 
     /// Calls `f(doc, edit, origin)` before every change, with pre-edit byte offsets.
     pub fn connect_edit(&self, f: impl Fn(&Document, &TextEdit, Origin) + 'static) -> ObserverId {
-        self.edit_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.edit_observers.add(Rc::new(f)))
     }
 
     /// Calls `f(first, removed, added)` after every change: lines `[first, first + removed)` of
     /// the old text became `[first, first + added)` (see `LineIndex::line_delta`).
     pub fn connect_lines_changed(&self, f: impl Fn(u32, u32, u32) + 'static) -> ObserverId {
-        self.lines_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.lines_observers.add(Rc::new(f)))
     }
 
     /// Calls `f` whenever [`Document::notify_hunks_changed`] runs (after a review recompute).
     pub fn connect_hunks_changed(&self, f: impl Fn() + 'static) -> ObserverId {
-        self.hunks_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.hunks_observers.add(Rc::new(f)))
     }
 
     /// Tells the [`Document::connect_hunks_changed`] observers that the review's hunks changed.
@@ -690,7 +760,7 @@ impl Document {
         &self,
         f: impl Fn(&Document, &TextEdit, Origin) + 'static,
     ) -> ObserverId {
-        self.changed_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.changed_observers.add(Rc::new(f)))
     }
 
     /// Calls `f(lines)` whenever the scanner states change for `lines` (post-change line
@@ -698,7 +768,7 @@ impl Document {
     /// `LineStates::apply_edit` returned, and with every line after a (re)build. Runs inside the
     /// buffer's signal emission (see [`Document::connect_changed`]).
     pub fn connect_retag(&self, f: impl Fn(Range<u32>) + 'static) -> ObserverId {
-        self.retag_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.retag_observers.add(Rc::new(f)))
     }
 
     /// Calls `f(doc, edits, origin)` at the start of every [`Document::apply_edits`] that will
@@ -709,17 +779,17 @@ impl Document {
         &self,
         f: impl Fn(&Document, &[TextEdit], Origin) + 'static,
     ) -> ObserverId {
-        self.apply_observers.add(self.next_id(), Rc::new(f))
+        ObserverId(self.apply_observers.add(Rc::new(f)))
     }
 
     /// Removes an observer added by any `connect_*` method.
     pub fn disconnect(&self, id: ObserverId) {
-        self.edit_observers.remove(id);
-        self.lines_observers.remove(id);
-        self.hunks_observers.remove(id);
-        self.retag_observers.remove(id);
-        self.changed_observers.remove(id);
-        self.apply_observers.remove(id);
+        let _ = self.edit_observers.remove(id.0)
+            || self.lines_observers.remove(id.0)
+            || self.hunks_observers.remove(id.0)
+            || self.retag_observers.remove(id.0)
+            || self.changed_observers.remove(id.0)
+            || self.apply_observers.remove(id.0);
     }
 
     // ----- scanner states -----
@@ -757,15 +827,25 @@ impl Document {
     /// state at the line's start (`LineStates::context_at`, < 50 µs). `Context::Text` while there
     /// are no states (a closed document, or the first moments of a large one).
     pub fn context_at_byte(&self, offset: usize) -> Context {
+        if self.line_states.borrow().is_none() {
+            return Context::Text;
+        }
+        let (line, col) = self.line_index.borrow().position(offset);
+        match self.line_text(line) {
+            Some(text) => self.context_at_line_col(line, &text, col),
+            None => Context::Text,
+        }
+    }
+
+    /// The scanner context on `line` (0-based) at byte column `col`, using the caller's
+    /// `line_text` without copying the line from GTK again. `Context::Text` while there are no
+    /// states (a closed document, or the first moments of a large one).
+    pub fn context_at_line_col(&self, line: u32, line_text: &str, col: u32) -> Context {
         let states = self.line_states.borrow();
         let Some(states) = states.as_ref() else {
             return Context::Text;
         };
-        let (line, col) = self.line_index.borrow().position(offset);
-        match self.line_text(line) {
-            Some(text) => states.context_at(line, &text, col),
-            None => Context::Text,
-        }
+        states.context_at(line, line_text, col)
     }
 
     /// Line `line` (0-based, `\n` lines as in [`LineIndex`]) without its `\n`; a `\r` before it
@@ -886,12 +966,6 @@ impl Document {
         for f in self.retag_observers.snapshot() {
             f(lines.clone());
         }
-    }
-
-    fn next_id(&self) -> ObserverId {
-        let id = self.next_observer.get();
-        self.next_observer.set(id + 1);
-        ObserverId(id)
     }
 
     /// Shows a closed document in `buffer`: the buffer gets the shadow text (not undoable, not
@@ -1294,7 +1368,7 @@ impl Lines for BufferLines<'_> {
 /// One line change equivalent to `earlier` followed by `later`, both `(first, removed, added)`
 /// as `LineIndex::line_delta` gives them (`later` in the line numbers after `earlier`). The
 /// result covers both: lines before its `first` and after its end are unchanged by either.
-pub fn compose_line_deltas(
+fn compose_line_deltas(
     earlier: Option<(u32, u32, u32)>,
     later: (u32, u32, u32),
 ) -> (u32, u32, u32) {

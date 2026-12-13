@@ -32,6 +32,8 @@ pub enum Block {
     /// A fenced or indented code block: its info string's first word (language) and verbatim
     /// text (without the final newline).
     Code { lang: Option<String>, text: String },
+    /// A display-math block (`$$…$$` or `\[…\]`), verbatim including its delimiters.
+    DisplayMath(String),
     /// One list item (or the part of an item before or after a nested list): its nesting depth
     /// (0 = top level), its marker (`•`, `◦`, `1.`; empty for the continuation of an item after
     /// a nested list) and its content as markup (paragraphs separated by a blank line). Task
@@ -238,6 +240,9 @@ fn may_become_ordered_item(line: &str) -> bool {
 /// (CommonMark's types 1–5: `<pre`, `<script`, `<style`, `<textarea`, `<!--`, `<?`, `<!X`,
 /// `<![CDATA[`) and the closer is not on the same line: the closer, in lowercase.
 fn open_html_block(line: &str) -> Option<&'static str> {
+    if !line.starts_with('<') {
+        return None;
+    }
     let lower = line.to_ascii_lowercase();
     let (opener, closer) = if lower.starts_with("<!--") {
         (4, "-->")
@@ -304,14 +309,20 @@ fn protect_tildes(src: &str) -> Cow<'_, str> {
     if !src.contains('~') || src.contains(TIE) {
         return Cow::Borrowed(src);
     }
-    let chars: Vec<char> = src.chars().collect();
+    let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len() + 8);
-    for (i, &c) in chars.iter().enumerate() {
-        let lone = c == '~'
-            && (i == 0 || chars[i - 1] != '~')
-            && chars.get(i + 1).is_none_or(|next| *next != '~');
-        out.push(if lone { TIE } else { c });
+    let mut copied = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'~' && (i == 0 || bytes[i - 1] != b'~') && bytes.get(i + 1) != Some(&b'~') {
+            out.push_str(&src[copied..i]);
+            out.push(TIE);
+            copied = i + 1;
+        }
     }
+    if copied == 0 {
+        return Cow::Borrowed(src);
+    }
+    out.push_str(&src[copied..]);
     Cow::Owned(out)
 }
 
@@ -465,20 +476,71 @@ fn find_closer(bytes: &[u8], from: usize, close: u8) -> Option<usize> {
 
 /// Undoes [`protect_math`] and [`protect_tildes`] in rendered text.
 fn restore_math(text: &str) -> Cow<'_, str> {
-    if !text.contains([OPEN_INLINE, CLOSE_INLINE, OPEN_DISPLAY, CLOSE_DISPLAY, TIE]) {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        // Every marker is U+E000..=U+E004: UTF-8 [0xEE, 0x80, 0x80..=0x84].
+        if bytes[i] == 0xEE && i + 2 < bytes.len() && bytes[i + 1] == 0x80 {
+            let replacement = match bytes[i + 2] {
+                0x80 => {
+                    let start = if i > copied && bytes[i - 1] == b'$' {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    Some((start, "\\(", i + 3))
+                }
+                0x81 => {
+                    let mut next = i + 3;
+                    if bytes.get(next) == Some(&b'$')
+                        && !text[next..].starts_with("$$\u{E002}")
+                        && !text[next..].starts_with("$\u{E000}")
+                    {
+                        next += 1;
+                    }
+                    Some((i, "\\)", next))
+                }
+                0x82 => {
+                    let start = if i >= copied + 2 && &bytes[i - 2..i] == b"$$" {
+                        i - 2
+                    } else {
+                        i
+                    };
+                    Some((start, "\\[", i + 3))
+                }
+                0x83 => {
+                    let mut next = i + 3;
+                    if text[next..].starts_with("$$")
+                        && !text[next..].starts_with("$$\u{E002}")
+                        && !text[next..].starts_with("$$$\u{E002}")
+                    {
+                        next += 2;
+                    }
+                    Some((i, "\\]", next))
+                }
+                0x84 => Some((i, "~", i + 3)),
+                _ => None,
+            };
+            if let Some((start, rep, next)) = replacement {
+                if copied == 0 && out.is_empty() {
+                    out.reserve(text.len());
+                }
+                out.push_str(&text[copied..start]);
+                out.push_str(rep);
+                i = next;
+                copied = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
         return Cow::Borrowed(text);
     }
-    let text = text
-        .replace("$$\u{E002}", "\\[")
-        .replace("\u{E003}$$", "\\]")
-        .replace("$\u{E000}", "\\(")
-        .replace("\u{E001}$", "\\)")
-        .replace(OPEN_DISPLAY, "\\[")
-        .replace(CLOSE_DISPLAY, "\\]")
-        .replace(OPEN_INLINE, "\\(")
-        .replace(CLOSE_INLINE, "\\)")
-        .replace(TIE, "~");
-    Cow::Owned(text)
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// Doubles every backslash, so that Markdown's escapes give back the original text.
@@ -545,8 +607,6 @@ struct Renderer {
     html: Option<String>,
     /// The table being collected.
     table: Option<TableState>,
-    /// A link's or image's alt text is being collected (images show their alt text in italics).
-    image_depth: usize,
 }
 
 impl Renderer {
@@ -584,10 +644,26 @@ impl Renderer {
                 );
             }
             Event::InlineMath(t) => {
-                let _ = write!(self.leaf, "${}$", escape(&halve_backslashes(&t)));
+                let _ = write!(
+                    self.leaf,
+                    "<span font_family=\"monospace\" background=\"#888888\" bgalpha=\"12%\">${}$</span>",
+                    escape(&halve_backslashes(&t))
+                );
             }
             Event::DisplayMath(t) => {
-                let _ = write!(self.leaf, "$${}$$", escape(&halve_backslashes(&t)));
+                if self.table.is_some() || self.quote_depth > 0 {
+                    let _ = write!(
+                        self.leaf,
+                        "<span font_family=\"monospace\" background=\"#888888\" bgalpha=\"12%\">$${}$$</span>",
+                        escape(&halve_backslashes(&t))
+                    );
+                } else {
+                    self.flush_leaf();
+                    self.emit_open_item();
+                    let raw = format!("$${}$$", halve_backslashes(&t));
+                    self.blocks
+                        .push(Block::DisplayMath(restore_math(&raw).into_owned()));
+                }
             }
             Event::Html(t) | Event::InlineHtml(t) => {
                 self.leaf.push_str(&escape(&halve_backslashes(&t)));
@@ -595,7 +671,12 @@ impl Renderer {
             Event::FootnoteReference(t) => {
                 let _ = write!(self.leaf, "[^{}]", escape(&t));
             }
-            Event::SoftBreak | Event::HardBreak => self.leaf.push('\n'),
+            Event::SoftBreak => {
+                if !self.leaf.is_empty() {
+                    self.leaf.push('\n');
+                }
+            }
+            Event::HardBreak => self.leaf.push('\n'),
             Event::Rule => {
                 self.flush_leaf();
                 if self.quote_depth > 0 {
@@ -695,7 +776,6 @@ impl Renderer {
                 );
             }
             Tag::Image { .. } => {
-                self.image_depth += 1;
                 self.leaf.push_str("<i>");
             }
             Tag::FootnoteDefinition(_)
@@ -796,7 +876,6 @@ impl Renderer {
             TagEnd::Subscript => self.leaf.push_str("</sub>"),
             TagEnd::Link => self.leaf.push_str("</a>"),
             TagEnd::Image => {
-                self.image_depth = self.image_depth.saturating_sub(1);
                 self.leaf.push_str("</i>");
             }
             TagEnd::FootnoteDefinition
@@ -949,7 +1028,7 @@ mod tests {
                 Block::Table { header, rows } => {
                     header.iter().chain(rows.iter().flatten()).collect()
                 }
-                Block::Code { .. } | Block::Rule => vec![],
+                Block::Code { .. } | Block::DisplayMath(_) | Block::Rule => vec![],
             };
             for m in markups {
                 assert!(is_valid_markup(m), "invalid markup {m:?} from {text:?}");
@@ -985,7 +1064,15 @@ mod tests {
     fn escaping_of_pango_characters_and_dollars() {
         assert_eq!(md("a < b & c > d"), [m("a &lt; b &amp; c &gt; d")]);
         assert_eq!(md("It costs $5 & more"), [m("It costs $5 &amp; more")]);
-        assert_eq!(md("$a<b$ and $$x & y$$"), [m("$a&lt;b$ and $$x &amp; y$$")]);
+        assert_eq!(
+            md("$a<b$ and $$x & y$$"),
+            [
+                m(
+                    "<span font_family=\"monospace\" background=\"#888888\" bgalpha=\"12%\">$a&lt;b$</span> and "
+                ),
+                Block::DisplayMath("$$x & y$$".into()),
+            ]
+        );
         assert_eq!(md("`<tt> & </tt>`").len(), 1);
         assert_eq!(
             plain_text(match &md("`<tt> & $x$`")[0] {
@@ -1009,7 +1096,6 @@ mod tests {
             r"Inline $x^*$ and $y^*$, also \(a*b*c\) and \(\alpha_1, \beta_2\).",
             r"The sum $\sum_{i=1}^n a_i$ is \emph{finite}.",
             r"An escaped \$ stays, as does \% and \#.",
-            r"Write \textbf{bold} or \[ x * y * z \] inline.",
         ];
         for case in cases {
             let blocks = md(case);
@@ -1019,13 +1105,25 @@ mod tests {
             };
             assert_eq!(plain_text(markup), case, "markup {markup:?}");
         }
+        // Display math inline in a paragraph splits into its own DisplayMath block verbatim.
+        assert_eq!(
+            md(r"Write \textbf{bold} or \[ x * y * z \] inline."),
+            [
+                m(r"Write \textbf{bold} or "),
+                Block::DisplayMath(r"\[ x * y * z \]".into()),
+                m(" inline."),
+            ]
+        );
         // Display math on its own lines.
         let text = "Consider\n\\[\n  \\int_0^1 f(x)\\,dx = 1 * 2 * 3\n\\]\nwhich holds.";
-        let blocks = md(text);
-        let Block::Markup(markup) = &blocks[0] else {
-            panic!("{blocks:?}");
-        };
-        assert_eq!(plain_text(markup), text);
+        assert_eq!(
+            md(text),
+            [
+                m("Consider"),
+                Block::DisplayMath("\\[\n  \\int_0^1 f(x)\\,dx = 1 * 2 * 3\n\\]".into()),
+                m("which holds."),
+            ]
+        );
         // `\\(` is a line break and a parenthesis, not math.
         assert_eq!(
             plain_text(match &md(r"a \\(b*c*) d")[0] {
@@ -1135,7 +1233,10 @@ mod tests {
             [Block::Table {
                 header: vec!["a".into(), "b".into()],
                 rows: vec![
-                    vec!["1".into(), "$x&lt;y$".into()],
+                    vec![
+                        "1".into(),
+                        "<span font_family=\"monospace\" background=\"#888888\" bgalpha=\"12%\">$x&lt;y$</span>".into(),
+                    ],
                     vec!["2".into(), "<b>3</b>".into()]
                 ],
             }]
@@ -1271,9 +1372,13 @@ mod tests {
     #[test]
     fn ties_nul_and_tables_in_quotes() {
         // A single `~` is a LaTeX tie, never strikethrough; `~~…~~` strikes through.
+        let Block::Markup(ties_markup) = &md("So $f$~and~$g$, by Lemmas~\\ref{a}~and~\\ref{b}.")[0]
+        else {
+            panic!()
+        };
         assert_eq!(
-            md("So $f$~and~$g$, by Lemmas~\\ref{a}~and~\\ref{b}."),
-            [m("So $f$~and~$g$, by Lemmas~\\ref{a}~and~\\ref{b}.")]
+            plain_text(ties_markup),
+            "So $f$~and~$g$, by Lemmas~\\ref{a}~and~\\ref{b}."
         );
         let Block::Markup(markup) = &md("`a~b` and )~or~( and ~~gone~~")[0] else {
             panic!()

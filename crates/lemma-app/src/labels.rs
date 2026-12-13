@@ -93,9 +93,20 @@ pub const UNDEFINED_TAG: &str = "lemma-label-undefined";
 pub const CHECK_DELAY: Duration = Duration::from_millis(450);
 /// How often a check waiting for the project index looks again.
 const BUSY_RETRY: Duration = Duration::from_millis(150);
-/// The colour of the underline: the warning yellow of the Problems page (an undefined
-/// reference is a LaTeX warning).
+/// The colour of the underline in light mode: the warning yellow of the Problems page (an
+/// undefined reference is a LaTeX warning).
 const UNDERLINE_RGBA: (f32, f32, f32, f32) = (0.90, 0.65, 0.04, 1.0);
+/// The colour of the underline in dark mode: brighter amber for crisp contrast on dark editors.
+const DARK_UNDERLINE_RGBA: (f32, f32, f32, f32) = (0.97, 0.82, 0.28, 1.0);
+
+fn underline_rgba(dark: bool) -> gtk::gdk::RGBA {
+    let (r, g, b, a) = if dark {
+        DARK_UNDERLINE_RGBA
+    } else {
+        UNDERLINE_RGBA
+    };
+    gtk::gdk::RGBA::new(r, g, b, a)
+}
 
 /// The label tools of one window.
 struct Labels {
@@ -182,9 +193,25 @@ pub fn install(state: &Rc<WindowState>) {
             saved(&state, path, text);
         }
     });
-    state
-        .window
-        .connect_destroy(move |_| crate::saver::disconnect_saved(saved_hook));
+    let style = adw::StyleManager::default();
+    let weak = Rc::downgrade(state);
+    let dark_handler = Cell::new(Some(style.connect_dark_notify(move |style| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let rgba = underline_rgba(style.is_dark());
+        for editor in state.editors() {
+            if let Some(tag) = editor.buffer().tag_table().lookup(UNDEFINED_TAG) {
+                tag.set_underline_rgba(Some(&rgba));
+            }
+        }
+    })));
+    state.window.connect_destroy(move |_| {
+        crate::saver::disconnect_saved(saved_hook);
+        if let Some(id) = dark_handler.take() {
+            style.disconnect(id);
+        }
+    });
 }
 
 /// A document Lemma saved that has no editor tab (a rename, a rejected hunk, the agent's edit
@@ -266,7 +293,7 @@ pub fn attach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
     // lines on the Problems page once it opens (they had nothing to follow the edits with): its
     // findings are published again, with the lines the project index has now.
     if !findings_for(&labels, doc.path()).is_empty() {
-        let path = crate::workspace::normalize(doc.path());
+        let path = doc.path().to_path_buf();
         publish_problems(state, &labels, &BTreeSet::from([path]));
     }
     schedule_check(state, CHECK_DELAY);
@@ -407,8 +434,7 @@ fn check(state: &Rc<WindowState>, labels: &Rc<Labels>) {
     for editor in state.editors() {
         // The underlines follow the text by themselves; only changed findings are applied
         // again (names typed since are found again from the live text).
-        let path = crate::workspace::normalize(editor.document().path());
-        if changed_paths.contains(&path) || changed_paths.contains(editor.document().path()) {
+        if changed_paths.contains(editor.document().path()) {
             underline(labels, &editor);
         }
         annotations::refresh(state, &editor);
@@ -442,19 +468,20 @@ pub fn labels_checked(state: &WindowState) -> bool {
     labels_of(state).is_some_and(|l| l.scan.borrow().labels_checked())
 }
 
-/// The findings of `path` (the index keys paths as the workspace does, or lexically).
+/// The findings of `path` (document paths are already normalized by the workspace).
 fn findings_for(labels: &Labels, path: &Path) -> Vec<Finding> {
-    let undefined = labels.undefined.borrow();
-    undefined
+    labels
+        .undefined
+        .borrow()
         .get(path)
-        .or_else(|| undefined.get(&crate::workspace::normalize(path)))
         .cloned()
         .unwrap_or_default()
 }
 
 /// Underlines the undefined names of `editor`'s document in its live text: on the line the
 /// project index gives (it has just caught up when the checks run), else anywhere in the text.
-/// The text is read once (only when the findings of the document changed).
+/// Only the lines referenced by findings are read when GTK's line numbering matches; the full
+/// buffer is read only as a fallback when a finding moved off its indexed line.
 fn underline(labels: &Labels, editor: &Editor) {
     let doc = editor.document();
     let buffer = editor.buffer();
@@ -466,54 +493,111 @@ fn underline(labels: &Labels, editor: &Editor) {
     if findings.is_empty() || !doc.has_line_states() {
         return;
     }
-    let ranges: Vec<std::ops::Range<usize>> = doc.with_text(|text| {
+    let ranges: Vec<std::ops::Range<usize>> = {
         let states = doc.line_states.borrow();
         let Some(states) = states.as_ref() else {
-            return Vec::new();
+            return;
         };
         let index = doc.line_index();
+        let line_count = index.line_count();
         let mut ranges = Vec::new();
         let mut elsewhere: BTreeSet<(NameKind, &str)> = BTreeSet::new();
         let mut tokens = Vec::new();
-        for finding in &findings {
+        let mut match_line = |finding: &Finding,
+                              line_start: usize,
+                              line_text: &str,
+                              out: &mut Vec<std::ops::Range<usize>>|
+         -> bool {
+            tokens.clear();
+            states.tokens(finding.line, line_text, &mut tokens);
             let mut found = false;
-            if finding.line < index.line_count() {
-                let line_range = index.line_range(finding.line);
-                let line_text = &text[line_range.clone()];
-                tokens.clear();
-                states.tokens(finding.line, line_text, &mut tokens);
-                for token in tokens
-                    .iter()
-                    .filter(|t| finding.kind.matches(t.kind) && t.kind != TokenKind::LabelArg)
-                {
-                    for (r, item) in scan::token_items(line_text, token) {
-                        if item == finding.name {
-                            ranges.push(line_range.start + r.start..line_range.start + r.end);
-                            found = true;
-                        }
+            for token in tokens
+                .iter()
+                .filter(|t| finding.kind.matches(t.kind) && t.kind != TokenKind::LabelArg)
+            {
+                for (r, item) in scan::token_items(line_text, token) {
+                    if item == finding.name {
+                        out.push(line_start + r.start..line_start + r.end);
+                        found = true;
                     }
                 }
             }
-            if !found {
-                elsewhere.insert((finding.kind, finding.name.as_str()));
+            found
+        };
+        if doc.gtk_lines_match() {
+            let mut cached: Option<(u32, String)> = None;
+            for finding in &findings {
+                let mut found = false;
+                if finding.line < line_count {
+                    let line_start = index.line_start(finding.line);
+                    let line_text = match &cached {
+                        Some((l, t)) if *l == finding.line => Some(t.as_str()),
+                        _ => {
+                            cached = doc.line_text(finding.line).map(|t| (finding.line, t));
+                            cached.as_ref().map(|(_, t)| t.as_str())
+                        }
+                    };
+                    if let Some(line_text) = line_text {
+                        found = match_line(finding, line_start, line_text, &mut ranges);
+                    }
+                }
+                if !found {
+                    elsewhere.insert((finding.kind, finding.name.as_str()));
+                }
             }
-        }
-        for (kind, name) in elsewhere {
-            ranges.extend(
-                scan::find_occurrences(
-                    text,
-                    &index,
-                    |line, line_text, out| states.tokens(line, line_text, out),
-                    name,
-                    kind,
-                )
-                .into_iter()
-                .filter(|o| !o.definition)
-                .map(|o| o.range),
-            );
+            if !elsewhere.is_empty() {
+                doc.with_text(|text| {
+                    for (kind, name) in elsewhere {
+                        ranges.extend(
+                            scan::find_occurrences(
+                                text,
+                                &index,
+                                |line, line_text, out| states.tokens(line, line_text, out),
+                                name,
+                                kind,
+                            )
+                            .into_iter()
+                            .filter(|o| !o.definition)
+                            .map(|o| o.range),
+                        );
+                    }
+                });
+            }
+        } else {
+            doc.with_text(|text| {
+                for finding in &findings {
+                    let mut found = false;
+                    if finding.line < line_count {
+                        let line_range = index.line_range(finding.line);
+                        found = match_line(
+                            finding,
+                            line_range.start,
+                            &text[line_range.clone()],
+                            &mut ranges,
+                        );
+                    }
+                    if !found {
+                        elsewhere.insert((finding.kind, finding.name.as_str()));
+                    }
+                }
+                for (kind, name) in elsewhere {
+                    ranges.extend(
+                        scan::find_occurrences(
+                            text,
+                            &index,
+                            |line, line_text, out| states.tokens(line, line_text, out),
+                            name,
+                            kind,
+                        )
+                        .into_iter()
+                        .filter(|o| !o.definition)
+                        .map(|o| o.range),
+                    );
+                }
+            });
         }
         ranges
-    });
+    };
     for range in ranges {
         if let (Some(a), Some(b)) = (doc.iter_at_byte(range.start), doc.iter_at_byte(range.end)) {
             buffer.apply_tag(&tag, &a, &b);
@@ -524,11 +608,11 @@ fn underline(labels: &Labels, editor: &Editor) {
 fn undefined_tag(buffer: &sourceview5::Buffer) -> gtk::TextTag {
     let table = buffer.tag_table();
     table.lookup(UNDEFINED_TAG).unwrap_or_else(|| {
-        let (r, g, b, a) = UNDERLINE_RGBA;
+        let rgba = underline_rgba(adw::StyleManager::default().is_dark());
         let tag = gtk::TextTag::builder()
             .name(UNDEFINED_TAG)
             .underline(pango::Underline::Error)
-            .underline_rgba(&gtk::gdk::RGBA::new(r, g, b, a))
+            .underline_rgba(&rgba)
             .build();
         table.add(&tag);
         tag

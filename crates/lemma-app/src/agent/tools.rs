@@ -27,6 +27,7 @@ use super::bridge::{self, ToolRecord};
 use crate::agent_edits;
 use crate::build_ui::{BuildController, Reason};
 use crate::diagnostics_panel::Problem;
+use crate::fsutil::clean_path;
 use crate::review_ui;
 use crate::saver;
 use crate::window::WindowState;
@@ -39,7 +40,7 @@ use lemma_review::{DiffLimit, review_diff};
 use lemma_syntax::{FileIndex, IncludeKind, ProjectIndex, index_file, parse_magic};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,8 +78,6 @@ const WALK_MAX_FILES: usize = 5_000;
 const WALK_MAX_DIRS: usize = 1_000;
 /// Lines quoted around the cursor in the prompt's editor resource when nothing is selected.
 const CURSOR_CONTEXT_LINES: u32 = 5;
-/// How often a waiting tool looks at the build again.
-const BUILD_POLL: Duration = Duration::from_millis(50);
 
 /// Files TeX and its helpers write next to the sources; `list_files` leaves them out.
 const GENERATED_SUFFIXES: &[&str] = &[
@@ -250,10 +249,7 @@ pub fn reply_text_prefix(reply: &ToolReply, limit: usize) -> (String, usize) {
             prefix.push_str(piece);
             continue;
         }
-        let mut end = left;
-        while !piece.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = piece.floor_char_boundary(left);
         prefix.push_str(&piece[..end]);
         break;
     }
@@ -424,26 +420,11 @@ fn make_private(dir: &Path) -> Result<(), String> {
 pub(crate) fn output_dirs(state: &WindowState) -> Vec<PathBuf> {
     let outdir = state.config.build.outdir.clone();
     let root = state.workspace.root().path().to_path_buf();
-    let dir = lexical(&root.join(&outdir));
+    let dir = clean_path(&root.join(&outdir));
     if dir == root || !dir.starts_with(&root) {
         return Vec::new();
     }
     vec![dir]
-}
-
-/// `path` with `.` dropped and `..` folded (no file system access).
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// The text of `path`: the live text when the workspace has it, else the file's (decoded as the
@@ -470,13 +451,71 @@ async fn live_text(state: &WindowState, path: &Path) -> Result<String, String> {
         .map_err(|e| format!("cannot read {rel}: {e}"))
 }
 
-/// Waits (polling) until no build is being prepared, running or waiting, or `deadline` passes.
-async fn wait_for_builds(build: &BuildController, deadline: Instant) -> bool {
+/// Waits until no build is being prepared, running or waiting, or `deadline` passes.
+async fn wait_for_builds(state: &WindowState, build: &BuildController, deadline: Instant) -> bool {
+    if !build.is_busy() {
+        return true;
+    }
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    if let Some(controller) = state.agent_controller() {
+        controller.bridge().watch_build_finished(state, tx.clone());
+    }
+    let status_label = state.status.build.clone();
+    let tx_label = tx.clone();
+    let label_handler = status_label.connect_label_notify(move |_| {
+        let _ = tx_label.try_send(());
+    });
+    struct Guard {
+        label: gtk::Label,
+        handler: Option<glib::SignalHandlerId>,
+        deadline_timer: Rc<std::cell::RefCell<Option<glib::SourceId>>>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(id) = self.handler.take() {
+                self.label.disconnect(id);
+            }
+            if let Some(id) = self.deadline_timer.take() {
+                id.remove();
+            }
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let deadline_slot = Rc::new(std::cell::RefCell::new(None));
+    let tx_deadline = tx.clone();
+    let slot_clone = deadline_slot.clone();
+    let deadline_timer = glib::timeout_add_local_once(remaining, move || {
+        slot_clone.take();
+        let _ = tx_deadline.try_send(());
+    });
+    deadline_slot.replace(Some(deadline_timer));
+    let _guard = Guard {
+        label: status_label,
+        handler: Some(label_handler),
+        deadline_timer: deadline_slot,
+    };
     while build.is_busy() {
-        if Instant::now() > deadline {
+        if Instant::now() >= deadline {
             return false;
         }
-        glib::timeout_future(BUILD_POLL).await;
+        // While a request is still in its brief async `prepare()` phase (before `latexmk` starts),
+        // a silent refusal can clear `preparing` without firing `connect_finished` or changing the
+        // status label: wake shortly once so we don't stall until `deadline`. Once the build is
+        // running, `connect_finished` wakes `rx` directly with zero polling.
+        let prep_slot = Rc::new(std::cell::RefCell::new(None));
+        if !build.is_running() {
+            let tx_prep = tx.clone();
+            let slot_clone = prep_slot.clone();
+            let id = glib::timeout_add_local_once(Duration::from_millis(20), move || {
+                slot_clone.take();
+                let _ = tx_prep.try_send(());
+            });
+            prep_slot.replace(Some(id));
+        }
+        let _ = rx.recv().await;
+        if let Some(id) = prep_slot.take() {
+            id.remove();
+        }
     }
     true
 }
@@ -595,7 +634,7 @@ fn build_graph(
                 IncludeKind::Bibliography | IncludeKind::BibResource => inc.target.clone(),
                 _ => continue,
             };
-            let path = lexical(&root_dir.join(name));
+            let path = clean_path(&root_dir.join(name));
             if path.is_file() && !bibs.contains(&path) {
                 bibs.push(path);
             }
@@ -613,7 +652,11 @@ fn find_main_file(project: &Path, text_of: &dyn Fn(&Path) -> Option<String>) -> 
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "tex") && p.is_file())
         .collect();
-    candidates.sort_by_key(|p| (p.file_name() != Some("main.tex".as_ref()), p.clone()));
+    candidates.sort_by(|a, b| {
+        (a.file_name() != Some("main.tex".as_ref()))
+            .cmp(&(b.file_name() != Some("main.tex".as_ref())))
+            .then_with(|| a.cmp(b))
+    });
     candidates
         .into_iter()
         .find(|p| text_of(p).is_some_and(|t| index_file(&t).has_documentclass))
@@ -754,7 +797,7 @@ async fn outline(state: &Rc<WindowState>, path: Option<&Path>) -> Result<String,
             let root = state.workspace.root().path().to_path_buf();
             for (path, index) in &graph.files {
                 match index {
-                    _ if !lexical(path).starts_with(&root) => {
+                    _ if !clean_path(path).starts_with(&root) => {
                         let _ = writeln!(
                             out,
                             "{} (outside the project root; not shown)",
@@ -875,7 +918,7 @@ async fn compile(state: &Rc<WindowState>) -> Result<String, String> {
     }
     let before = finished.get();
     build.request(Reason::AgentCompile);
-    if !wait_for_builds(build, build_deadline(state)).await {
+    if !wait_for_builds(state, build, build_deadline(state)).await {
         return Err("The build did not finish in time; call compile again later".to_owned());
     }
     if finished.get() == before {
@@ -1233,7 +1276,7 @@ async fn render_page(state: &Rc<WindowState>, page: u32) -> Result<Vec<ToolConte
     // the one from before it).
     let mut still_building = false;
     if let Some(build) = state.build.get() {
-        still_building = !wait_for_builds(build, render_deadline(state)).await;
+        still_building = !wait_for_builds(state, build, render_deadline(state)).await;
     }
     let pdf = current_pdf(state).await.ok_or(if still_building {
         "There is no PDF yet and a build is still running; call render_page again when it has \
@@ -1306,10 +1349,43 @@ struct RenderJob {
     reply: async_channel::Sender<Result<Rendered, String>>,
 }
 
-thread_local! {
-    /// The render thread's queue (created with the thread, on the first call).
-    static RENDER_QUEUE: std::cell::RefCell<Option<std::sync::mpsc::Sender<RenderJob>>> =
-        const { std::cell::RefCell::new(None) };
+struct RenderWorker {
+    sender: std::sync::mpsc::Sender<RenderJob>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+static RENDER_WORKER: std::sync::Mutex<Option<RenderWorker>> = std::sync::Mutex::new(None);
+
+/// Stops the `lemma-render` worker thread (dropping any open poppler document) and waits up to
+/// `timeout` for it to exit cleanly before process shutdown.
+pub fn shutdown_render_worker(timeout: Duration) {
+    let worker = RENDER_WORKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(RenderWorker {
+        sender,
+        handle,
+        done,
+    }) = worker
+    else {
+        return;
+    };
+    drop(sender);
+    let Some(handle) = handle else {
+        return;
+    };
+    let (lock, cvar) = &*done;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, timeout, |finished| !*finished)
+        .unwrap_or_else(|e| e.into_inner());
+    let finished = *guard;
+    drop(guard);
+    if finished || handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 /// Renders `page` of `pdf` on the render thread (see [`render_png`]) and writes a copy to
@@ -1323,16 +1399,16 @@ async fn render_on_thread(pdf: PathBuf, page: u32, dir: PathBuf) -> Result<Rende
         reply,
     };
     for _ in 0..2 {
-        let sent = RENDER_QUEUE.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            let sender = queue.get_or_insert_with(spawn_render_thread);
-            sender.send(job).map_err(|e| {
+        let sent = {
+            let mut slot = RENDER_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let worker = slot.get_or_insert_with(spawn_render_thread);
+            worker.sender.send(job).map_err(|e| {
                 // The thread is gone (it could not start, or panicked outside a job): start
                 // another one.
-                *queue = None;
+                *slot = None;
                 e.0
             })
-        });
+        };
         match sent {
             Ok(()) => {
                 return answer
@@ -1346,15 +1422,36 @@ async fn render_on_thread(pdf: PathBuf, page: u32, dir: PathBuf) -> Result<Rende
     Err("rendering the page failed: the render thread does not start".to_owned())
 }
 
-fn spawn_render_thread() -> std::sync::mpsc::Sender<RenderJob> {
+fn spawn_render_thread() -> RenderWorker {
     let (sender, jobs) = std::sync::mpsc::channel::<RenderJob>();
-    let spawned = std::thread::Builder::new()
+    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = done.clone();
+    let handle = match std::thread::Builder::new()
         .name("lemma-render".into())
-        .spawn(move || render_thread(&jobs));
-    if let Err(e) = spawned {
-        tracing::warn!("cannot start the render thread: {e}");
+        .spawn(move || {
+            struct DoneGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *finished = true;
+                    cvar.notify_all();
+                }
+            }
+            let _guard = DoneGuard(signal);
+            render_thread(&jobs);
+        }) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            tracing::warn!("cannot start the render thread: {e}");
+            None
+        }
+    };
+    RenderWorker {
+        sender,
+        handle,
+        done,
     }
-    sender
 }
 
 /// A PDF as the render thread opened it: its path, size and modification time.
@@ -1735,7 +1832,7 @@ mod tests {
     #[test]
     fn output_paths_are_folded_lexically() {
         assert_eq!(
-            lexical(Path::new("/p/./out/../build")),
+            clean_path(Path::new("/p/./out/../build")),
             PathBuf::from("/p/build")
         );
         assert_eq!(plural(1, "page", "pages"), "1 page");

@@ -126,7 +126,9 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Textcites", Cmd::Cite(CiteForm::Multi)),
     ("Verb", Cmd::InlineVerb),
     ("Volcite", Cmd::Cite(CiteForm::Single)),
+    ("Vpagerefrange", Cmd::Ref(RefForm::Range)),
     ("Vref", Cmd::Ref(RefForm::Single)),
+    ("Vrefrange", Cmd::Ref(RefForm::Range)),
     ("addbibresource", Cmd::BibResource),
     (
         "addchap",
@@ -313,19 +315,101 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("verb", Cmd::InlineVerb),
     ("volcite", Cmd::Cite(CiteForm::Single)),
     ("vpageref", Cmd::Ref(RefForm::Single)),
+    ("vpagerefrange", Cmd::Ref(RefForm::Range)),
     ("vref", Cmd::Ref(RefForm::Single)),
+    ("vrefrange", Cmd::Ref(RefForm::Range)),
     ("xdef", Cmd::Def),
     ("zcpageref", Cmd::Ref(RefForm::List)),
     ("zcref", Cmd::Ref(RefForm::List)),
     ("zref", Cmd::Ref(RefForm::Single)),
 ];
 
+const MIN_CMD_LEN: usize = {
+    let mut min = usize::MAX;
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        let len = COMMANDS[i].0.len();
+        if len < min {
+            min = len;
+        }
+        i += 1;
+    }
+    min
+};
+
+const MAX_CMD_LEN: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        let len = COMMANDS[i].0.len();
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    max
+};
+
+/// Sub-slice `(start, end)` of [`COMMANDS`] for each ASCII first byte, computed at compile time.
+const FIRST_BYTE_RANGE: [(u8, u8); 128] = {
+    assert!(COMMANDS.len() <= u8::MAX as usize);
+    let mut table = [(0u8, 0u8); 128];
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        let b = COMMANDS[i].0.as_bytes()[0] as usize;
+        let start = i as u8;
+        while i < COMMANDS.len() && COMMANDS[i].0.as_bytes()[0] as usize == b {
+            i += 1;
+        }
+        table[b] = (start, i as u8);
+    }
+    table
+};
+
+/// 512-bit Bloom filter over `(len, first, last)` of [`COMMANDS`] for fast rejection of
+/// non-structural control words.
+const CMD_BLOOM: [u64; 8] = {
+    let mut bits = [0u64; 8];
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        let slot = bloom_slot(COMMANDS[i].0.as_bytes());
+        bits[slot / 64] |= 1u64 << (slot % 64);
+        i += 1;
+    }
+    bits
+};
+
+#[inline]
+const fn bloom_slot(bytes: &[u8]) -> usize {
+    let first = bytes[0] as usize;
+    let last = bytes[bytes.len() - 1] as usize;
+    (bytes.len() * 31 + first * 7 + last) % 512
+}
+
 /// The structure-relevant meaning of control word `name` (without the backslash).
 pub(super) fn lookup(name: &str) -> Option<Cmd> {
-    COMMANDS
-        .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if !(MIN_CMD_LEN..=MAX_CMD_LEN).contains(&len) {
+        return None;
+    }
+    let first = bytes[0];
+    if first >= 128 {
+        return None;
+    }
+    let slot = bloom_slot(bytes);
+    if CMD_BLOOM[slot / 64] & (1u64 << (slot % 64)) == 0 {
+        return None;
+    }
+    let (lo, hi) = FIRST_BYTE_RANGE[usize::from(first)];
+    if lo == hi {
+        return None;
+    }
+    let slice = &COMMANDS[usize::from(lo)..usize::from(hi)];
+    slice
+        .binary_search_by(|(n, _)| n.as_bytes().cmp(bytes))
         .ok()
-        .map(|i| COMMANDS[i].1)
+        .map(|i| slice[i].1)
 }
 
 /// Environment names treated as theorem-like even without a `\newtheorem` in the same file

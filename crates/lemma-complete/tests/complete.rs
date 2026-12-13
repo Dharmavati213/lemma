@@ -410,6 +410,23 @@ fn project_words_and_used_commands() {
     let items = s.complete(&math(), r"$\c");
     assert_eq!(&labels(&items)[..3], [r"\cC", r"\cF", r"\cO"]);
     assert_eq!(items[0].glyph, Some('𝒞'));
+
+    // A layered WordList (shared dictionary Arc + project texts) completes identically to a flat one.
+    let dict = Arc::new(WordList::from_text(&["Grothendieckian\nabelian\n"]));
+    let main_tex = fixture("proj/main.tex");
+    let mut layered = Setup::with_index(proj_index());
+    layered.words = WordList::with_project_texts(Arc::clone(&dict), [main_tex.as_str()]);
+    let mut flat = Setup::with_index(proj_index());
+    flat.words = (*dict).clone();
+    flat.words.add_project_text(&main_tex);
+    assert_eq!(
+        layered.complete(&Context::Text, "Groth"),
+        flat.complete(&Context::Text, "Groth")
+    );
+    assert_eq!(
+        layered.complete(&math(), r"$\rightright")[0],
+        flat.complete(&math(), r"$\rightright")[0]
+    );
 }
 
 #[test]
@@ -458,9 +475,13 @@ fn eqref_prefers_equations() {
     let line = r"\eqref{";
     let items = s.complete(&arg("eqref", ArgKind::Ref, line), line);
     let all = labels(&items);
-    // Referenced equations, then other referenced labels, then unreferenced equations.
+    // Referenced equations, then unreferenced equations (above referenced non-equations!), then non-equations.
     assert_eq!(all[..3], ["eq:cocycle", "eq:adj1", "eq:adj3"], "{all:?}");
     let pos = |l: &str| all.iter().position(|x| *x == l).expect(l);
+    assert!(
+        pos("eq:amitsur") < pos("thm:fpqc"),
+        "unreferenced equation must outrank referenced theorem in \\eqref: {all:?}"
+    );
     assert!(pos("eq:amitsur") < pos("def:descent-datum"));
     // Without \eqref unreferenced labels keep document order.
     let line = r"\ref{";
@@ -468,6 +489,86 @@ fn eqref_prefers_equations() {
     let all = labels(&items);
     let pos = |l: &str| all.iter().position(|x| *x == l).expect(l);
     assert!(pos("eq:amitsur") > pos("def:descent-datum"));
+
+    // Extended equation environments (empheq, dmath, xalignat, numcases, IEEEeqnarray) and eq:/eqn: fallback.
+    let mut ext = Setup::with_index(index_of(
+        "\\section{Intro}\\label{sec:one}\n\
+         See \\ref{sec:one}.\n\
+         \\begin{empheq}{align}\\label{em:one} x=1 \\end{empheq}\n\
+         \\begin{dmath}\\label{dm:one} y=2 \\end{dmath}\n\
+         \\begin{xalignat}{2}\\label{xa:one} z=3 \\end{xalignat}\n\
+         \\begin{numcases}{f(x)=}\\label{nc:one} 1 \\end{numcases}\n\
+         \\begin{IEEEeqnarray}{rCl}\\label{ie:one} a=b \\end{IEEEeqnarray}\n\
+         \\[ w = 4 \\label{eqn:bare} \\]\n",
+    ));
+    let items = ext.complete(&arg("eqref", ArgKind::Ref, r"\eqref{"), r"\eqref{");
+    let all = labels(&items);
+    let sec_pos = all.iter().position(|x| *x == "sec:one").unwrap();
+    for eq in ["em:one", "dm:one", "xa:one", "nc:one", "ie:one", "eqn:bare"] {
+        let eq_pos = all.iter().position(|x| *x == eq).unwrap();
+        assert!(
+            eq_pos < sec_pos,
+            "{eq} should outrank referenced sec:one: {all:?}"
+        );
+    }
+}
+
+#[test]
+fn ref_and_cite_match_metadata_haystacks_and_resolve_theorem_titles() {
+    let mut s = Setup::with_index(proj_index());
+    // `\cite{grothendieck` matches author/title metadata even though the key is `SGA1` / `Vistoli`.
+    let line = r"\cite{grothendieck";
+    let items = s.complete(&arg("cite", ArgKind::Cite, line), line);
+    let got = labels(&items);
+    assert!(got.contains(&"SGA1"), "{got:?}");
+    assert!(got.contains(&"Vistoli"), "{got:?}");
+
+    // Direct key match outranks metadata-only match.
+    let mut idx = index_of(
+        "\\newtheorem{thm}{Theorem}[section]\n\
+         \\begin{thm}[Stokes' theorem]\\label{thm:main}\n\\end{thm}\n\
+         \\begin{thm}[Gauss-Bonnet]\\label{thm:stokes}\n\\end{thm}\n",
+    );
+    idx.aux = Arc::new(lemma_syntax::parse_aux(
+        "\\newlabel{thm:main}{{1.1}{1}}\n\\newlabel{thm:stokes}{{1.2}{1}}\n",
+    ));
+    let mut s2 = Setup::with_index(idx);
+    let line = r"\ref{stokes";
+    let items = s2.complete(&arg("ref", ArgKind::Ref, line), line);
+    let got = labels(&items);
+    assert_eq!(
+        got[0], "thm:stokes",
+        "key match beats metadata match: {got:?}"
+    );
+    assert!(got.contains(&"thm:main"), "title haystack matches: {got:?}");
+    // Abbreviated `\newtheorem{thm}{Theorem}` resolves to display title `Theorem` in detail.
+    let main = items.iter().find(|i| i.label == "thm:main").unwrap();
+    assert_eq!(
+        main.detail.as_deref(),
+        Some("1.1 · Theorem · Stokes' theorem")
+    );
+    // Matching by `.aux` number works too.
+    let line = r"\ref{1.1";
+    let items = s2.complete(&arg("ref", ArgKind::Ref, line), line);
+    assert_eq!(items[0].label, "thm:main");
+
+    // Braced corporate author containing `and` is not split in completion detail.
+    let mut corp_idx = ProjectIndex::default();
+    corp_idx.bibs.insert(
+        PathBuf::from("/p/refs.bib"),
+        Arc::new(scan_bib(
+            "@misc{stacks2, author = {{The Stacks project and contributors}}, year = {2026}, title = {Stacks}}\n",
+        )),
+    );
+    let mut s3 = Setup::with_index(corp_idx);
+    let items = s3.complete(
+        &arg("cite", ArgKind::Cite, r"\cite{stacks2"),
+        r"\cite{stacks2",
+    );
+    assert_eq!(
+        items[0].detail.as_deref(),
+        Some("The Stacks project and contributors 2026 · Stacks")
+    );
 }
 
 #[test]

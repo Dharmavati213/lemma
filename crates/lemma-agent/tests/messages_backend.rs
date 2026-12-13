@@ -883,7 +883,7 @@ fn retries_429_and_529_honouring_retry_after_but_not_401() {
         })
         .unwrap();
     assert!(error.starts_with("API key rejected (401)"), "{error}");
-    thread::sleep(Duration::from_millis(200));
+    thread::sleep(Duration::from_millis(50));
     assert_eq!(fake.requests().len(), 4, "401 is not retried");
     s.shutdown();
 }
@@ -1366,7 +1366,7 @@ fn regress5_a_silent_stream_ends_after_the_idle_timeout() {
         ),
     ]);
     let mut cfg = config(&fake);
-    cfg.idle_timeout = Duration::from_millis(400);
+    cfg.idle_timeout = Duration::from_millis(150);
     let mut s = Session::start(cfg, Arc::new(|_| text("ok")));
     let t0 = Instant::now();
     s.prompt("Hi");

@@ -1017,22 +1017,15 @@ fn search(src: &dyn Source, line: u32, delims: &[LineDelim], at: usize) -> Partn
 
 // ───────────── Documents ─────────────
 
-/// Whether GTK numbers `doc`'s lines as its line index does: not while the text holds a lone
-/// `\r` or U+2029 (GTK breaks lines there). Then byte offsets and iters are converted through
-/// one copy of the text per version ([`Texts`]) instead of the buffer's lines.
-fn same_lines(doc: &Document, buffer: &sourceview5::Buffer) -> bool {
-    u32::try_from(buffer.line_count()).is_ok_and(|n| n == doc.line_index().line_count())
-}
-
-/// The whole text of a document whose lines GTK numbers differently (see [`same_lines`]),
+/// The whole text of a document whose lines GTK numbers differently (`!doc.gtk_lines_match()`),
 /// copied once per version.
 #[derive(Default)]
 struct Texts(RefCell<Option<(u64, Rc<str>)>>);
 
 impl Texts {
     /// `None` while GTK's lines are the document's (nothing to convert through).
-    fn get(&self, doc: &Document, buffer: &sourceview5::Buffer) -> Option<Rc<str>> {
-        if same_lines(doc, buffer) {
+    fn get(&self, doc: &Document) -> Option<Rc<str>> {
+        if doc.gtk_lines_match() {
             self.0.replace(None);
             return None;
         }
@@ -1136,7 +1129,7 @@ impl Source for DocSource<'_> {
         if let Some(whole) = &self.whole {
             return whole.get(start..end).map(Cow::Borrowed);
         }
-        let (a, b) = if same_lines(self.doc, &self.buffer) {
+        let (a, b) = if self.doc.gtk_lines_match() {
             let a = self.buffer.iter_at_line(i32::try_from(lines.start).ok()?)?;
             let b = if lines.end >= count {
                 self.buffer.end_iter()
@@ -1168,6 +1161,9 @@ struct Shown {
     /// The highlighted ranges (document bytes, in order) and whether they match.
     ranges: Vec<Range<usize>>,
     matched: bool,
+    /// True when the cursor is on a closing delimiter (so `ranges[0]` / `marks[0]` is its
+    /// matched opener, eligible for the off-screen opener peek).
+    closing: bool,
     tag: gtk::TextTag,
     /// Marks around each range, so the tag can be removed after edits moved it.
     marks: Vec<(gtk::TextMark, gtk::TextMark)>,
@@ -1180,6 +1176,11 @@ struct ViewPairs {
     envs: RefCell<EnvCache>,
     texts: Texts,
     shown: RefCell<Option<Shown>>,
+    /// Floating overlay pill shown at top-right when cursor is on a closing delimiter whose
+    /// matched opener lies above the visible viewport (created lazily on first use).
+    peek: RefCell<Option<gtk::Label>>,
+    /// `(doc_version, opener_line)` currently displayed in `peek`, to avoid re-reading on scroll.
+    peek_key: Cell<Option<(u64, u32)>>,
     /// The update idle, while one is queued.
     pending: RefCell<Option<glib::SourceId>>,
     observers: RefCell<Vec<ObserverId>>,
@@ -1222,7 +1223,7 @@ pub fn pair_at(editor: &Editor, offset: usize, side: Side) -> Option<Pair> {
     let doc = editor.document();
     match lookup(editor.view()) {
         Some(vp) => {
-            let whole = vp.texts.get(doc, editor.buffer());
+            let whole = vp.texts.get(doc);
             let src = DocSource::new(doc, whole)?;
             find_pair(&src, &vp.envs, offset, side)
         }
@@ -1243,6 +1244,386 @@ pub struct EnvSpan {
     pub end: Range<usize>,
 }
 
+/// Kind of enclosing math region (see [`enclosing_math`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MathKind {
+    /// `$…$`
+    Dollar,
+    /// `$$…$$`
+    DoubleDollar,
+    /// `\(…\)`
+    Paren,
+    /// `\[…\]`
+    Bracket,
+    /// A math environment (`equation`, `align*`, …) with its name.
+    Env(String),
+}
+
+impl MathKind {
+    #[allow(dead_code)]
+    pub(crate) fn is_display(&self) -> bool {
+        !matches!(self, Self::Dollar | Self::Paren)
+    }
+}
+
+/// The innermost enclosing math region around an offset (document byte ranges).
+/// Its inner content is `open.end..close.start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MathSpan {
+    pub(crate) kind: MathKind,
+    /// Opening delimiter (`$`, `$$`, `\(`, `\[`, or `\begin{env}`).
+    pub(crate) open: Range<usize>,
+    /// Closing delimiter (`$`, `$$`, `\)`, `\]`, or `\end{env}`).
+    pub(crate) close: Range<usize>,
+}
+
+/// Current sizing prefix of a resizable math delimiter pair (see [`enclosing_math_delim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DelimSize {
+    Bare,
+    LeftRight,
+    Big,
+    BigCap,
+    Bigg,
+    BiggCap,
+}
+
+/// A matched resizable math delimiter pair at or enclosing an offset (document byte ranges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MathDelimSpan {
+    pub(crate) kind: PairKind,
+    pub(crate) size: DelimSize,
+    /// Full opening delimiter token (e.g. `(`, `\left(`, `\bigl\langle`).
+    pub(crate) open: Range<usize>,
+    /// Full closing delimiter token (e.g. `)`, `\right)`, `\bigr\rangle`).
+    pub(crate) close: Range<usize>,
+    /// Bare delimiter symbol on the opening side (e.g. `(`, `\{`, `\langle`, `.`).
+    pub(crate) open_delim: String,
+    /// Bare delimiter symbol on the closing side (e.g. `)`, `\}`, `\rangle`, `|`).
+    pub(crate) close_delim: String,
+}
+
+/// The innermost enclosing math region (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, or a math
+/// environment) containing document byte `offset`. `None` outside math or while the document
+/// has no scanner states.
+#[allow(dead_code)]
+pub(crate) fn enclosing_math(editor: &Editor, offset: usize) -> Option<MathSpan> {
+    let doc = editor.document();
+    let (whole, own_cache) = match lookup(editor.view()) {
+        Some(vp) => (vp.texts.get(doc), Some(vp)),
+        None => (None, None),
+    };
+    let src = DocSource::new(doc, whole)?;
+    let fallback = RefCell::new(EnvCache::default());
+    let envs = own_cache.as_ref().map_or(&fallback, |vp| &vp.envs);
+    enclosing_math_in(&src, envs, offset)
+}
+
+fn enclosing_math_in(
+    src: &dyn Source,
+    envs: &RefCell<EnvCache>,
+    offset: usize,
+) -> Option<MathSpan> {
+    let index = src.index();
+    if offset > index.text_len() {
+        return None;
+    }
+    let delim_span = enclosing_math_delim_mode(src, offset);
+    let env_span = enclosing_math_env_in(src, envs, offset);
+    match (delim_span, env_span) {
+        (Some(d), Some(e)) => {
+            if d.open.start >= e.open.start {
+                Some(d)
+            } else {
+                Some(e)
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn enclosing_math_delim_mode(src: &dyn Source, offset: usize) -> Option<MathSpan> {
+    let index = src.index();
+    let (start_line, start_col) = index.position(offset);
+    let start_col = start_col as usize;
+    let is_math_delim = |k: PairKind| {
+        matches!(
+            k,
+            PairKind::Dollar | PairKind::DoubleDollar | PairKind::MathParen | PairKind::MathBracket
+        )
+    };
+    let to_kind = |k: PairKind| match k {
+        PairKind::Dollar => MathKind::Dollar,
+        PairKind::DoubleDollar => MathKind::DoubleDollar,
+        PairKind::MathParen => MathKind::Paren,
+        PairKind::MathBracket => MathKind::Bracket,
+        _ => unreachable!(),
+    };
+    let mut scanned = 0u32;
+    let mut size = FIRST_WINDOW;
+    let mut next_end = start_line + 1;
+    loop {
+        if next_end == 0 {
+            return None;
+        }
+        let first = next_end.saturating_sub(size);
+        let window = Window::read(src, first..next_end)?;
+        for l in (window.lines.start..window.lines.end).rev() {
+            let text = window.line(index, l)?;
+            if l < start_line && is_blank_line(text) {
+                return None;
+            }
+            if !(text.contains('$') || text.contains("\\(") || text.contains("\\[")) {
+                continue;
+            }
+            let delims = line_delims(src, l, text, Want::All);
+            let base = index.line_start(l);
+            for (i, d) in delims.iter().enumerate().rev() {
+                if !d.open || !is_math_delim(d.kind) {
+                    continue;
+                }
+                if l == start_line && d.start > start_col {
+                    continue;
+                }
+                if let Partner::Found(close) = search(src, l, &delims, i)
+                    && close.end >= offset
+                {
+                    return Some(MathSpan {
+                        kind: to_kind(d.kind),
+                        open: base + d.start..base + d.end,
+                        close,
+                    });
+                }
+            }
+        }
+        scanned += window.lines.len() as u32;
+        if scanned >= MAX_SCAN_LINES || window.lines.start == 0 {
+            return None;
+        }
+        next_end = window.lines.start;
+        size = size.saturating_mul(2);
+    }
+}
+
+fn enclosing_math_env_in(
+    src: &dyn Source,
+    envs: &RefCell<EnvCache>,
+    offset: usize,
+) -> Option<MathSpan> {
+    let mut cache = envs.borrow_mut();
+    cache.ensure(src);
+    let index = src.index();
+    let at = |t: &EnvTok| index.line_start(t.line) + t.start as usize;
+    let first_after = cache.toks.partition_point(|t| at(t) <= offset);
+    for i in (0..first_after).rev() {
+        let t = cache.toks[i];
+        if !t.open {
+            continue;
+        }
+        let Some(Some(end)) = cache.partner(t.line, t.start) else {
+            continue;
+        };
+        let end_range = index.line_start(end.line) + end.start as usize
+            ..index.line_start(end.line) + end.end as usize;
+        if end_range.end < offset {
+            continue;
+        }
+        // Check whether the scanner considers the interior of this environment to be math.
+        let is_math = Window::read(src, t.line..t.line + 1)
+            .and_then(|w| {
+                let line_text = w.line(index, t.line)?;
+                Some(src.states().context_at(t.line, line_text, t.end).is_math())
+            })
+            .unwrap_or(false);
+        if !is_math {
+            continue;
+        }
+        let name = cache
+            .names
+            .iter()
+            .find_map(|(n, &id)| (id == t.name).then(|| n.to_string()))?;
+        return Some(MathSpan {
+            kind: MathKind::Env(name),
+            open: at(&t)..index.line_start(t.line) + t.end as usize,
+            close: end_range,
+        });
+    }
+    None
+}
+
+fn is_resizable_delim(kind: PairKind) -> bool {
+    matches!(
+        kind,
+        PairKind::Paren
+            | PairKind::Bracket
+            | PairKind::EscapedBrace
+            | PairKind::Named(_)
+            | PairKind::LeftRight
+            | PairKind::Sized
+    )
+}
+
+fn split_sized_delim(kind: PairKind, text: &str, open: bool) -> (DelimSize, String) {
+    match kind {
+        PairKind::LeftRight => {
+            let prefix = if open { "\\left" } else { "\\right" };
+            let rest = text.strip_prefix(prefix).unwrap_or("").trim_start();
+            (DelimSize::LeftRight, rest.to_owned())
+        }
+        PairKind::Sized => {
+            let Some(after_slash) = text.strip_prefix('\\') else {
+                return (DelimSize::Bare, text.to_owned());
+            };
+            let (size, rest) = if let Some(r) = after_slash.strip_prefix("Bigg") {
+                (DelimSize::BiggCap, r)
+            } else if let Some(r) = after_slash.strip_prefix("bigg") {
+                (DelimSize::Bigg, r)
+            } else if let Some(r) = after_slash.strip_prefix("Big") {
+                (DelimSize::BigCap, r)
+            } else if let Some(r) = after_slash.strip_prefix("big") {
+                (DelimSize::Big, r)
+            } else {
+                return (DelimSize::Bare, text.to_owned());
+            };
+            let rest = rest
+                .strip_prefix('l')
+                .or_else(|| rest.strip_prefix('r'))
+                .or_else(|| rest.strip_prefix('m'))
+                .unwrap_or(rest)
+                .trim_start();
+            (size, rest.to_owned())
+        }
+        _ => (DelimSize::Bare, text.to_owned()),
+    }
+}
+
+fn read_range_text(src: &dyn Source, range: Range<usize>) -> Option<String> {
+    let index = src.index();
+    let line = index.line_of(range.start);
+    let window = Window::read(src, line..line + 1)?;
+    let line_text = window.line(index, line)?;
+    let base = index.line_start(line);
+    Some(
+        line_text
+            .get(range.start - base..range.end - base)?
+            .to_owned(),
+    )
+}
+
+fn make_math_delim_span(
+    src: &dyn Source,
+    kind: PairKind,
+    open: Range<usize>,
+    close: Range<usize>,
+) -> Option<MathDelimSpan> {
+    let open_text = read_range_text(src, open.clone())?;
+    let close_text = read_range_text(src, close.clone())?;
+    let (size, open_delim) = split_sized_delim(kind, &open_text, true);
+    let (_, close_delim) = split_sized_delim(kind, &close_text, false);
+    Some(MathDelimSpan {
+        kind,
+        size,
+        open,
+        close,
+        open_delim,
+        close_delim,
+    })
+}
+
+/// The innermost matched resizable math delimiter pair (`(…)`, `[…]`, `\{…\}`, `\langle…\rangle`,
+/// `\left…\right`, `\bigl…\bigr`, …) at or enclosing document byte `offset`. `None` outside math
+/// or when no matched resizable delimiter encloses `offset`.
+#[allow(dead_code)]
+pub(crate) fn enclosing_math_delim(editor: &Editor, offset: usize) -> Option<MathDelimSpan> {
+    let doc = editor.document();
+    let (whole, own_cache) = match lookup(editor.view()) {
+        Some(vp) => (vp.texts.get(doc), Some(vp)),
+        None => (None, None),
+    };
+    let src = DocSource::new(doc, whole)?;
+    let fallback = RefCell::new(EnvCache::default());
+    let envs = own_cache.as_ref().map_or(&fallback, |vp| &vp.envs);
+    enclosing_math_delim_in(&src, envs, offset)
+}
+
+fn enclosing_math_delim_in(
+    src: &dyn Source,
+    envs: &RefCell<EnvCache>,
+    offset: usize,
+) -> Option<MathDelimSpan> {
+    let index = src.index();
+    if offset > index.text_len() {
+        return None;
+    }
+    // 1. Directly on a matched resizable delimiter inside math.
+    if let Some(pair) = find_pair(src, envs, offset, Side::OnOrBefore)
+        && is_resizable_delim(pair.kind)
+        && let Partner::Found(partner) = pair.partner
+    {
+        let (open, close) = if pair.open {
+            (pair.token, partner)
+        } else {
+            (partner, pair.token)
+        };
+        let open_line = index.line_of(open.start);
+        let in_math = Window::read(src, open_line..open_line + 1)
+            .and_then(|w| {
+                let text = w.line(index, open_line)?;
+                let col = (open.start - index.line_start(open_line)) as u32;
+                Some(src.states().context_at(open_line, text, col).is_math())
+            })
+            .unwrap_or(false);
+        if in_math {
+            return make_math_delim_span(src, pair.kind, open, close);
+        }
+    }
+    // 2. Otherwise, scan backward within the current paragraph for the nearest enclosing
+    //    matched resizable delimiter in math mode.
+    let (start_line, start_col) = index.position(offset);
+    let start_col = start_col as usize;
+    let mut scanned = 0u32;
+    let mut size = FIRST_WINDOW;
+    let mut next_end = start_line + 1;
+    loop {
+        if next_end == 0 {
+            return None;
+        }
+        let first = next_end.saturating_sub(size);
+        let window = Window::read(src, first..next_end)?;
+        for l in (window.lines.start..window.lines.end).rev() {
+            let text = window.line(index, l)?;
+            if l < start_line && is_blank_line(text) {
+                return None;
+            }
+            let delims = line_delims(src, l, text, Want::All);
+            let base = index.line_start(l);
+            for (i, d) in delims.iter().enumerate().rev() {
+                if !d.open || !is_resizable_delim(d.kind) {
+                    continue;
+                }
+                if l == start_line && d.start > start_col {
+                    continue;
+                }
+                if !src.states().context_at(l, text, d.start as u32).is_math() {
+                    continue;
+                }
+                if let Partner::Found(close) = search(src, l, &delims, i)
+                    && close.end >= offset
+                {
+                    let open = base + d.start..base + d.end;
+                    return make_math_delim_span(src, d.kind, open, close);
+                }
+            }
+        }
+        scanned += window.lines.len() as u32;
+        if scanned >= MAX_SCAN_LINES || window.lines.start == 0 {
+            return None;
+        }
+        next_end = window.lines.start;
+        size = size.saturating_mul(2);
+    }
+}
+
 /// The innermost environment of `editor`'s document around the byte `offset`: from the start
 /// of its `\begin{…}` to the end of its `\end{…}`, both included. Environments without an
 /// `\end` do not count. From the environment cache (the `\begin`/`\end` delimiters of the
@@ -1251,7 +1632,7 @@ pub struct EnvSpan {
 pub fn enclosing_env(editor: &Editor, offset: usize) -> Option<EnvSpan> {
     let doc = editor.document();
     let (whole, own_cache) = match lookup(editor.view()) {
-        Some(vp) => (vp.texts.get(doc, editor.buffer()), Some(vp)),
+        Some(vp) => (vp.texts.get(doc), Some(vp)),
         None => (None, None),
     };
     let src = DocSource::new(doc, whole)?;
@@ -1347,6 +1728,14 @@ fn cursor_offset(editor: &Editor, whole: Option<&str>) -> usize {
     )
 }
 
+/// The text of the off-screen opener peek pill while it is shown (tests).
+pub fn peek_text(view: &TexView) -> Option<String> {
+    let vp = lookup(view)?;
+    let peek = vp.peek.borrow();
+    let label = peek.as_ref()?;
+    label.is_visible().then(|| label.text().to_string())
+}
+
 /// Recomputes the highlight at the cursor and applies it if it changed.
 fn update(vp: &Rc<ViewPairs>) {
     let Some(editor) = vp.editor.upgrade() else {
@@ -1354,34 +1743,41 @@ fn update(vp: &Rc<ViewPairs>) {
     };
     let doc = editor.document();
     let buffer = editor.buffer();
-    let whole = vp.texts.get(doc, buffer);
+    let whole = vp.texts.get(doc);
     let wanted = {
         let cursor = cursor_offset(&editor, whole.as_deref());
         let side = cursor_side(&editor);
         DocSource::new(doc, whole.clone()).and_then(|src| find_pair(&src, &vp.envs, cursor, side))
     };
-    let wanted: Option<(Vec<Range<usize>>, bool)> = wanted.and_then(|pair| match pair.partner {
-        Partner::Found(range) => {
-            let mut ranges = vec![pair.token, range];
-            ranges.sort_by_key(|r| r.start);
-            Some((ranges, true))
-        }
-        Partner::Unmatched => Some((vec![pair.token], false)),
-        Partner::Unknown => None,
-    });
+    let wanted: Option<(Vec<Range<usize>>, bool, bool)> =
+        wanted.and_then(|pair| match pair.partner {
+            Partner::Found(range) => {
+                let closing = !pair.open;
+                let mut ranges = vec![pair.token, range];
+                ranges.sort_by_key(|r| r.start);
+                Some((ranges, true, closing))
+            }
+            Partner::Unmatched => Some((vec![pair.token], false, false)),
+            Partner::Unknown => None,
+        });
     let version = doc.version();
     let unchanged = match (&*vp.shown.borrow(), &wanted) {
         (None, None) => true,
-        (Some(shown), Some((ranges, matched))) => {
-            shown.version == version && shown.ranges == *ranges && shown.matched == *matched
+        (Some(shown), Some((ranges, matched, closing))) => {
+            shown.version == version
+                && shown.ranges == *ranges
+                && shown.matched == *matched
+                && shown.closing == *closing
         }
         _ => false,
     };
     if unchanged {
+        update_peek(vp, &editor);
         return;
     }
     clear(vp, &editor);
-    let Some((ranges, matched)) = wanted else {
+    let Some((ranges, matched, closing)) = wanted else {
+        hide_peek(vp);
         return;
     };
     let (match_tag, unmatched_tag) = tags(buffer);
@@ -1405,9 +1801,98 @@ fn update(vp: &Rc<ViewPairs>) {
         version,
         ranges,
         matched,
+        closing,
         tag,
         marks,
     }));
+    update_peek(vp, &editor);
+}
+
+/// Shows or hides the off-screen opener peek pill at top-right of the view.
+/// O(1) when not on a closing delimiter, scrolled to top, or when the opener is on-screen.
+fn update_peek(vp: &ViewPairs, editor: &Editor) {
+    let view = editor.view();
+    let vis = view.visible_rect();
+    if vis.y() <= 0 || vis.width() <= 0 || vis.height() <= 0 || !view.is_mapped() {
+        hide_peek(vp);
+        return;
+    }
+    let Some((opener_offset, version, opener_iter)) = ({
+        let shown = vp.shown.borrow();
+        shown
+            .as_ref()
+            .filter(|s| s.matched && s.closing)
+            .and_then(|s| {
+                let (opener_mark, _) = s.marks.first()?;
+                if opener_mark.is_deleted() {
+                    return None;
+                }
+                Some((
+                    s.ranges[0].start,
+                    s.version,
+                    editor.buffer().iter_at_mark(opener_mark),
+                ))
+            })
+    }) else {
+        hide_peek(vp);
+        return;
+    };
+
+    let (top_iter, _) = view.line_at_y(vis.y());
+    let opener_line = opener_iter.line();
+    let top_line = top_iter.line();
+    let off_screen_above = if opener_line > top_line {
+        false
+    } else if opener_line < top_line {
+        true
+    } else {
+        view.iter_location(&opener_iter).y() < vis.y()
+    };
+    if !off_screen_above {
+        hide_peek(vp);
+        return;
+    }
+    let doc = editor.document();
+    let doc_line = doc.line_index().line_of(opener_offset);
+    let label = {
+        let mut slot = vp.peek.borrow_mut();
+        slot.get_or_insert_with(|| {
+            let label = gtk::Label::builder()
+                .can_focus(false)
+                .focusable(false)
+                .can_target(false)
+                .visible(false)
+                .ellipsize(pango::EllipsizeMode::End)
+                .max_width_chars(48)
+                .xalign(0.0)
+                .css_classes(["osd", "caption", "monospace", "lemma-pair-peek"])
+                .build();
+            view.add_overlay(&label, 0, 0);
+            label
+        })
+        .clone()
+    };
+    let key = (version, doc_line);
+    if vp.peek_key.get() != Some(key) {
+        let line_text = doc.line_text(doc_line).unwrap_or_default();
+        let trimmed = line_text.trim();
+        label.set_text(&format!("Ln {}: {trimmed}", doc_line + 1));
+        vp.peek_key.set(Some(key));
+    }
+    label.set_visible(true);
+    let (_, w, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+    let min_x = vis.x() + view.left_margin();
+    let x = (vis.x() + vis.width() - w - view.right_margin() - 8).max(min_x);
+    let y = vis.y() + 6;
+    view.move_overlay(&label, x, y);
+}
+
+fn hide_peek(vp: &ViewPairs) {
+    if let Some(label) = vp.peek.borrow().as_ref()
+        && label.is_visible()
+    {
+        label.set_visible(false);
+    }
 }
 
 /// Removes the highlight.
@@ -1447,41 +1932,24 @@ fn tags(buffer: &sourceview5::Buffer) -> (gtk::TextTag, gtk::TextTag) {
     (get(MATCH_TAG), get(UNMATCHED_TAG))
 }
 
-fn rgba(r: u8, g: u8, b: u8, a: f32) -> gdk::RGBA {
-    gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        a,
-    )
-}
-
-/// Whether `buffer`'s style scheme is dark (its text background, else the system style).
-fn is_dark(buffer: &sourceview5::Buffer) -> bool {
-    let background = buffer
-        .style_scheme()
-        .and_then(|s| s.style("text"))
-        .filter(|s| s.is_background_set())
-        .and_then(|s| s.background())
-        .and_then(|c| gdk::RGBA::parse(c.as_str()).ok());
-    match background {
-        Some(c) => 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue() < 0.5,
-        None => adw::StyleManager::default().is_dark(),
-    }
-}
-
 /// Styles one of the two tags for `buffer`'s style scheme (see the module docs).
 fn style_tag(buffer: &sourceview5::Buffer, tag: &gtk::TextTag) {
-    let dark = is_dark(buffer);
+    let dark = super::buffer_is_dark(buffer);
     for property in ["foreground-set", "background-set", "weight-set"] {
         tag.set_property(property, false);
     }
     if tag.name().as_deref() == Some(UNMATCHED_TAG) {
         // Adwaita's error red: a tint, with the text in that red.
         let (tint, text) = if dark {
-            (rgba(0xf6, 0x61, 0x51, 0.26), rgba(0xff, 0x93, 0x8c, 1.0))
+            (
+                super::rgba_u8(0xf6, 0x61, 0x51, 0.26),
+                super::rgba_u8(0xff, 0x93, 0x8c, 1.0),
+            )
         } else {
-            (rgba(0xe0, 0x1b, 0x24, 0.14), rgba(0xc0, 0x1c, 0x28, 1.0))
+            (
+                super::rgba_u8(0xe0, 0x1b, 0x24, 0.14),
+                super::rgba_u8(0xc0, 0x1c, 0x28, 1.0),
+            )
         };
         tag.set_background_rgba(Some(&tint));
         tag.set_foreground_rgba(Some(&text));
@@ -1552,8 +2020,7 @@ pub fn jump_in(editor: &Editor) -> Jump {
         Side::On => Side::OnOrAfter,
         _ => Side::Near,
     };
-    let whole =
-        lookup(editor.view()).and_then(|vp| vp.texts.get(editor.document(), editor.buffer()));
+    let whole = lookup(editor.view()).and_then(|vp| vp.texts.get(editor.document()));
     let cursor = cursor_offset(editor, whole.as_deref());
     let Some(pair) = pair_at(editor, cursor, side) else {
         return Jump::Nothing;
@@ -1588,14 +2055,16 @@ pub fn jump_in(editor: &Editor) -> Jump {
     Jump::Moved
 }
 
-/// `win.jump-pair` (Ctrl+%): [`jump_in`] in the active editor; the bell when there is nothing
-/// to jump to.
+/// `win.jump-pair` (Ctrl+%): [`jump_in`] in the active editor; shows a toast when unmatched,
+/// or rings the bell when there is nothing to jump to.
 pub fn jump(state: &Rc<WindowState>) {
     let Some(editor) = state.active_editor() else {
         return;
     };
-    if jump_in(&editor) == Jump::Nothing {
-        editor.view().error_bell();
+    match jump_in(&editor) {
+        Jump::Moved => {}
+        Jump::Unmatched => state.toast("Unmatched delimiter"),
+        Jump::Nothing => editor.view().error_bell(),
     }
 }
 
@@ -1646,6 +2115,8 @@ pub fn attach(_state: &Rc<WindowState>, editor: &Rc<Editor>) {
         envs: RefCell::default(),
         texts: Texts::default(),
         shown: RefCell::default(),
+        peek: RefCell::default(),
+        peek_key: Cell::new(None),
         pending: RefCell::default(),
         observers: RefCell::default(),
         signals: RefCell::default(),
@@ -1721,6 +2192,32 @@ pub fn attach(_state: &Rc<WindowState>, editor: &Rc<Editor>) {
             }
         }),
     ));
+    let weak_buffer = buffer.downgrade();
+    let dark_id = style.connect_dark_notify(move |_| {
+        if let Some(buffer) = weak_buffer.upgrade() {
+            restyle(&buffer);
+        }
+    });
+    signals.push((style.upcast(), dark_id));
+    for adjustment in [view.vadjustment(), view.hadjustment()]
+        .into_iter()
+        .flatten()
+    {
+        let weak = Rc::downgrade(&vp);
+        let id = adjustment.connect_value_changed(move |_| {
+            if let Some(vp) = weak.upgrade()
+                && vp
+                    .shown
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.matched && s.closing)
+                && let Some(editor) = vp.editor.upgrade()
+            {
+                update_peek(&vp, &editor);
+            }
+        });
+        signals.push((adjustment.upcast(), id));
+    }
     vp.signals.replace(signals);
 
     let (weak, ed) = (Rc::downgrade(&vp), Rc::downgrade(editor));
@@ -1745,6 +2242,7 @@ pub fn detach(_state: &Rc<WindowState>, editor: &Rc<Editor>) {
     if let Some(id) = vp.pending.take() {
         id.remove();
     }
+    hide_peek(&vp);
     clear(&vp, editor);
     let doc = editor.document();
     for id in vp.observers.take() {
@@ -2366,5 +2864,86 @@ mod tests {
         assert!(!cache.built, "too many changed lines");
         cache.ensure(&src);
         assert_eq!(cache.toks.len(), 2 * ENV_REFILL_AT + 2);
+    }
+
+    #[test]
+    fn enclosing_math_finds_innermost_region() {
+        let check = |marked: &str| {
+            let offset = marked.find(CURSOR).expect("cursor");
+            let text = marked.replacen(CURSOR, "", 1);
+            let src = StrSource::new(&text);
+            let cache = RefCell::default();
+            enclosing_math_in(&src, &cache, offset).map(|s| {
+                (
+                    s.kind,
+                    text[s.open.clone()].to_owned(),
+                    text[s.close.clone()].to_owned(),
+                )
+            })
+        };
+        assert_eq!(check("prose ‸word"), None);
+        assert_eq!(
+            check("prose $a + ‸b$ tail"),
+            Some((MathKind::Dollar, "$".into(), "$".into()))
+        );
+        assert_eq!(
+            check("prose \\(a + ‸b\\) tail"),
+            Some((MathKind::Paren, "\\(".into(), "\\)".into()))
+        );
+        assert_eq!(
+            check("prose \\[\n  a + ‸b\n\\]\n"),
+            Some((MathKind::Bracket, "\\[".into(), "\\]".into()))
+        );
+        assert_eq!(
+            check("prose $$\n  a + ‸b\n$$\n"),
+            Some((MathKind::DoubleDollar, "$$".into(), "$$".into()))
+        );
+        assert_eq!(
+            check("\\begin{align*}\n  x &= ‸1\n\\end{align*}\n"),
+            Some((
+                MathKind::Env("align*".into()),
+                "\\begin{align*}".into(),
+                "\\end{align*}".into()
+            ))
+        );
+        // Inline math nested inside \text inside equation picks the inner $…$.
+        assert_eq!(
+            check("\\begin{equation}\n  x \\text{ for $‸y$} = 1\n\\end{equation}\n"),
+            Some((MathKind::Dollar, "$".into(), "$".into()))
+        );
+    }
+
+    #[test]
+    fn enclosing_math_delim_finds_and_classifies_resizable_pairs() {
+        let check = |marked: &str| {
+            let offset = marked.find(CURSOR).expect("cursor");
+            let text = marked.replacen(CURSOR, "", 1);
+            let src = StrSource::new(&text);
+            let cache = RefCell::default();
+            enclosing_math_delim_in(&src, &cache, offset)
+                .map(|s| (s.size, s.open_delim, s.close_delim))
+        };
+        // Prose parens are ignored.
+        assert_eq!(check("see (Section ‸2)"), None);
+        assert_eq!(
+            check("$f(a + [b + ‸c])$"),
+            Some((DelimSize::Bare, "[".into(), "]".into()))
+        );
+        assert_eq!(
+            check("$f(a + [b] + ‸c)$"),
+            Some((DelimSize::Bare, "(".into(), ")".into()))
+        );
+        assert_eq!(
+            check("$\\left( x + ‸y \\right)$"),
+            Some((DelimSize::LeftRight, "(".into(), ")".into()))
+        );
+        assert_eq!(
+            check("$\\Bigl\\langle x, ‸y \\Bigr\\rangle$"),
+            Some((DelimSize::BigCap, "\\langle".into(), "\\rangle".into()))
+        );
+        assert_eq!(
+            check("$\\biggl\\{ x \\mid ‸x > 0 \\biggr\\}$"),
+            Some((DelimSize::Bigg, "\\{".into(), "\\}".into()))
+        );
     }
 }

@@ -14,10 +14,12 @@
 use crate::agent_edits;
 use crate::window::WindowState;
 use gio::prelude::*;
-use lemma_agent::{EditorRequest, ToolContent, ToolReply};
+use lemma_agent::EditorRequest;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+pub use crate::agent::tools::reply_text;
 
 /// One tool call of an `--apply-as-agent` script.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -105,19 +107,6 @@ pub async fn run_script(state: &Rc<WindowState>, calls: Vec<ScriptedCall>) -> Re
     }
     settle(state).await;
     Ok(())
-}
-
-/// The text of a tool reply.
-pub fn reply_text(reply: &ToolReply) -> String {
-    reply
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            ToolContent::Text(t) => Some(t.as_str()),
-            ToolContent::Png(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Waits until pending review work (recomputes, the bar layout, the banner) has run.

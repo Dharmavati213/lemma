@@ -169,6 +169,9 @@ fn main() -> ExitCode {
             e2e_idle_stop_elsewhere,
         ),
     ];
+    tests.extend_from_slice(e2e_agent::TESTS);
+    tests.extend_from_slice(regress2_c::TESTS);
+    tests.extend_from_slice(regress2_c_unit::TESTS);
     if ignored {
         tests.push(("perf_streamed_table", perf_streamed_table));
     }
@@ -183,6 +186,7 @@ struct TestEnv {
     home: PathBuf,
     bin: PathBuf,
     config: PathBuf,
+    orig_path: Option<std::ffi::OsString>,
 }
 
 static ENV: OnceLock<TestEnv> = OnceLock::new();
@@ -202,6 +206,7 @@ fn isolate_environment() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let config = home.join(".config/lemma/config.toml");
+    let orig_path = std::env::var_os("PATH");
     let path = common::path_without(&bin, &root, common::AGENT_PROGRAMS);
     // SAFETY: single-threaded: GTK is not initialised yet and no thread was spawned.
     unsafe {
@@ -218,7 +223,12 @@ fn isolate_environment() {
         // test composes a dead key with it.
         std::env::set_var("GTK_IM_MODULE", "gtk-im-context-simple");
     }
-    let _ = ENV.set(TestEnv { home, bin, config });
+    let _ = ENV.set(TestEnv {
+        home,
+        bin,
+        config,
+        orig_path,
+    });
     // A keyring without a key, never the user's (the API backend's key row looks it up).
     fake_program("secret-tool", "exit 1");
 }
@@ -547,8 +557,8 @@ fn long_sessions_keep_the_last_turns() {
         turn(i);
     }
     panel.scroll_to_end();
-    f.frames(3);
-    common::pump_for(Duration::from_millis(600));
+    f.frames(1);
+    common::pump_for(Duration::from_millis(150));
     let after = rss_kib();
     println!(
         "    RSS {start} KiB, {at_cap} KiB after {max} turns, {after} KiB after {}",
@@ -1065,7 +1075,16 @@ fn permission_card_keys() {
         glib::Propagation::Stop
     );
     assert_eq!(answers(&f).len(), 1, "a key within the grace answered");
+    // Space or Enter activates the focused widget (never an allow button or Cancel).
+    let focus = gtk::prelude::RootExt::focus(&window).expect("a focus widget");
+    focus.activate();
     common::pump_for(panel::AUTO_FOCUS_GRACE);
+    assert_eq!(
+        answers(&f).len(),
+        1,
+        "Space/Enter on the auto-focused widget answered the card"
+    );
+    assert!(!f.commands().contains(&PanelCommand::Cancel));
     assert_eq!(
         panel.key_pressed(Key::Y, ModifierType::SHIFT_MASK),
         glib::Propagation::Stop
@@ -1749,8 +1768,8 @@ fn prompt_preedit() {
     f.event(bash_permission(1));
     panel.flush();
     common::pump_until(TIMEOUT, || !panel.permission_buttons(1).is_empty());
-    // Longer than the card waits for its row (30 tries 16 ms apart).
-    common::pump_for(Duration::from_millis(700));
+    // The row and buttons are already mounted; give the card's auto-focus timer several ticks.
+    common::pump_for(Duration::from_millis(150));
     assert!(
         prompt_focused(),
         "the card took the focus from the composing box"
@@ -2318,7 +2337,8 @@ fn tool_cards() {
     let editor = f.open("main.tex");
     f.show_panel();
     let panel = f.panel();
-    f.begin("edit please", PromptOrigin::Panel);
+    let turn = f.begin("edit please", PromptOrigin::Panel);
+    lemma_app::review_ui::on_turn_started(&f.state, turn);
     f.event(AgentEvent::ToolCall {
         id: "e1".into(),
         title: "mcp__lemma__edit".into(),
@@ -2360,6 +2380,7 @@ fn tool_cards() {
         title: None,
         status: Some(ToolStatus::Failed),
     });
+    lemma_app::review_ui::on_turn_ended(&f.state, turn);
     f.end(StopReason::EndTurn);
     let cards: Vec<(String, ToolStatus, Option<String>)> = panel
         .entries()
@@ -2418,15 +2439,22 @@ fn tool_cards() {
     assert!(rows.contains("Edit\nmain.tex:5"), "{rows}");
     assert!(rows.contains("Compile"), "{rows}");
     assert!(rows.contains("2 changes in 2 files to review"), "{rows}");
-    // The summary follows the review by itself (no flush): once everything is decided it says
+    // The summary follows the review by itself (no flush): once the turn is rejected it says
     // so, without a Review button.
-    lemma_app::review_ui::decide_everything(&f.state, lemma_app::review_ui::Decision::Accept);
+    let outcome =
+        lemma_app::review_ui::decide_turn(&f.state, turn, lemma_app::review_ui::Decision::Reject);
+    assert_eq!(outcome.decided, 2);
+    assert_eq!(
+        lemma_app::review_ui::summary(&f.state.workspace).1,
+        0,
+        "nothing pending"
+    );
     common::pump_until(TIMEOUT, || {
         panel
             .entries()
             .contains(&Entry::Summary { files: 0, hunks: 0 })
     });
-    f.frames(2);
+    f.frames(1);
     let rows = panel.row_texts().join("\n---\n");
     assert!(rows.contains("No changes left to review"), "{rows}");
     assert!(!rows.contains("\nReview"), "{rows}");
@@ -3313,7 +3341,7 @@ fn stop_and_new_session() {
 // ----- the idle stop -----
 
 /// How long the idle stop waits in these tests.
-const IDLE: Duration = Duration::from_millis(150);
+const IDLE: Duration = Duration::from_millis(40);
 
 /// `ready_event` of session `session`, from an agent that can (or cannot) load sessions.
 fn ready_of(session: &str, loadable: bool) -> AgentEvent {
@@ -4385,4 +4413,1283 @@ fn descendants(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
         out.push(c);
     }
     out
+}
+
+mod e2e_agent {
+    //! The `lemma` binary end to end with `tools/lemma-fake-agent` (WP2.11): `--demo agent` with
+    //! the `LEMMA_DEMO_*` knobs of `testmode::agent` answers permission cards with their keys,
+    //! presses Stop, and waits for changes the file monitor reports after the turn. Each test reads
+    //! the demo's report line and the files on disk. `scripts/e2e-agent.sh` runs every scenario
+    //! the same way (and keeps the snapshots).
+    //!
+    //! Run offscreen: `scripts/broadway.sh cargo test -p lemma-app --test gtk_e2e_agent`. The binary
+    //! inherits the Broadway environment; `LEMMA_CONFIG=/dev/null` keeps the user's config out.
+
+    use super::common;
+
+    use super::common::Canonical as _;
+
+    use lemma_app::testmode;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    pub(super) const TESTS: &[common::Test] = &[
+        ("permission_keys_through_the_binary", permission_keys),
+        ("stop_cancels_a_pending_permission", stop_cancels_permission),
+        ("bypass_writes_after_the_turn_build", bypass_builds),
+        ("basic_edits_reach_disk_and_build", basic),
+        ("new_file_opens_at_its_first_hunk", new_file_view),
+    ];
+
+    /// Runs the agent demo of `scenario` on a fresh copy of `tests/fixtures/proj` with the extra
+    /// environment `env`; returns the copy and the report's fields.
+    fn demo(
+        name: &str,
+        scenario: &str,
+        env: &[(&str, &str)],
+    ) -> (PathBuf, HashMap<String, String>) {
+        common::require_agent_binaries();
+        let dir = common::temp_dir(&format!("e2e-{name}"));
+        copy_dir(&common::fixtures().join("proj"), &dir);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lemma"));
+        command
+            .arg(dir.join("main.tex"))
+            .args(["--demo", "agent", "--agent-scenario"])
+            .arg(
+                common::fixtures()
+                    .join("agent")
+                    .join(scenario)
+                    .canonical()
+                    .unwrap(),
+            )
+            .args(["--quit-after-ms", "1"])
+            .env("LEMMA_CONFIG", "/dev/null")
+            .env_remove(testmode::agent::PROMPT_ENV)
+            .env_remove(testmode::agent::ANSWER_ENV)
+            .env_remove(testmode::agent::CANCEL_ENV);
+        if let Some(orig) = &super::env().orig_path {
+            // `isolate_environment` trims PATH to /usr/bin:/bin (excluding /usr/bin/vendor_perl
+            // where Arch Linux installs biber); restore the host PATH for real latexmk builds.
+            command.env("PATH", orig);
+        }
+        if let Some(fake) = testmode::fake_agent_binary() {
+            command.env(testmode::FAKE_AGENT_ENV, fake);
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let out = command.output().expect("run lemma");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{name}: lemma failed: {:?}",
+            out.status
+        );
+        let line = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(testmode::agent::REPORT_PREFIX))
+            .unwrap_or_else(|| panic!("{name}: no report line"));
+        let fields = line
+            .split_whitespace()
+            .filter_map(|f| f.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        (dir, fields)
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    fn expect(fields: &HashMap<String, String>, want: &[(&str, &str)]) {
+        for (key, value) in want {
+            // The files of the hunks are named as Lemma shows paths (`\` on Windows).
+            let value = if *key == "hunks" {
+                common::shown(value)
+            } else {
+                (*value).to_owned()
+            };
+            assert_eq!(
+                fields.get(*key).map(String::as_str),
+                Some(value.as_str()),
+                "{key} in {fields:?}"
+            );
+        }
+    }
+
+    fn has_latexmk() -> bool {
+        let mut command = Command::new("latexmk");
+        command.arg("-v");
+        if let Some(orig) = &super::env().orig_path {
+            command.env("PATH", orig);
+        }
+        command.output().is_ok_and(|o| o.status.success())
+    }
+
+    /// `y`, `Y` and `n` on the card send the matching option ids, and the turn goes on.
+    fn permission_keys() {
+        for (key, prompt, option) in [
+            ("y", "run it once", "allow-once"),
+            ("Y", "allow it always", "allow-with-updates"),
+            ("n", "reject that", "reject"),
+        ] {
+            let (_, fields) = demo(
+                &format!("perm-{option}"),
+                "permission.json",
+                &[
+                    (testmode::agent::ANSWER_ENV, key),
+                    (testmode::agent::PROMPT_ENV, prompt),
+                ],
+            );
+            // The scenario fails the turn (an error, not EndTurn) when the answer is not `option`.
+            expect(
+                &fields,
+                &[("stop", "EndTurn"), ("permissions", "1"), ("cards", option)],
+            );
+        }
+        // Without a key the run stops at the card, which stays pending for the snapshot.
+        let (_, fields) = demo("perm-pending", "permission.json", &[]);
+        expect(&fields, &[("stop", "permission"), ("cards", "pending")]);
+    }
+
+    /// Stop during a pending permission request cancels the card and ends the turn quickly.
+    fn stop_cancels_permission() {
+        let (_, fields) = demo(
+            "cancel",
+            "cancel.json",
+            &[
+                (testmode::agent::CANCEL_ENV, "200"),
+                (testmode::agent::PROMPT_ENV, "permission please"),
+            ],
+        );
+        expect(
+            &fields,
+            &[
+                ("stop", "Cancelled"),
+                ("permissions", "1"),
+                ("cards", "cancelled"),
+                ("hunks", "-"),
+            ],
+        );
+        let ms: u64 = fields["cancelled_ms"].parse().unwrap();
+        assert!(ms <= 500, "the turn ended {ms} ms after Stop");
+    }
+
+    /// Writes that bypass the tools become hunks through the file monitor, which reports them after
+    /// the turn's end; they still get the turn's build.
+    fn bypass_builds() {
+        let latexmk = has_latexmk();
+        let (dir, fields) = demo("bypass", "bypass.json", &[]);
+        expect(
+            &fields,
+            &[
+                ("stop", "EndTurn"),
+                ("hunks", "chapters/yoneda.tex:1,main.tex:1"),
+                ("disk", "same"),
+            ],
+        );
+        if latexmk {
+            expect(&fields, &[("builds", "1"), ("build", "Success")]);
+        } else {
+            println!("  latexmk is not installed: not checking the build");
+        }
+        let yoneda = std::fs::read_to_string(dir.join("chapters/yoneda.tex")).unwrap();
+        assert!(yoneda.contains("is fully faithful, hence an embedding."));
+    }
+
+    /// The demo's default run: hunks in two files, on disk, and one build at the turn's end.
+    fn basic() {
+        let latexmk = has_latexmk();
+        let (dir, fields) = demo("basic", "basic.json", &[]);
+        expect(
+            &fields,
+            &[
+                ("stop", "EndTurn"),
+                // The scenario's `compile` is its only call that can fail: without latexmk.
+                ("tool_errors", if latexmk { "0" } else { "1" }),
+                ("hunks", "chapters/yoneda.tex:1,main.tex:2"),
+                ("disk", "same"),
+            ],
+        );
+        if latexmk {
+            expect(&fields, &[("builds", "1"), ("build", "Success")]);
+        }
+        let main = std::fs::read_to_string(dir.join("main.tex")).unwrap();
+        assert!(main.contains("These notes serve as a test document for Lemma."));
+        assert!(main.contains("is treated in detail in~\\cite{Vistoli}."));
+    }
+
+    /// The long scenario writes a new 30-line file and edits it 30 times: the demo's Review step
+    /// opens it in a new tab at its hunk, which starts at line 1 (a view scrolled before its first
+    /// layout used to show the file's end).
+    fn new_file_view() {
+        let (_, fields) = demo("long", "long.json", &[]);
+        expect(
+            &fields,
+            &[
+                ("stop", "EndTurn"),
+                ("chunks", "200"),
+                ("hunks", "long-scenario.tex:1"),
+                ("disk", "same"),
+            ],
+        );
+        let view = &fields["view"];
+        assert!(
+            view.starts_with("long-scenario.tex:1-"),
+            "the new file's first lines are not on screen: {view}"
+        );
+    }
+}
+
+mod regress2_c {
+    //! Regression tests for verified M2 defects of the agent UI (review round 2, area C: the agent
+    //! panel, inline edit, quick actions). Each test fails until its defect is fixed; pure ones
+    //! (Markdown, toolchain detection) are in `regress2_c.rs`.
+    //!
+    //! The panel is driven as in `gtk_agent_panel.rs`: a command hook takes the panel's commands
+    //! and the test emulates the agent through `AgentController::{begin_turn, set_state,
+    //! emit_prompt, emit_event}`; tests of the start-up path attach a command channel to the bridge
+    //! (`bridge::attach_channel`), so no agent process runs. The environment is isolated as there
+    //! (temporary HOME, XDG dirs and PATH, `LEMMA_CONFIG`).
+    //!
+    //! Run offscreen: `scripts/broadway.sh cargo test -p lemma-app --test gtk_regress2_c`.
+
+    use super::common;
+
+    use super::common::Canonical as _;
+
+    use adw::prelude::*;
+    use gtk::gdk::{Key, ModifierType};
+    use lemma_agent::StopReason;
+    use lemma_agent::{AgentCmd, AgentEvent, ConfigOpt, PermOption, PromptBlock};
+    use lemma_app::agent::panel::{self, Entry, PanelCommand, PermissionAnswer};
+    use lemma_app::agent::{AgentController, AgentState, PromptOrigin, SentPrompt, bridge};
+    use lemma_app::agent::{inline, quick};
+    use lemma_app::diagnostics_panel::Problem;
+    use lemma_app::editor::Editor;
+    use lemma_app::testmode;
+    use lemma_app::window::WindowState;
+    use lemma_app::workspace::Workspace;
+    use lemma_config::{Config, Paths, parse_prompts};
+    use lemma_core::{DiagSource, ProjectRoot, Severity};
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    pub(super) const TESTS: &[common::Test] = &[
+        (
+            "regress2_inline_esc_cancels_while_starting",
+            inline_esc_cancels_while_starting,
+        ),
+        (
+            "regress2_agent_stop_cancels_while_starting",
+            agent_stop_cancels_while_starting,
+        ),
+        (
+            "regress2_clear_answers_pending_permission",
+            clear_answers_pending_permission,
+        ),
+        (
+            "regress2_refused_prompt_keeps_the_sent_text_out_of_the_box",
+            refused_prompt_keeps_the_sent_text_out_of_the_box,
+        ),
+        (
+            "regress2_picker_resyncs_after_a_refused_change",
+            picker_resyncs_after_a_refused_change,
+        ),
+        (
+            "regress2_picker_choice_while_stopped_is_not_lost",
+            picker_choice_while_stopped_is_not_lost,
+        ),
+        (
+            "regress2_usage_ring_resets_on_new_session",
+            usage_ring_resets_on_new_session,
+        ),
+        (
+            "regress2_stop_agent_while_starting_shows_stopped",
+            stop_agent_while_starting_shows_stopped,
+        ),
+        ("regress2_caps_lock_y_allows_once", caps_lock_y_allows_once),
+        (
+            "regress2_prompt_box_has_an_accessible_name",
+            prompt_box_has_an_accessible_name,
+        ),
+        (
+            "regress2_fix_diagnostic_context_is_bounded",
+            fix_diagnostic_context_is_bounded,
+        ),
+        (
+            "regress2_quick_key_override_survives_prompts_reload",
+            quick_key_override_survives_prompts_reload,
+        ),
+        (
+            "regress2_start_failure_reported_once",
+            start_failure_reported_once,
+        ),
+        (
+            "regress2_code_block_streaming_frame_cost",
+            code_block_streaming_frame_cost,
+        ),
+        (
+            "regress2_transcript_rows_are_recycled",
+            transcript_rows_are_recycled,
+        ),
+    ];
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    // ----- fixtures -----
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        glib::MainContext::default().block_on(f)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Hook {
+        /// Records every command and handles it (nothing reaches the controller).
+        Swallow,
+        /// Records every command and lets it through.
+        Forward,
+    }
+
+    struct Fixture {
+        state: Rc<WindowState>,
+        dir: PathBuf,
+        commands: Rc<RefCell<Vec<PanelCommand>>>,
+    }
+
+    fn fixture(name: &str, files: &[(&str, &str)], hook: Hook) -> Fixture {
+        fixture_with(name, files, hook, |_| {})
+    }
+
+    fn fixture_with(
+        name: &str,
+        files: &[(&str, &str)],
+        hook: Hook,
+        configure: impl FnOnce(&mut Config),
+    ) -> Fixture {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_cursor_blink(false);
+            settings.set_gtk_enable_animations(false);
+        }
+        let dir = common::temp_dir(name);
+        for (file, text) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut config = Config::default();
+        config.build.on_save = false;
+        config.build.on_agent_turn_end = false;
+        config.editor.vim = false;
+        configure(&mut config);
+        let ws = Workspace::new(ProjectRoot::new(&dir).unwrap());
+        common::restore_home(&super::env().home);
+        let paths = Paths::from_env();
+        assert!(
+            paths.as_ref().is_some_and(|p| p.home == super::env().home),
+            "the test home {} is used: {paths:?}",
+            super::env().home.display()
+        );
+        let state = WindowState::new(&common::application(), Rc::new(config), paths, ws, true);
+        let commands: Rc<RefCell<Vec<PanelCommand>>> = Rc::default();
+        let sink = commands.clone();
+        panel::set_command_hook(
+            &state,
+            Some(Box::new(move |c| {
+                sink.borrow_mut().push(c.clone());
+                hook == Hook::Swallow
+            })),
+        );
+        // 1000 px: below the 1100sp breakpoint, so the agent pane is an overlay (a half-screen
+        // tiled window).
+        state.window.set_default_size(1000, 740);
+        state.pdf_pane.set_visible(false);
+        state.window.present();
+        common::pump_until(TIMEOUT, || state.window.is_mapped());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.window.is_active() && Instant::now() < deadline {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        common::pump_for(Duration::from_millis(20));
+        Fixture {
+            state,
+            dir,
+            commands,
+        }
+    }
+
+    impl Fixture {
+        fn panel(&self) -> panel::Panel {
+            panel::get(&self.state).expect("the panel is installed")
+        }
+
+        fn agent(&self) -> Rc<AgentController> {
+            self.state.agent_controller().expect("controller").clone()
+        }
+
+        fn open(&self, file: &str) -> Rc<Editor> {
+            block_on(self.state.open_file(&self.dir.join(file))).expect("open")
+        }
+
+        fn show_panel(&self) {
+            self.state.agent.split.set_show_sidebar(true);
+            let widget = self.panel().widget();
+            common::pump_until(TIMEOUT, || widget.is_mapped());
+        }
+
+        fn commands(&self) -> Vec<PanelCommand> {
+            self.commands.borrow().clone()
+        }
+
+        fn take_commands(&self) -> Vec<PanelCommand> {
+            self.commands.take()
+        }
+
+        fn begin(&self, text: &str, origin: PromptOrigin) -> u32 {
+            let agent = self.agent();
+            let turn = agent.begin_turn();
+            agent.set_state(AgentState::Running { turn });
+            agent.emit_prompt(&SentPrompt {
+                turn,
+                origin,
+                blocks: vec![PromptBlock::Text(text.into())],
+            });
+            turn
+        }
+
+        fn event(&self, event: AgentEvent) {
+            self.agent().emit_event(&event);
+        }
+
+        fn end(&self, reason: StopReason) {
+            self.event(AgentEvent::TurnEnded(reason));
+            self.agent().set_state(AgentState::Idle);
+        }
+
+        fn frames(&self, n: u32) {
+            block_on(testmode::wait_for_frames(&self.state.window, n));
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            panel::set_command_hook(&self.state, None);
+            if let Some(agent) = self.state.agent_controller() {
+                agent.stop();
+            }
+            self.state.window.destroy();
+            common::pump_for(Duration::from_millis(20));
+        }
+    }
+
+    fn perm(id: &str, name: &str, kind: &str) -> PermOption {
+        PermOption {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+        }
+    }
+
+    fn bash_permission(request: u64) -> AgentEvent {
+        AgentEvent::Permission {
+            request,
+            title: "rm -rf .build".into(),
+            options: vec![
+                perm("allow-once", "Yes", "allow_once"),
+                perm(
+                    "allow-with-updates",
+                    "Yes, and don't ask again for rm commands",
+                    "allow_always",
+                ),
+                perm("reject", "No", "reject_once"),
+            ],
+        }
+    }
+
+    fn answers(commands: &[PanelCommand]) -> Vec<(u64, Option<String>)> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                PanelCommand::Permission { request, option_id } => {
+                    Some((*request, option_id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn prompts(commands: &[PanelCommand]) -> Vec<(Vec<PromptBlock>, PromptOrigin)> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                PanelCommand::Prompt { blocks, origin } => Some((blocks.clone(), origin.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_of(blocks: &[PromptBlock]) -> String {
+        blocks
+            .iter()
+            .filter_map(|b| match b {
+                PromptBlock::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn select(editor: &Editor, from: (i32, i32), to: (i32, i32)) {
+        let buffer = editor.buffer();
+        let a = buffer.iter_at_line_offset(from.0, from.1).unwrap();
+        let b = buffer.iter_at_line_offset(to.0, to.1).unwrap();
+        buffer.select_range(&a, &b);
+    }
+
+    fn ready_event() -> AgentEvent {
+        AgentEvent::Ready {
+            session: "s1".into(),
+            agent: "claude-agent-acp 0.89.1".into(),
+            modes: vec![
+                ("default".into(), "Default".into()),
+                ("plan".into(), "Plan Mode".into()),
+            ],
+            mode: "default".into(),
+            options: vec![ConfigOpt {
+                id: "model".into(),
+                name: "Model".into(),
+                current: "default".into(),
+                values: vec![
+                    ("default".into(), "Default (recommended)".into()),
+                    ("opus".into(), "Opus".into()),
+                    ("sonnet".into(), "Sonnet".into()),
+                ],
+            }],
+            loadable: false,
+        }
+    }
+
+    fn drain(rx: &async_channel::Receiver<AgentCmd>) -> Vec<AgentCmd> {
+        common::pump_for(Duration::from_millis(30));
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn sent_prompts(cmds: &[AgentCmd]) -> usize {
+        cmds.iter()
+            .filter(|c| matches!(c, AgentCmd::Prompt(_)))
+            .count()
+    }
+
+    fn descendants(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
+        let mut out = Vec::new();
+        let mut stack = vec![widget.clone().upcast::<gtk::Widget>()];
+        while let Some(w) = stack.pop() {
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c.clone());
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    const MAIN: &str = "\\documentclass{article}\n\\begin{document}\nFirst line of text.\n\nA second paragraph\nthat spans two lines.\n\n\\end{document}\n";
+
+    // ----- C-2: Esc / Stop while the agent starts -----
+
+    fn starting_fixture(name: &str) -> (Fixture, async_channel::Receiver<AgentCmd>) {
+        let f = fixture(name, &[("main.tex", MAIN)], Hook::Forward);
+        let (tx, rx) = async_channel::unbounded();
+        bridge::attach_channel(&f.agent(), tx);
+        assert_eq!(f.agent().state(), AgentState::Starting);
+        (f, rx)
+    }
+
+    /// The first Ctrl+K of a session: Enter, then Esc during "Starting Claude…". The prompt must
+    /// not be sent once the agent is ready.
+    fn inline_esc_cancels_while_starting() {
+        let (f, rx) = starting_fixture("inline-esc-start");
+        let editor = f.open("main.tex");
+        select(&editor, (2, 0), (2, 19));
+        inline::open(&f.state, &editor);
+        inline::submit(&f.state, "Make it bold");
+        assert!(!prompts(&f.commands()).is_empty(), "submitted");
+        common::pump_for(Duration::from_millis(50));
+        inline::cancel(&f.state);
+        assert!(inline::popover(&f.state).is_none());
+        // The agent becomes ready.
+        bridge::handle_event(&f.agent(), ready_event());
+        common::pump_for(Duration::from_millis(150));
+        let cmds = drain(&rx);
+        assert_eq!(
+            sent_prompts(&cmds),
+            0,
+            "the cancelled inline edit was sent after Esc (state {:?}): {cmds:?}",
+            f.agent().state()
+        );
+    }
+
+    /// A prompt queued while the agent starts: Ctrl+Shift+Backspace (win.agent-stop) must cancel
+    /// it.
+    fn agent_stop_cancels_while_starting() {
+        let (f, rx) = starting_fixture("stop-start");
+        f.show_panel();
+        assert!(panel::send_prompt(
+            &f.state,
+            vec![PromptBlock::Text("Please tighten the abstract".into())],
+            PromptOrigin::Panel
+        ));
+        common::pump_for(Duration::from_millis(50));
+        WidgetExt::activate_action(&f.state.window, "win.agent-stop", None).unwrap();
+        bridge::handle_event(&f.agent(), ready_event());
+        common::pump_for(Duration::from_millis(150));
+        let cmds = drain(&rx);
+        assert_eq!(
+            sent_prompts(&cmds),
+            0,
+            "Stop during the start did not cancel the queued prompt (state {:?}): {cmds:?}",
+            f.agent().state()
+        );
+    }
+
+    // ----- C-3: Clear Transcript with a pending permission -----
+
+    /// Clearing the transcript drops a pending card without answering it: the agent waits for
+    /// ever and y/n no longer answer.
+    fn clear_answers_pending_permission() {
+        let f = fixture("clear-perm", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        f.begin("compile it", PromptOrigin::Panel);
+        f.event(bash_permission(9));
+        panel.flush();
+        f.frames(1);
+        panel.actions().activate_action("clear", None);
+        common::pump_for(Duration::from_millis(50));
+        let answered = answers(&f.commands()).iter().any(|(r, _)| *r == 9);
+        // Still answerable with a key from the pane (focus not in the prompt box)?
+        let still_pending = panel.entries().iter().any(
+            |e| matches!(e, Entry::Permission(c) if c.request == 9 && c.answer == PermissionAnswer::Pending),
+        );
+        assert!(
+            answered || still_pending,
+            "after Clear the request is neither answered nor shown; the turn hangs (running={})",
+            f.agent().is_running()
+        );
+    }
+
+    // ----- C-4: a refused prompt's error restores the prompt being sent -----
+
+    /// While the first prompt waits for the agent to start, a second one (`:Agent …`) is refused
+    /// with an Error event; the panel then puts the first prompt, which is still being sent, back
+    /// into the box.
+    fn refused_prompt_keeps_the_sent_text_out_of_the_box() {
+        let (f, rx) = starting_fixture("refused-restore");
+        f.show_panel();
+        let panel = f.panel();
+        let view = panel.prompt_view();
+        view.buffer().set_text("Please tighten the abstract");
+        panel.send();
+        common::pump_until(TIMEOUT, || !prompts(&f.commands()).is_empty());
+        common::pump_for(Duration::from_millis(50));
+        assert_eq!(view.buffer().char_count(), 0, "the box is cleared on send");
+        let second = quick::agent_command(&f.state, "explain the notation");
+        common::pump_for(Duration::from_millis(50));
+        bridge::handle_event(&f.agent(), ready_event());
+        common::pump_until(TIMEOUT, || f.agent().is_running());
+        let cmds = drain(&rx);
+        let buffer = view.buffer();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        println!(
+            "    second prompt: {second:?}; sent prompts: {}",
+            sent_prompts(&cmds)
+        );
+        assert_eq!(
+            text.as_str(),
+            "",
+            "the prompt being sent was put back into the box"
+        );
+    }
+
+    // ----- C-5: pickers -----
+
+    fn picker_resyncs_after_a_refused_change() {
+        let f = fixture("picker-refused", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        f.event(ready_event());
+        f.agent().set_state(AgentState::Idle);
+        let model = panel.model_picker();
+        assert_eq!(model.selected(), 0);
+        model.set_selected(2);
+        assert!(f.take_commands().contains(&PanelCommand::SetConfig {
+            id: "model".into(),
+            value: "sonnet".into()
+        }));
+        // The adapter refuses (acp.rs `request_failed`).
+        f.event(AgentEvent::Error(
+            "Could not set model to \"sonnet\": Internal error".into(),
+        ));
+        common::pump_for(Duration::from_millis(20));
+        assert_eq!(
+            model.selected(),
+            0,
+            "the picker shows Sonnet although the session stays on the default model"
+        );
+    }
+
+    fn picker_choice_while_stopped_is_not_lost() {
+        let f = fixture("picker-stopped", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        let agent = f.agent();
+        f.event(ready_event());
+        agent.set_state(AgentState::Idle);
+        let model = panel.model_picker();
+        let effort = panel.effort_picker();
+        assert!(
+            model.is_sensitive() && effort.is_sensitive(),
+            "pickers should be sensitive while the agent is idle"
+        );
+        // "Stop Agent (Free Memory)": pickers must become insensitive so choices cannot be lost.
+        panel.actions().activate_action("shutdown", None);
+        agent.set_state(AgentState::Stopped);
+        assert!(
+            !model.is_sensitive(),
+            "model picker must be insensitive while the agent is stopped"
+        );
+        assert!(
+            !effort.is_sensitive(),
+            "effort picker must be insensitive while the agent is stopped"
+        );
+        // Transitioning back through Starting to Idle restores sensitivity cleanly.
+        agent.set_state(AgentState::Starting);
+        assert!(
+            !model.is_sensitive() && !effort.is_sensitive(),
+            "pickers must remain insensitive while the agent is starting"
+        );
+        f.event(ready_event());
+        agent.set_state(AgentState::Idle);
+        assert!(
+            model.is_sensitive() && effort.is_sensitive(),
+            "picker sensitivity must restore once the agent is idle again"
+        );
+    }
+
+    // ----- C-9: the usage ring after New Session -----
+
+    fn usage_ring_resets_on_new_session() {
+        let f = fixture("ring-new-session", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        f.event(AgentEvent::Usage {
+            used: 190_000,
+            size: 200_000,
+        });
+        assert!(panel.usage_ring().is_visible());
+        panel.actions().activate_action("new-session", None);
+        common::pump_for(Duration::from_millis(20));
+        assert!(panel.entries().is_empty(), "the transcript is cleared");
+        assert!(
+            panel.usage().is_none() && !panel.usage_ring().is_visible(),
+            "the new session shows the old one's usage: {:?}, {:?}",
+            panel.usage(),
+            panel.usage_ring().tooltip_text()
+        );
+    }
+
+    // ----- C-10: Stop Agent during the start -----
+
+    fn stop_agent_while_starting_shows_stopped() {
+        let (f, _rx) = starting_fixture("stop-while-starting");
+        let panel = f.panel();
+        panel.actions().activate_action("start", None);
+        assert_eq!(
+            panel.setup().map(|s| s.0).as_deref(),
+            Some("Starting Claude…")
+        );
+        panel.actions().activate_action("shutdown", None);
+        assert_eq!(f.agent().state(), AgentState::Stopped);
+        common::pump_for(Duration::from_millis(150));
+        let card = panel.setup();
+        assert_eq!(
+            card.as_ref().map(|s| s.0.as_str()),
+            Some("Claude is stopped"),
+            "the stale start attempt replaced the stopped card: {card:?}"
+        );
+    }
+
+    // ----- C-15: Caps Lock -----
+
+    /// With Caps Lock the `y` key gives the keyval `Y` with LOCK_MASK (no Shift): it must allow
+    /// once, not "don't ask again".
+    fn caps_lock_y_allows_once() {
+        let f = fixture("caps-lock", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        f.begin("compile it", PromptOrigin::Panel);
+        f.event(bash_permission(4));
+        panel.flush();
+        common::pump_until(TIMEOUT, || !panel.permission_buttons(4).is_empty());
+        assert!(panel.permission_buttons(4)[0].grab_focus());
+        panel.key_pressed(Key::Y, ModifierType::LOCK_MASK);
+        assert_eq!(
+            answers(&f.commands()),
+            [(4, Some("allow-once".to_owned()))],
+            "Caps Lock + y granted a permanent permission"
+        );
+    }
+
+    // ----- C-16: accessibility -----
+
+    fn prompt_box_has_an_accessible_name() {
+        let f = fixture("a11y", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let prompt = f.panel().prompt_view();
+        let named = gtk::test_accessible_has_property(&prompt, gtk::AccessibleProperty::Label)
+            || gtk::test_accessible_has_relation(&prompt, gtk::AccessibleRelation::LabelledBy);
+        assert!(named, "the Claude prompt box has no accessible name");
+    }
+
+    // ----- C-30: "Ask agent to fix" context size -----
+
+    /// A build error on a huge generated line (pgfplots coordinates): the ±20 lines go into the
+    /// prompt whole, unlike a quick action's selection (at most MAX_SELECTION_CHARS).
+    fn fix_diagnostic_context_is_bounded() {
+        let huge: String = (0..40_000).map(|i| format!("({i},{i}) ")).collect();
+        let text =
+            format!("\\begin{{document}}\n\\addplot coordinates {{{huge}}};\n\\end{{document}}\n");
+        let f = fixture("fix-huge", &[("main.tex", &text)], Hook::Swallow);
+        let path = f.dir.join("main.tex").canonical().unwrap();
+        let problem = Problem {
+            path,
+            line: Some(2),
+            severity: Severity::Error,
+            message: "Package pgfplots Error: coordinates".into(),
+            context: None,
+            source: DiagSource::Tex,
+        };
+        quick::fix_diagnostic(&f.state, &problem);
+        common::pump_until(TIMEOUT, || !prompts(&f.commands()).is_empty());
+        let (blocks, _) = prompts(&f.commands()).pop().unwrap();
+        let len = text_of(&blocks).chars().count();
+        println!(
+            "    prompt length: {len} characters (the line has {})",
+            huge.len()
+        );
+        assert!(
+            len <= quick::MAX_SELECTION_CHARS + 2_000,
+            "Ask agent to fix sends {len} characters"
+        );
+    }
+
+    // ----- C-33: [keys] override of a quick action -----
+
+    fn quick_key_override_survives_prompts_reload() {
+        let mut keys = lemma_config::KeysCfg::default();
+        keys.bindings
+            .insert("win.quick-proofread".into(), "<Control><Alt>r".into());
+        let bindings = keys.clone();
+        let f = fixture_with("quick-keys", &[("main.tex", MAIN)], Hook::Swallow, |c| {
+            c.keys = bindings;
+        });
+        lemma_app::app::set_accels(&f.state.app, &keys);
+        let before = f.state.app.accels_for_action("win.quick-proofread");
+        assert_eq!(before, ["<Control><Alt>r"]);
+        // prompts.toml changes (a new template): the quick actions are rebuilt.
+        let user =
+            parse_prompts("[[prompt]]\nname = \"Shorten\"\nprompt = \"Shorten {selection}\"\n")
+                .unwrap();
+        let merged = lemma_config::merge_prompts(lemma_config::default_prompts(), user);
+        f.state.set_prompts(Rc::new(merged));
+        let after = f.state.app.accels_for_action("win.quick-proofread");
+        lemma_app::app::set_accels(&f.state.app, &lemma_config::KeysCfg::default());
+        assert_eq!(
+            after,
+            ["<Control><Alt>r"],
+            "the [keys] override was dropped by the prompts.toml reload"
+        );
+    }
+
+    // ----- C-38: a start failure in the transcript -----
+
+    /// One failed start with a queued prompt: the same message shows in the set-up card and twice
+    /// in the transcript (the bridge's Error event, then run_prompt's error).
+    fn start_failure_reported_once() {
+        let (f, _rx) = starting_fixture("start-failure-once");
+        f.show_panel();
+        let panel = f.panel();
+        assert!(panel::send_prompt(
+            &f.state,
+            vec![PromptBlock::Text("hello".into())],
+            PromptOrigin::Panel
+        ));
+        common::pump_for(Duration::from_millis(50));
+        let message = "the scenario is not valid JSON: expected value at line 1";
+        bridge::handle_event(&f.agent(), AgentEvent::Error(message.into()));
+        common::pump_for(Duration::from_millis(150));
+        let rows = panel
+            .entries()
+            .iter()
+            .filter(|e| **e == Entry::Error(message.into()))
+            .count();
+        let card = panel.setup();
+        println!("    card {card:?}; transcript rows with the message: {rows}");
+        assert!(
+            rows <= 1,
+            "one start failure is reported {rows} times in the transcript (and in the card)"
+        );
+    }
+
+    // ----- C-18: streaming a code block -----
+
+    /// Frame cost (flush + measure + snapshot) while a message streams, at `size` bytes:
+    /// the median across appended chunks (without waiting on Broadway's ~1 Hz frame clock).
+    fn streaming_frame_cost(f: &Fixture, code: bool, size: usize) -> Duration {
+        let panel = f.panel();
+        f.begin("write it", PromptOrigin::Panel);
+        let line = "\\item $x_i \\le y_i$ for every $i$ in the index set, as required.\n";
+        let mut text = String::new();
+        if code {
+            text.push_str("```latex\n");
+        }
+        while text.len() < size {
+            if !code && text.len() % 600 < line.len() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        f.event(AgentEvent::MessageChunk(text));
+        panel.flush();
+        f.frames(1);
+        let widget = panel.widget();
+        let parent = widget.parent().expect("panel has a parent");
+        common::pump_until(TIMEOUT, || widget.width() > 0 && widget.height() > 0);
+        let (width, height) = (widget.width(), widget.height());
+        let mut costs = Vec::with_capacity(12);
+        for _ in 0..12 {
+            f.event(AgentEvent::MessageChunk(line.into()));
+            let started = Instant::now();
+            panel.flush();
+            widget.measure(gtk::Orientation::Horizontal, -1);
+            widget.measure(gtk::Orientation::Vertical, width);
+            widget.allocate(width, height, -1, None);
+            let snapshot = gtk::Snapshot::new();
+            parent.snapshot_child(&widget, &snapshot);
+            drop(snapshot.to_node());
+            costs.push(started.elapsed());
+        }
+        f.end(StopReason::EndTurn);
+        costs.sort();
+        costs.get(costs.len() / 2).copied().unwrap_or_default()
+    }
+
+    /// A 20 kB fenced code block that streams costs a full re-layout of the whole block per frame
+    /// (one wrapping, selectable label set to the whole text); paragraphs of the same size do not.
+    fn code_block_streaming_frame_cost() {
+        let f = fixture("code-stream", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let paragraphs = streaming_frame_cost(&f, false, 20_000);
+        let g = fixture("code-stream-2", &[("main.tex", MAIN)], Hook::Swallow);
+        g.show_panel();
+        let code = streaming_frame_cost(&g, true, 20_000);
+        println!("    median frame at 20 kB: paragraphs {paragraphs:?}, code block {code:?}");
+        assert!(
+            code <= Duration::from_millis(8).max(paragraphs * 3),
+            "a streaming 20 kB code block costs {code:?} per frame (paragraphs {paragraphs:?})"
+        );
+    }
+
+    // ----- C-39: transcript rows -----
+
+    /// 60 turns with a 20-paragraph answer each: the list keeps a row (with a label per block)
+    /// for every item, on screen or not.
+    fn transcript_rows_are_recycled() {
+        let f = fixture("rows", &[("main.tex", MAIN)], Hook::Swallow);
+        f.show_panel();
+        let panel = f.panel();
+        let paragraph = "A paragraph of an answer about $\\mathcal{C}$ and its objects, with *some* \
+                         emphasis and `code`.\n\n";
+        let rss = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+            let pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(0);
+            pages * 4096 / (1 << 20)
+        };
+        let before = rss();
+        for i in 0..60 {
+            f.begin(&format!("question {i}"), PromptOrigin::Panel);
+            f.event(AgentEvent::MessageChunk(paragraph.repeat(20)));
+            f.end(StopReason::EndTurn);
+            panel.flush();
+            while glib::MainContext::default().iteration(false) {}
+        }
+        f.frames(1);
+        panel.scroll_to_end();
+        f.frames(1);
+        let labels = descendants(&panel.widget())
+            .into_iter()
+            .filter(|w| w.is::<gtk::Label>())
+            .count();
+        let entries = panel.entries().len();
+        println!(
+            "    {entries} transcript items, {labels} labels alive; RSS {before} → {} MiB",
+            rss()
+        );
+        assert!(
+            labels < 400,
+            "{labels} labels for {entries} items: every row stays alive"
+        );
+    }
+}
+
+mod regress2_c_unit {
+    //! Regression tests for verified M2 defects of the agent UI (review round 2, area C) that need no
+    //! display: the Markdown renderer of agent messages and the toolchain detection. Each test fails
+    //! until its defect is fixed. GTK behaviour is covered by `gtk_regress2_c.rs`.
+
+    use super::common;
+
+    pub(super) const TESTS: &[common::Test] = &[
+        (
+            "regress2_markdown_ties_stay_verbatim",
+            regress2_markdown_ties_stay_verbatim,
+        ),
+        (
+            "regress2_incremental_equals_render",
+            regress2_incremental_equals_render,
+        ),
+        (
+            "regress2_table_in_quote_keeps_its_place",
+            regress2_table_in_quote_keeps_its_place,
+        ),
+        ("regress2_nul_in_agent_text", regress2_nul_in_agent_text),
+        (
+            "regress2_claude_version_of_npm_claude_under_mise_node",
+            regress2_claude_version_of_npm_claude_under_mise_node,
+        ),
+        (
+            "regress2_store_paths_keeps_a_symlinked_config",
+            regress2_store_paths_keeps_a_symlinked_config,
+        ),
+    ];
+
+    use lemma_app::agent::install;
+    use lemma_app::agent::markdown::{Block, Incremental, render};
+    use lemma_config::{AgentCfg, Paths};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("lemma-regress2-c-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn script(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn paths(home: &Path) -> Paths {
+        let home = home.to_path_buf();
+        Paths::from_vars(move |name| (name == "HOME").then(|| home.clone().into_os_string()))
+            .expect("paths")
+    }
+
+    /// The text of every block, in order (markup, code, items, quotes, table cells).
+    fn texts(blocks: &[Block]) -> Vec<String> {
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Markup(m) | Block::Quote(m) | Block::DisplayMath(m) => m.clone(),
+                Block::Code { text, .. } => text.clone(),
+                Block::Item { marker, markup, .. } => format!("{marker} {markup}"),
+                Block::Table { header, rows } => format!("TABLE {header:?} {rows:?}"),
+                Block::Rule => "RULE".into(),
+            })
+            .collect()
+    }
+
+    // ----- C-11: single tildes (LaTeX ties) -----
+
+    /// `~` is a LaTeX tie; between punctuation (`$…$~and~$…$`, `}~and~\ref`) pulldown-cmark's
+    /// single-tilde strikethrough eats the ties and strikes the word through.
+    fn regress2_markdown_ties_stay_verbatim() {
+        for text in [
+            "So $f$~and~$g$ agree.",
+            "By Lemmas~\\ref{a}~and~\\ref{b} the claim holds.",
+        ] {
+            let blocks = render(text);
+            let markup = texts(&blocks).join("\n");
+            assert!(
+                !markup.contains("<s>") && markup.contains("~and~"),
+                "{text:?} rendered as {markup:?}: the ties became strikethrough"
+            );
+        }
+    }
+
+    // ----- C-12: Incremental ≠ render -----
+
+    /// `Incremental` promises the result of `render` on the whole text; it cuts pieces at blank
+    /// lines, so a loose list numbered `1.` throughout restarts at every item, and an HTML block
+    /// that spans a blank line is parsed in two halves.
+    fn regress2_incremental_equals_render() {
+        let mut differing = Vec::new();
+        for text in [
+            "1. one\n\n1. two\n\n1. three\n",
+            "<pre>\nx\n\ny\n</pre>\n",
+            "<!-- a comment\n\nspanning -->\n",
+        ] {
+            let whole = render(text);
+            // At once, and streamed in small chunks as the panel does.
+            let mut inc = Incremental::default();
+            let at_once = inc.render(text);
+            let mut streamed = Incremental::default();
+            let mut last = Vec::new();
+            let mut end = 0;
+            while end < text.len() {
+                end = (end + 3).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                last = streamed.render(&text[..end]);
+            }
+            if at_once != whole || last != whole {
+                differing.push(format!(
+                    "{text:?}: render {whole:?}, Incremental {at_once:?}, streamed {last:?}"
+                ));
+            }
+        }
+        assert!(
+            differing.is_empty(),
+            "Incremental differs from render:\n{}",
+            differing.join("\n")
+        );
+    }
+
+    // ----- C-13: a table inside a block quote -----
+
+    /// The table of a quote is emitted before the quote's text (and outside it), and the
+    /// paragraphs around it are merged.
+    fn regress2_table_in_quote_keeps_its_place() {
+        let text = "> intro\n>\n> | alpha | beta |\n> |---|---|\n> | one | two |\n>\n> outro\n";
+        let blocks = render(text);
+        // Wherever the table goes (its own block or flattened into the quote), the reading order
+        // of the shown text must be intro, table, outro.
+        let all = texts(&blocks).join("\n");
+        let at = |needle: &str| all.find(needle);
+        let (intro, table, outro) = (at("intro"), at("alpha"), at("outro"));
+        assert!(
+            intro.is_some() && table.is_some() && outro.is_some(),
+            "{blocks:?}"
+        );
+        assert!(
+            intro < table && table < outro,
+            "order intro → table → outro lost: {blocks:?}"
+        );
+    }
+
+    // ----- C-21: U+0000 in agent text -----
+
+    /// pulldown-cmark passes NUL through; `escape` hands the text to GLib as a C string, which
+    /// panics in debug builds (`GStrInteriorNulError`, an abort inside a GTK callback) and cuts the
+    /// text in release builds.
+    fn regress2_nul_in_agent_text() {
+        let text = "The byte at offset 12 is \u{0} here, and the rest of the sentence.";
+        let blocks = render(text);
+        let markup = texts(&blocks).join("\n");
+        assert!(
+            markup.contains("and the rest of the sentence"),
+            "text after the NUL was lost: {markup:?}"
+        );
+    }
+
+    // ----- C-6: claude's version from node's path -----
+
+    /// `npm i -g @anthropic-ai/claude-code` under a mise (or asdf) node: the only `x.y.z` in the
+    /// canonical path is node's version, which is taken as claude's.
+    fn regress2_claude_version_of_npm_claude_under_mise_node() {
+        let root = temp("npm-claude");
+        let node = root.join("mise/installs/node/22.11.0");
+        let cli = node.join("lib/node_modules/@anthropic-ai/claude-code/cli.js");
+        script(&cli, "echo '2.0.5 (Claude Code)'");
+        std::fs::create_dir_all(node.join("bin")).unwrap();
+        let claude = node.join("bin/claude");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            &claude,
+        )
+        .unwrap();
+        let version = install::claude_version(&claude);
+        assert_eq!(
+            version.as_deref(),
+            Some("2.0.5"),
+            "node's version was taken as claude's"
+        );
+        assert!(install::needs_update(version.as_deref().unwrap_or("0.0.0")));
+    }
+
+    // ----- C-8: a symlinked config.toml -----
+
+    /// Storing the detected `agent.node`/`agent.claude` renames a temporary file over the config
+    /// path: a `config.toml` that is a symlink into the user's dotfiles becomes a regular file.
+    fn regress2_store_paths_keeps_a_symlinked_config() {
+        let root = temp("symlink-config");
+        let home = root.join("home");
+        let bin = root.join("bin");
+        script(&bin.join("node"), "exit 0");
+        script(&bin.join("claude"), "echo '2.1.296 (Claude Code)'");
+        let dotfiles = home.join("dotfiles/lemma/config.toml");
+        std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+        std::fs::write(&dotfiles, "# my settings\n[editor]\nvim = true\n").unwrap();
+        let config = home.join(".config/lemma/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dotfiles, &config).unwrap();
+        let env = install::Env {
+            path: bin.clone().into_os_string(),
+            config_file: Some(config.clone()),
+            mise_installs: root.join("mise/installs"),
+        };
+        // The adapter is not installed: detection fails after storing the paths.
+        let result = install::detect_in(&AgentCfg::default(), &paths(&home), &env);
+        assert!(result.is_err());
+        let is_link = std::fs::symlink_metadata(&config)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        let target = std::fs::read_to_string(&dotfiles).unwrap();
+        assert!(
+            is_link,
+            "config.toml is no longer a symlink (the dotfiles copy is cut off)"
+        );
+        assert!(target.contains("vim = true"));
+    }
 }

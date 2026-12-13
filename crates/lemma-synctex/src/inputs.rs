@@ -8,7 +8,7 @@
 //! still be matched: the relative part is re-anchored at the directory the PDF now lives in.
 
 use std::ffi::CString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// One `Input:` record.
 #[derive(Debug)]
@@ -115,21 +115,7 @@ fn find_cwd_mark(bytes: &[u8]) -> Option<usize> {
 /// Removes `.` components and resolves `..` against the preceding component, without touching
 /// the file system. Leading `..` of a relative path are kept; `..` at the root is dropped.
 pub(crate) fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(".."),
-            },
-            other => out.push(other),
-        }
-    }
-    out
+    lemma_core::path::normalize_lexical(p)
 }
 
 /// The number of trailing components `a` and `b` have in common.

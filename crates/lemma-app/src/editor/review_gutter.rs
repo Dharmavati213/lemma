@@ -47,7 +47,11 @@ mod imp {
         digits: Cell<u32>,
         /// Width of one digit of the gutter's font.
         digit_width: Cell<i32>,
+        /// Cached `(pango_context.serial(), digit_width)` to avoid shaping `"0"` every frame.
+        digit_cache: Cell<Option<(u32, i32)>>,
         layout: RefCell<Option<pango::Layout>>,
+        /// Reusable buffer for formatting 1-based line numbers without per-line allocations.
+        num_buf: RefCell<String>,
         colors: Cell<Option<Colors>>,
         resize_queued: Cell<bool>,
         /// The last line drawn in this frame: (GTK line, `LineIndex` line).
@@ -114,9 +118,17 @@ mod imp {
         }
 
         fn measure_digit(&self) -> i32 {
+            let serial = self.obj().pango_context().serial();
+            if let Some((cached_serial, width)) = self.digit_cache.get()
+                && cached_serial == serial
+            {
+                return width;
+            }
             let layout = self.layout();
             layout.set_text("0");
-            layout.pixel_size().0.max(1)
+            let width = layout.pixel_size().0.max(1);
+            self.digit_cache.set(Some((serial, width)));
+            width
         }
 
         /// The width for the current line count and font; remembers what it measured.
@@ -195,7 +207,13 @@ mod imp {
             let mark_x = (width - RIGHT_PAD - MARK_WIDTH) as f32;
 
             let layout = self.layout();
-            layout.set_text(&(line + 1).to_string());
+            {
+                use std::fmt::Write as _;
+                let mut buf = self.num_buf.borrow_mut();
+                buf.clear();
+                let _ = write!(buf, "{}", line + 1);
+                layout.set_text(&buf);
+            }
             let number_w = layout.pixel_size().0;
             let color = if lines.is_cursor(line) {
                 colors.current

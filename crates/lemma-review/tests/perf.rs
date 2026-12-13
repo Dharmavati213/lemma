@@ -392,7 +392,7 @@ fn perf_unaccept_accept_all() {
     review.accept_all(&text);
     review.recompute(&text);
     let t = Instant::now();
-    let undone = review.undo_review_action(&text);
+    let undone = review.undo_last_review_action(&text);
     let took = t.elapsed();
     assert!(matches!(undone, Some(lemma_review::UndoAction::Unaccepted)));
     assert_eq!(review.hunks().len(), hunks);

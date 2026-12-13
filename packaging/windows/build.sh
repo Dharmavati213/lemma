@@ -170,13 +170,11 @@ fi
 # The GUI test programs of lemma-app (--test, on Linux under Wine): all of them, in the order
 # of crates/lemma-app/Cargo.toml. A test that cannot run under Wine skips itself and says why
 # (docs/testing.md); gtk_git_gutter finds no git there and skips all of its tests.
-GUI_TESTS=(gtk_document gtk_vim gtk_app gtk_window gtk_snippets gtk_pdf gtk_review gtk_regress_d
-  gtk_regress_a gtk_regress_b gtk_regress_c gtk_line_states gtk_shell_m2 gtk_agent_tools
-  gtk_agent_panel gtk_agent_backends gtk_review_persist gtk_highlight gtk_completion
-  gtk_autosnippets gtk_typing gtk_spell gtk_keys gtk_e2e_agent gtk_regress2_f gtk_regress2_e2
-  gtk_regress2_b gtk_regress2_c gtk_regress2_e1 gtk_regress2_d gtk_shell_m3 gtk_outline gtk_goto
-  gtk_labels gtk_math_preview gtk_pdf_m3 gtk_palette gtk_prefs gtk_search gtk_lint gtk_session
-  gtk_git_gutter gtk_pairs gtk_qol gtk_envtools gtk_improve_editor)
+GUI_TESTS=(gtk_vim gtk_window gtk_snippets gtk_pdf gtk_review
+  gtk_agent_tools gtk_agent_panel gtk_agent_backends gtk_review_persist
+  gtk_highlight gtk_completion gtk_shell_m3
+  gtk_outline gtk_labels gtk_math_preview gtk_palette gtk_search
+  gtk_lint gtk_session gtk_pairs gtk_qol gtk_envtools)
 
 TESTS_FAILED=0
 if [ "$TEST" = 1 ]; then

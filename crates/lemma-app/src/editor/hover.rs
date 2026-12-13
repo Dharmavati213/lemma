@@ -308,9 +308,30 @@ pub fn show_at_cursor(state: &Rc<WindowState>) -> bool {
 
 /// The offset of the character before `offset` on its line.
 pub(crate) fn char_before(editor: &Editor, offset: usize) -> Option<usize> {
-    let at = TextPoint::new(editor.document(), offset)?;
-    let c = at.line_text.get(..at.column)?.chars().next_back()?;
-    Some(offset - c.len_utf8())
+    let mut iter = editor.document().iter_at_byte(offset)?;
+    if !iter.backward_char() {
+        return None;
+    }
+    let c = iter.char();
+    if c == '\n' {
+        return None;
+    }
+    offset.checked_sub(c.len_utf8())
+}
+
+/// Re-measures `view`'s shown popover content and updates its scrollbar policies (e.g. when
+/// an async PDF crop replaces the source lines inside the popover).
+pub(crate) fn refit(view: &TexView) {
+    let Some(vh) = lookup(view) else {
+        return;
+    };
+    let popover = vh.popover.borrow();
+    let Some(popover) = popover.as_ref() else {
+        return;
+    };
+    if let Some(child) = scrolled_child(&popover.scroller) {
+        fit_scroller(&popover.scroller, &child);
+    }
 }
 
 /// Hides `view`'s popover (and drops a pending content).
@@ -481,8 +502,11 @@ fn forget_surface_size(popover: &gtk::Popover) {
 /// scrollbar's minimum (about 58 px), which left blank space under one or two lines of text or
 /// a small formula.
 fn fit_scroller(scroller: &gtk::ScrolledWindow, child: &gtk::Widget) {
-    let (_, width, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-    let (_, height, _, _) = child.measure(gtk::Orientation::Vertical, width.min(MAX_CONTENT_WIDTH));
+    let (min_width, width, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+    let (_, height, _, _) = child.measure(
+        gtk::Orientation::Vertical,
+        width.min(MAX_CONTENT_WIDTH).max(min_width),
+    );
     let policy = |fits: bool| {
         if fits {
             gtk::PolicyType::Never
@@ -891,7 +915,12 @@ pub fn attach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         .flatten()
     {
         let weak = Rc::downgrade(&vh);
-        let id = adjustment.connect_value_changed(move |_| {
+        let last = Cell::new(adjustment.value());
+        let id = adjustment.connect_value_changed(move |adj| {
+            let now = adj.value();
+            if (now - last.replace(now)).abs() < 0.5 {
+                return;
+            }
             if let Some(vh) = weak.upgrade() {
                 interrupt(&vh);
             }

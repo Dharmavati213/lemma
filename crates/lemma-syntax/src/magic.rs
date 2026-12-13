@@ -23,24 +23,54 @@ pub struct Magic {
 }
 
 /// Reads the magic comments of `text`. The first occurrence of each wins.
+///
+/// Stops once all three fields are settled, at `\begin{document}`, or after the leading
+/// comment/blank header when no `\documentclass` begins a preamble.
 pub fn parse_magic(text: &str) -> Magic {
     const DOCUMENTCLASS: &str = "\\documentclass";
+    const BEGIN_DOCUMENT: &str = "\\begin{document}";
+    /// Upper bound on preamble lines scanned after `\documentclass` if `\begin{document}` is absent.
+    const MAX_PREAMBLE_LINES: usize = 256;
     let mut magic = Magic::default();
     let mut class_seen = false;
+    let mut preamble_lines = 0usize;
     let mut offset = 0;
     for line in text.split('\n') {
         // A byte-order mark can only precede the first line.
-        let trimmed = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+        let trimmed = if offset == 0 {
+            line.trim_start_matches(['\u{feff}', ' ', '\t'])
+        } else {
+            line.trim_start_matches([' ', '\t'])
+        }
+        .trim_end_matches('\r');
         if let Some(comment) = trimmed.strip_prefix('%') {
             read_magic_comment(comment, &mut magic);
-        } else if !class_seen
-            && let Some(p) = line.find(DOCUMENTCLASS)
-            && !line[..p].contains('%')
-        {
-            class_seen = true;
-            let after = offset + p + DOCUMENTCLASS.len();
-            if !is_letter(at(text.as_bytes(), after)) {
-                magic.subfiles_parent = subfiles_parent(text, after);
+            if magic.root.is_some() && magic.program.is_some() && class_seen {
+                break;
+            }
+        } else if !trimmed.is_empty() {
+            let code = match line.find('%') {
+                Some(p) => &line[..p],
+                None => line,
+            };
+            if !class_seen && let Some(p) = code.find(DOCUMENTCLASS) {
+                class_seen = true;
+                let after = offset + p + DOCUMENTCLASS.len();
+                if !is_letter(at(text.as_bytes(), after)) {
+                    magic.subfiles_parent = subfiles_parent(text, after);
+                }
+            }
+            if code.contains(BEGIN_DOCUMENT)
+                || !class_seen
+                || (magic.root.is_some() && magic.program.is_some())
+            {
+                break;
+            }
+        }
+        if class_seen {
+            preamble_lines += 1;
+            if preamble_lines >= MAX_PREAMBLE_LINES {
+                break;
             }
         }
         offset += line.len() + 1;

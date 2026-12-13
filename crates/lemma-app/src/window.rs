@@ -43,7 +43,7 @@ use crate::workspace::{Workspace, normalize};
 use crate::{changes_panel, diagnostics_panel, file_commands, review_persist};
 use crate::{
     find_bar, git_gutter, history_ui, labels, lint, outline_panel, palette, pdf, prefs, quick_open,
-    quickfix, search_panel, session, shortcuts, wordcount,
+    search_panel, session, shortcuts, wordcount,
 };
 use adw::prelude::*;
 use lemma_config::{Config, Paths, PromptTemplate};
@@ -52,8 +52,10 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Name of the Files page of [`Sidebar::stack`].
+pub const PAGE_FILES: &str = "files";
 /// Name of the Outline page of [`Sidebar::stack`].
 pub const PAGE_OUTLINE: &str = "outline";
 /// Name of the Changes page of [`Sidebar::stack`].
@@ -68,8 +70,13 @@ pub struct Header {
     pub bar: adw::HeaderBar,
     /// Active document name (title) and project directory (subtitle).
     pub title: adw::WindowTitle,
-    /// Runs `win.build`.
-    pub build_button: gtk::Button,
+    /// Open split button (primary click opens a file; dropdown holds recent projects, New File,
+    /// Open Folder, and New from Template).
+    pub open_button: adw::SplitButton,
+    /// Runs `win.save`; highlighted with `.accent` while the active document has unsaved changes.
+    pub save_button: gtk::Button,
+    /// Runs `win.build` / `win.stop-build` with a dropdown for build and PDF actions.
+    pub build_button: adw::SplitButton,
     /// Slot next to the build button for the build state (spinner, ✓, error count). Empty in M0.
     pub build_indicator: adw::Bin,
     /// Slot for the review summary ("3 files · 7 hunks"). Empty in M0.
@@ -86,12 +93,12 @@ pub struct Header {
     pub menu_view: gio::Menu,
 }
 
-/// The left sidebar: a stack with Outline, Changes, Problems and Search pages (the switcher
-/// shows their icons). Each page is an `adw::Bin` holding a placeholder until its owner sets a
-/// child.
+/// The left sidebar: a stack with Files, Outline, Changes, Problems and Search pages (the
+/// switcher shows their icons). Each page is an `adw::Bin` whose panel fills it on install.
 pub struct Sidebar {
     pub split: adw::OverlaySplitView,
-    pub stack: gtk::Stack,
+    pub stack: adw::ViewStack,
+    pub files: adw::Bin,
     pub outline: adw::Bin,
     pub changes: adw::Bin,
     pub problems: adw::Bin,
@@ -100,8 +107,8 @@ pub struct Sidebar {
 }
 
 impl Sidebar {
-    /// Shows the sidebar with page `name` (one of [`PAGE_OUTLINE`], [`PAGE_CHANGES`],
-    /// [`PAGE_PROBLEMS`] and [`PAGE_SEARCH`]).
+    /// Shows the sidebar with page `name` (one of [`PAGE_FILES`], [`PAGE_OUTLINE`],
+    /// [`PAGE_CHANGES`], [`PAGE_PROBLEMS`] and [`PAGE_SEARCH`]).
     pub fn show_page(&self, name: &str) {
         self.stack.set_visible_child_name(name);
         self.split.set_show_sidebar(true);
@@ -144,12 +151,27 @@ pub struct StatusBar {
     pub vim_command: gtk::Label,
     /// Vim mode (hidden while Vim is off).
     pub mode: gtk::Label,
+    /// Selection summary (`42 sel` or `3 lines`), hidden when nothing is selected.
+    pub selection: gtk::Label,
+    /// LaTeX syntactic context (`align* · Display Math`, `proof`, `Prose`) when editing a `.tex`
+    /// file; clickable to change the enclosing environment.
+    pub latex_context: gtk::Label,
+    /// Clickable spell-checking language indicator (`en_US` or `Spell Off`), before `word_count`.
+    pub spell_language: gtk::Label,
     /// Slot for the word count (WP3.7), hidden until its owner makes it visible.
     pub word_count: adw::Bin,
     /// `Ln 12, Col 5`.
     pub position: gtk::Label,
     /// Build status text (WP1.6 updates it).
     pub build: gtk::Label,
+}
+
+/// Recent-projects section and quick-start widgets inside the empty-window welcome view.
+pub(crate) struct WelcomeRecent {
+    pub group: adw::PreferencesGroup,
+    pub list: gtk::ListBox,
+    pub open_button: gtk::Button,
+    pub shortcuts: Vec<(&'static str, adw::ShortcutLabel)>,
 }
 
 /// The Overwrite toast offered for one document (see [`WindowState::offer_overwrite`]).
@@ -189,6 +211,7 @@ pub struct WindowState {
     pub pdf_sidebar: PdfSidebar,
     pub tab_view: adw::TabView,
     pub tab_bar: adw::TabBar,
+    pub tab_overview: adw::TabOverview,
     /// Slot for the find bar (`find_bar::install` fills it), between the tab bar and the editors.
     pub find_slot: adw::Bin,
     pub status: StatusBar,
@@ -204,8 +227,11 @@ pub struct WindowState {
     /// The window-wide section of every editor's context menu (quick actions, WP2.5); appended
     /// to each `Editor::extra_menu`.
     pub editor_menu: gio::Menu,
+    /// Shared immutable `"_Show in PDF"` section prepended to every editor's `extra_menu`.
+    editor_pdf_menu: gio::Menu,
     editors: RefCell<Vec<Rc<Editor>>>,
     editor_stack: gtk::Stack,
+    pub(crate) welcome_recent: WelcomeRecent,
     /// Documents are opening (see [`WindowState::set_opening`]).
     opening: Cell<bool>,
     vim_enabled: Cell<bool>,
@@ -230,8 +256,9 @@ pub struct WindowState {
     /// `trim_delay`.
     trim_timer: RefCell<Option<glib::SourceId>>,
     trim_delay: Cell<Duration>,
-    /// Returns the memory of closed tabs to the system ([`CLOSED_TAB_TRIM_DELAY`] after a close).
+    /// Returns the memory of closed tabs to the system (`closed_tab_trim_delay` after a close).
     heap_trim: RefCell<Option<glib::SourceId>>,
+    closed_tab_trim_delay: Cell<Duration>,
     /// The settings files the app reads (`None` without a home directory; set by the app).
     settings_files: RefCell<Option<SettingsFiles>>,
     /// Saves the session [`SessionTiming::debounce`] after the last change.
@@ -239,6 +266,8 @@ pub struct WindowState {
     session: SessionTiming,
     /// Recently closed file paths (most recent last, capped at 20) for Reopen Closed Tab.
     closed_tabs: RefCell<Vec<PathBuf>>,
+    /// Saved `(sidebar, pdf, agent)` visibility while Focus Mode (`win.toggle-focus-mode`) is on.
+    focus_saved_panes: Cell<Option<(bool, bool, bool)>>,
 }
 
 /// When the session is saved (see [`WindowState::session_changed`]).
@@ -246,6 +275,8 @@ struct SessionTiming {
     /// `None`: the default ([`WindowState::session_saves_enabled`]).
     autosave: Cell<Option<bool>>,
     debounce: Cell<Duration>,
+    /// When the session last became dirty, for deadline-based debouncing.
+    last_dirty: Cell<Option<Instant>>,
 }
 
 /// How long after the last change the shell saves the session.
@@ -364,11 +395,15 @@ impl WindowState {
             pdf_sidebar,
             tab_view,
             tab_bar,
+            tab_overview,
             find_slot,
             editor_stack,
+            welcome_recent,
             status,
         } = layout::build(app);
         pdf_sidebar.split.set_show_sidebar(config.pdf.thumbnails);
+        let editor_pdf_menu = gio::Menu::new();
+        editor_pdf_menu.append(Some("_Show in PDF"), Some("win.sync-forward"));
         let state = Rc::new(Self {
             app: app.clone(),
             window,
@@ -386,6 +421,7 @@ impl WindowState {
             pdf_sidebar,
             tab_view,
             tab_bar,
+            tab_overview,
             find_slot,
             status,
             scripted,
@@ -393,8 +429,10 @@ impl WindowState {
             review: OnceCell::new(),
             pdf: OnceCell::new(),
             editor_menu: gio::Menu::new(),
+            editor_pdf_menu,
             editors: RefCell::new(Vec::new()),
             editor_stack,
+            welcome_recent,
             opening: Cell::new(false),
             editor_focused: Cell::new(false),
             close_confirmed: Cell::new(false),
@@ -410,19 +448,29 @@ impl WindowState {
             trim_timer: RefCell::new(None),
             trim_delay: Cell::new(INACTIVE_TRIM_DELAY),
             heap_trim: RefCell::new(None),
+            closed_tab_trim_delay: Cell::new(CLOSED_TAB_TRIM_DELAY),
             settings_files: RefCell::new(None),
             session_timer: RefCell::new(None),
             session: SessionTiming {
                 autosave: Cell::new(None),
                 debounce: Cell::new(SESSION_DEBOUNCE),
+                last_dirty: Cell::new(None),
             },
             closed_tabs: RefCell::new(Vec::new()),
+            focus_saved_panes: Cell::new(None),
         });
         state.install_actions();
         state.install_m3_actions();
+        state.install_tab_context_menu();
         state.connect_signals();
         state.install_hooks();
         state.connect_session_triggers();
+        state.refresh_welcome_shortcuts();
+        state.connect_config_changed(|state, file| {
+            if file == ConfigFile::Config {
+                state.refresh_welcome_shortcuts();
+            }
+        });
         state.refresh_status();
         state
     }
@@ -443,6 +491,7 @@ impl WindowState {
         agent::history::install(self);
         keys::install_window(self);
         goto::install(self);
+        crate::files_panel::install(self);
         outline_panel::install(self);
         labels::install(self);
         math_preview::install(self);
@@ -453,7 +502,6 @@ impl WindowState {
         search_panel::install(self);
         find_bar::install(self);
         lint::install(self);
-        quickfix::install(self);
         wordcount::install(self);
         git_gutter::install(self);
         history_ui::install(self);
@@ -470,6 +518,8 @@ impl WindowState {
         crate::editor::editing::install(self);
         // Project folder navigation (Open Folder, Recent Projects, Switch Project).
         crate::projects::install(self);
+        crate::quick_open::install(self);
+        crate::palette::preload_recent(self);
     }
 
     /// The M3 per-editor hooks, after the M2 ones: the hover and goto registries first, so the
@@ -507,6 +557,42 @@ impl WindowState {
         self.agent.controller.get()
     }
 
+    /// Updates the badge count and needs-attention indicator of the sidebar page named `page_name`.
+    pub fn set_sidebar_badge(&self, page_name: &str, count: u32, needs_attention: bool) {
+        if let Some(child) = self.sidebar.stack.child_by_name(page_name) {
+            let page = self.sidebar.stack.page(&child);
+            page.set_badge_number(count);
+            page.set_needs_attention(needs_attention);
+        }
+    }
+
+    /// Updates the per-tab indicator icon, tooltip and needs-attention state for the open tab
+    /// showing `path` (if any).
+    pub fn set_tab_indicator(
+        &self,
+        path: &Path,
+        icon_name: Option<&str>,
+        tooltip: Option<&str>,
+        needs_attention: bool,
+    ) {
+        let editor = self
+            .editors
+            .borrow()
+            .iter()
+            .find(|e| e.document().path() == path)
+            .cloned();
+        let Some(editor) = editor else {
+            return;
+        };
+        let Some(page) = self.page_of(&editor) else {
+            return;
+        };
+        let icon = icon_name.map(gio::ThemedIcon::new);
+        page.set_indicator_icon(icon.as_ref());
+        page.set_indicator_tooltip(tooltip.unwrap_or(""));
+        page.set_needs_attention(needs_attention);
+    }
+
     // ----- documents and editors -----
 
     /// Keeps the project root where it is: the user chose it (`lemma DIR`), so opening a document
@@ -518,6 +604,11 @@ impl WindowState {
     /// Allows opening a document in an empty window to move the project root again.
     pub fn unpin_root(&self) {
         self.root_pinned.set(false);
+    }
+
+    /// Whether the project root is pinned ([`WindowState::pin_root`]).
+    pub(crate) fn is_root_pinned(&self) -> bool {
+        self.root_pinned.get()
     }
 
     /// Switches the window's project root to `root`, refreshing the UI and firing all
@@ -567,7 +658,8 @@ impl WindowState {
             self.unpin_root();
             return self.open_file(path).await.map(Some);
         }
-        let detected = crate::workspace::detect_project_root(&normalized)
+        let detected = crate::workspace::detect_project_root_async(normalized.clone())
+            .await
             .or_else(|| normalized.parent().map(Path::to_path_buf));
         if let Some(dir) = detected.as_ref()
             && current_root.starts_with(dir)
@@ -583,9 +675,7 @@ impl WindowState {
             return self.open_file(path).await.map(Some);
         }
         if !self.scripted && crate::templates::launch(&normalized).is_ok() {
-            let name = normalized
-                .file_name()
-                .map_or_else(|| normalized.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let name = crate::fsutil::display_name(&normalized);
             self.toast(&format!("Opening “{name}” in a new window"));
             return Ok(None);
         }
@@ -597,9 +687,7 @@ impl WindowState {
     /// Shows a toast noting that `path` lies outside the current project root, with a one-click
     /// button to switch the window's project root to it so the agent can edit it.
     pub(crate) fn offer_switch_project_for_file(&self, path: &Path) {
-        let name = path
-            .file_name()
-            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let name = crate::fsutil::display_name(path);
         let toast = adw::Toast::builder()
             .title(format!(
                 "“{name}” is outside the current project folder — the agent cannot edit it here"
@@ -647,30 +735,32 @@ impl WindowState {
     /// program to write to it (or, for `/dev/zero`, never end).
     async fn open_document(self: &Rc<Self>, path: &Path) -> Result<DocRef, String> {
         let normalized = normalize(path);
-        if self.workspace.get(&normalized).is_none() {
-            let info = gio::File::for_path(path)
-                .query_info_future(
-                    "standard::type",
-                    gio::FileQueryInfoFlags::NONE,
-                    glib::Priority::DEFAULT,
-                )
-                .await;
-            if info.is_ok_and(|info| info.file_type() == gio::FileType::Special) {
-                return Err(format!(
-                    "cannot open {}: it is not a regular file (a named pipe, a socket or a \
-                     device)",
-                    path.display()
-                ));
-            }
-        }
         let outside_root = !normalized.starts_with(self.workspace.root().path());
-        if self.workspace.is_empty()
-            && !self.root_pinned.get()
-            && outside_root
-            && let Some(dir) = crate::workspace::detect_project_root(&normalized)
-            && let Ok(root) = lemma_core::ProjectRoot::new(&dir)
-        {
-            self.switch_project_root(root);
+        if self.workspace.is_empty() && !self.root_pinned.get() && outside_root {
+            if self.workspace.get(&normalized).is_none() {
+                let info = gio::File::for_path(path)
+                    .query_info_future(
+                        "standard::type",
+                        gio::FileQueryInfoFlags::NONE,
+                        glib::Priority::DEFAULT,
+                    )
+                    .await;
+                if info.is_ok_and(|info| info.file_type() == gio::FileType::Special) {
+                    return Err(format!(
+                        "cannot open {}: it is not a regular file (a named pipe, a socket or a \
+                         device)",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(dir) = crate::workspace::detect_project_root_async(normalized.clone()).await
+                && self.workspace.is_empty()
+                && !self.root_pinned.get()
+                && dir != self.workspace.root().path()
+                && let Ok(root) = lemma_core::ProjectRoot::new(&dir)
+            {
+                self.switch_project_root(root);
+            }
         }
         self.workspace.open(path).await
     }
@@ -691,13 +781,19 @@ impl WindowState {
             return Some(editor);
         }
         let editor = Editor::new(doc, &self.config.editor)?;
+        let ed_cfg = &self.config.editor;
+        editor.view().apply_editor_layout(
+            ed_cfg.line_spacing,
+            ed_cfg.show_right_margin,
+            ed_cfg.right_margin_position,
+        );
         let dark = adw::StyleManager::default().is_dark();
         editor.set_style_scheme(editor::style_scheme(&self.config.editor, dark).as_ref());
         // Forward SyncTeX here too: the PDF's Source and PDF buttons are a pane away. (P is
         // Paste's mnemonic in the text view's own items.)
-        let pdf = gio::Menu::new();
-        pdf.append(Some("_Show in PDF"), Some("win.sync-forward"));
-        editor.extra_menu().append_section(None, &pdf);
+        editor
+            .extra_menu()
+            .append_section(None, &self.editor_pdf_menu);
         editor.extra_menu().append_section(None, &self.editor_menu);
         // Registered before the page exists: appending the first page selects it right away.
         self.editors.borrow_mut().push(editor.clone());
@@ -790,16 +886,61 @@ impl WindowState {
         } else {
             "empty"
         };
+        let changed = self.editor_stack.visible_child_name().as_deref() != Some(page);
         self.editor_stack.set_visible_child_name(page);
+        if page == "empty" && changed {
+            self.focus_welcome();
+        }
+    }
+
+    /// Focuses the first recent-project row (or the Open File button) while the welcome page is
+    /// visible and no dialog or popover is open.
+    pub(crate) fn focus_welcome(&self) {
+        if self.editor_stack.visible_child_name().as_deref() != Some("empty") {
+            return;
+        }
+        if self.window.dialogs().n_items() > 0 {
+            return;
+        }
+        if let Some(focus) = gtk::prelude::GtkWindowExt::focus(&self.window)
+            && (focus.ancestor(gtk::Popover::static_type()).is_some()
+                || focus.ancestor(adw::Dialog::static_type()).is_some())
+        {
+            return;
+        }
+        if self.welcome_recent.group.is_visible()
+            && let Some(first_row) = self.welcome_recent.list.row_at_index(0)
+        {
+            first_row.grab_focus();
+        } else {
+            self.welcome_recent.open_button.grab_focus();
+        }
+    }
+
+    /// Updates the welcome screen's shortcut-hint strip from the application's live accelerators.
+    fn refresh_welcome_shortcuts(&self) {
+        for (action, label) in &self.welcome_recent.shortcuts {
+            let accel = self
+                .app
+                .accels_for_action(action)
+                .into_iter()
+                .next()
+                .map(|s| s.to_string())
+                .or_else(|| crate::app::default_accels(action).and_then(|v| v.into_iter().next()))
+                .unwrap_or_default();
+            label.set_accelerator(&accel);
+        }
     }
 
     /// The tab page showing `editor`; `None` once its tab is closed (an `Editor` can outlive its
     /// tab, e.g. in a running `:wq`, and `TabView::page` must not be asked about it then).
-    fn page_of(&self, editor: &Editor) -> Option<adw::TabPage> {
-        let widget = editor.widget().upcast_ref::<gtk::Widget>();
-        (0..self.tab_view.n_pages())
-            .map(|i| self.tab_view.nth_page(i))
-            .find(|page| &page.child() == widget)
+    pub(crate) fn page_of(&self, editor: &Editor) -> Option<adw::TabPage> {
+        let widget = editor.widget();
+        if widget.is_ancestor(&self.tab_view) {
+            Some(self.tab_view.page(widget))
+        } else {
+            None
+        }
     }
 
     fn connect_editor(self: &Rc<Self>, editor: &Rc<Editor>) {
@@ -822,9 +963,17 @@ impl WindowState {
             });
         }
         let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
+        buffer.connect_has_selection_notify(move |_| {
+            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade())
+                && state.is_active(&ed)
+            {
+                state.refresh_position(&ed);
+            }
+        });
+        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
         buffer.connect_modified_changed(move |_| {
             if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade()) {
-                state.update_tab_title(&ed);
+                state.refresh_tab_titles();
                 if state.is_active(&ed) {
                     state.refresh_status();
                 }
@@ -834,10 +983,6 @@ impl WindowState {
                 }
             }
         });
-    }
-
-    fn update_tab_title(&self, _editor: &Editor) {
-        self.refresh_tab_titles();
     }
 
     /// Updates every open tab's title, disambiguating duplicate basenames with their parent
@@ -855,7 +1000,9 @@ impl WindowState {
             } else {
                 name
             };
-            page.set_title(&title);
+            if page.title().as_str() != title {
+                page.set_title(&title);
+            }
         }
     }
 
@@ -882,14 +1029,15 @@ impl WindowState {
         }
     }
 
-    /// Closes every open tab other than the active one (prompting for unsaved changes as usual).
+    /// Closes every unpinned open tab other than the active one (prompting for unsaved changes as
+    /// usual).
     pub fn close_other_tabs(&self) {
         let Some(selected) = self.tab_view.selected_page() else {
             return;
         };
         let others: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
             .map(|i| self.tab_view.nth_page(i))
-            .filter(|p| p != &selected)
+            .filter(|p| p != &selected && !p.is_pinned())
             .collect();
         for page in others {
             self.tab_view.close_page(&page);
@@ -902,7 +1050,11 @@ impl WindowState {
             let mut stack = self.closed_tabs.borrow_mut();
             let mut chosen = None;
             while let Some(path) = stack.pop() {
-                let already_open = self.editors.borrow().iter().any(|e| e.document().path() == path);
+                let already_open = self
+                    .editors
+                    .borrow()
+                    .iter()
+                    .any(|e| e.document().path() == path);
                 if !already_open && path.is_file() {
                     chosen = Some(path);
                     break;
@@ -1134,7 +1286,11 @@ impl WindowState {
     }
 
     fn after_saves(&self) {
-        if self.config.build.on_save {
+        let auto_build = self.build.get().map_or(
+            self.config.build.on_save,
+            BuildController::auto_build_enabled,
+        );
+        if auto_build {
             self.request_build(Reason::Save);
         }
     }
@@ -1301,6 +1457,18 @@ impl WindowState {
                 editor.view().set_wrap_mode(mode);
             }
         }
+        if was.line_spacing != now.line_spacing
+            || was.show_right_margin != now.show_right_margin
+            || was.right_margin_position != now.right_margin_position
+        {
+            for editor in self.editors() {
+                editor.view().apply_editor_layout(
+                    now.line_spacing,
+                    now.show_right_margin,
+                    now.right_margin_position,
+                );
+            }
+        }
         if was.math_envs != now.math_envs {
             self.workspace
                 .set_scan_config(settings::scan_config(&config.editor));
@@ -1309,6 +1477,14 @@ impl WindowState {
             self.pdf_sidebar
                 .split
                 .set_show_sidebar(config.pdf.thumbnails);
+        }
+        if old.build.on_save != config.build.on_save
+            && let Some(build) = self.build.get()
+        {
+            build.set_auto_build(config.build.on_save);
+        }
+        if old.spell != config.spell {
+            self.refresh_spell_status();
         }
         if old.session.restore && !config.session.restore {
             self.cancel_session_save();
@@ -1403,13 +1579,19 @@ impl WindowState {
             return;
         }
         let state = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(CLOSED_TAB_TRIM_DELAY, move || {
+        let timer = glib::timeout_add_local_once(self.closed_tab_trim_delay.get(), move || {
             if let Some(state) = state.upgrade() {
                 state.heap_trim.take();
             }
             crate::heap::trim();
         });
         self.heap_trim.replace(Some(timer));
+    }
+
+    /// Changes how long after a tab closes the allocator gives freed memory back to the system
+    /// ([`CLOSED_TAB_TRIM_DELAY`] by default; tests shorten it).
+    pub fn set_closed_tab_trim_delay(&self, delay: Duration) {
+        self.closed_tab_trim_delay.set(delay);
     }
 
     /// Changes how long the window must stay in the background before
@@ -1607,15 +1789,6 @@ impl WindowState {
     fn vim_execute(self: &Rc<Self>, editor: &Rc<Editor>, command: &str) -> bool {
         if review_ui::ex_command(self, editor, command) || keys::ex_command(self, editor, command) {
             return true;
-        }
-        // GtkSourceView's join would never return (see `Vim::blocks_key`).
-        if vim::is_join_command(command) {
-            let buffer = editor.buffer();
-            let line = buffer.iter_at_mark(&buffer.get_insert()).line();
-            if vim::join_would_hang(buffer, line) {
-                editor.view().error_bell();
-                return true;
-            }
         }
         // GtkSourceView's `:s` scans the buffer again for every match it replaces.
         if vim::substitute::execute(editor, command) {
@@ -1832,16 +2005,28 @@ impl WindowState {
     /// Updates the window title and every status-bar field from the active editor.
     pub fn refresh_status(&self) {
         let Some(editor) = self.active_editor() else {
+            self.set_action_enabled("save", false);
+            self.header.save_button.remove_css_class("accent");
             self.header.title.set_title("Lemma");
             self.header.title.set_subtitle(&self.root_display());
             self.window.set_title(Some("Lemma"));
             self.status.file.set_text("");
             self.status.position.set_text("");
+            self.status.selection.set_visible(false);
+            self.status.latex_context.set_visible(false);
+            self.status.spell_language.set_visible(false);
             self.refresh_vim_status();
             return;
         };
+        self.set_action_enabled("save", true);
         let doc = editor.document();
-        let dirty = if doc.is_dirty() { " •" } else { "" };
+        let is_dirty = doc.is_dirty();
+        if is_dirty {
+            self.header.save_button.add_css_class("accent");
+        } else {
+            self.header.save_button.remove_css_class("accent");
+        }
+        let dirty = if is_dirty { " •" } else { "" };
         let root = self.workspace.root();
         let relative = root
             .relative(doc.path())
@@ -1855,6 +2040,7 @@ impl WindowState {
         self.header.title.set_subtitle(&self.root_display());
         self.window.set_title(Some(&format!("{name} – Lemma")));
         self.refresh_position(&editor);
+        self.refresh_spell_status();
         self.refresh_vim_status();
     }
 
@@ -1863,6 +2049,314 @@ impl WindowState {
         self.status
             .position
             .set_text(&format!("Ln {line}, Col {col}"));
+        if let Some((start, end)) = editor.buffer().selection_bounds() {
+            let chars = (end.offset() - start.offset()).unsigned_abs();
+            let start_line = start.line();
+            let mut end_line = end.line();
+            if end.starts_line() && end_line > start_line {
+                end_line -= 1;
+            }
+            let lines = (end_line - start_line + 1).max(1);
+            if lines > 1 {
+                self.status.selection.set_text(&format!("{lines} lines"));
+                self.status
+                    .selection
+                    .set_tooltip_text(Some(&format!("{lines} lines, {chars} characters selected")));
+                self.status.selection.set_visible(true);
+            } else if chars > 0 {
+                self.status.selection.set_text(&format!("{chars} sel"));
+                self.status
+                    .selection
+                    .set_tooltip_text(Some(&format!("{chars} characters selected")));
+                self.status.selection.set_visible(true);
+            } else {
+                self.status.selection.set_visible(false);
+            }
+        } else {
+            self.status.selection.set_visible(false);
+        }
+        if let Some((ctx, has_env)) = latex_context_info(editor) {
+            self.status.latex_context.set_text(&ctx);
+            if has_env {
+                self.status
+                    .latex_context
+                    .add_css_class("lemma-status-clickable");
+                self.status
+                    .latex_context
+                    .set_cursor_from_name(Some("pointer"));
+                self.status
+                    .latex_context
+                    .set_tooltip_text(Some("Click to change environment (Ctrl+Shift+E)"));
+            } else {
+                self.status
+                    .latex_context
+                    .remove_css_class("lemma-status-clickable");
+                self.status.latex_context.set_cursor_from_name(None);
+                self.status.latex_context.set_tooltip_text(None);
+            }
+            self.status.latex_context.set_visible(true);
+        } else {
+            self.status.latex_context.set_visible(false);
+        }
+    }
+
+    /// Updates the clickable spell-checking language indicator in the status bar.
+    fn refresh_spell_status(&self) {
+        if self.active_editor().is_none() {
+            self.status.spell_language.set_visible(false);
+            return;
+        }
+        let enabled = self
+            .window
+            .action_state(spell::TOGGLE_ACTION)
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(self.config.spell.enabled);
+        if enabled {
+            let lang = self.config.spell.language.as_str();
+            let shown = if lang.is_empty() { "Default" } else { lang };
+            self.status.spell_language.set_text(shown);
+            self.status
+                .spell_language
+                .set_tooltip_text(Some(&format!("Spell Checking ({shown}) — Click to change")));
+        } else {
+            self.status.spell_language.set_text("Spell Off");
+            self.status
+                .spell_language
+                .set_tooltip_text(Some("Spell Checking Off — Click to configure"));
+        }
+        self.status.spell_language.set_visible(true);
+    }
+
+    /// Opens a popover anchored to `status.spell_language` listing installed spell dictionaries
+    /// and a toggle for spell checking. Dictionaries are queried lazily on click.
+    fn show_spell_language_popover(self: &Rc<Self>) {
+        let enabled = self
+            .window
+            .action_state(spell::TOGGLE_ACTION)
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(self.config.spell.enabled);
+        let current = self.config.spell.language.clone();
+
+        let provider = libspelling::Provider::default();
+        let model = provider.list_languages();
+        let mut languages: Vec<(String, String)> = (0..model.n_items())
+            .filter_map(|i| model.item(i).and_downcast::<libspelling::Language>())
+            .filter_map(|l| {
+                let code = l.code()?.to_string();
+                let name = l.name().map_or_else(|| code.clone(), |n| n.to_string());
+                Some((name, code))
+            })
+            .collect();
+        languages.sort();
+        languages.dedup_by(|a, b| a.1 == b.1);
+
+        let popover = gtk::Popover::builder()
+            .has_arrow(true)
+            .position(gtk::PositionType::Top)
+            .build();
+        let container = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
+            .width_request(220)
+            .build();
+
+        let toggle_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_start(6)
+            .margin_end(6)
+            .build();
+        let toggle_label = gtk::Label::builder()
+            .label("Check Spelling")
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        let toggle_switch = gtk::Switch::builder()
+            .active(enabled)
+            .valign(gtk::Align::Center)
+            .build();
+        toggle_switch.update_property(&[gtk::accessible::Property::Label("Check Spelling")]);
+        let weak_state = Rc::downgrade(self);
+        let weak_pop = popover.downgrade();
+        toggle_switch.connect_state_set(move |_, active| {
+            if let Some(state) = weak_state.upgrade() {
+                if state.window.lookup_action(spell::TOGGLE_ACTION).is_some() {
+                    let cur = state
+                        .window
+                        .action_state(spell::TOGGLE_ACTION)
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(!active);
+                    if cur != active {
+                        let _ = WidgetExt::activate_action(
+                            &state.window,
+                            &format!("win.{}", spell::TOGGLE_ACTION),
+                            None,
+                        );
+                    }
+                } else {
+                    let res = state.edit_config_file(|text| {
+                        lemma_config::set_value(
+                            text,
+                            "spell",
+                            "enabled",
+                            lemma_config::ConfigValue::Bool(active),
+                        )
+                    });
+                    if res.is_err() {
+                        let mut cfg = (*state.config.get()).clone();
+                        cfg.spell.enabled = active;
+                        state.set_config(Rc::new(cfg));
+                    }
+                }
+                state.refresh_spell_status();
+            }
+            if let Some(pop) = weak_pop.upgrade() {
+                pop.popdown();
+            }
+            glib::Propagation::Proceed
+        });
+        toggle_row.append(&toggle_label);
+        toggle_row.append(&toggle_switch);
+        container.append(&toggle_row);
+        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        if languages.is_empty() {
+            let empty = gtk::Label::builder()
+                .label("No dictionaries installed")
+                .css_classes(["dim-label", "caption"])
+                .margin_top(6)
+                .margin_bottom(6)
+                .build();
+            container.append(&empty);
+        } else {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["navigation-sidebar"])
+                .build();
+            for (name, code) in languages {
+                let row_box = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(8)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .margin_start(6)
+                    .margin_end(6)
+                    .build();
+                let name_lbl = gtk::Label::builder()
+                    .label(&name)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .build();
+                let code_lbl = gtk::Label::builder()
+                    .label(&code)
+                    .css_classes(["caption", "dim-label"])
+                    .build();
+                row_box.append(&name_lbl);
+                row_box.append(&code_lbl);
+                if code == current {
+                    let check = gtk::Image::from_icon_name("object-select-symbolic");
+                    row_box.append(&check);
+                }
+                let row = gtk::ListBoxRow::builder()
+                    .activatable(true)
+                    .child(&row_box)
+                    .build();
+                let weak_state = Rc::downgrade(self);
+                let weak_pop = popover.downgrade();
+                let chosen = code;
+                let click = gtk::GestureClick::new();
+                click.set_button(gtk::gdk::BUTTON_PRIMARY);
+                click.connect_released(move |_, n_press, _, _| {
+                    if n_press != 1 {
+                        return;
+                    }
+                    if let Some(state) = weak_state.upgrade() {
+                        state.apply_spell_language(&chosen);
+                    }
+                    if let Some(pop) = weak_pop.upgrade() {
+                        pop.popdown();
+                    }
+                });
+                row.add_controller(click);
+                list.append(&row);
+            }
+            let scroller = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .max_content_height(240)
+                .child(&list)
+                .build();
+            container.append(&scroller);
+        }
+
+        popover.set_child(Some(&container));
+        popover.set_parent(&self.status.spell_language);
+        popover.connect_closed(|p| p.unparent());
+        popover.popup();
+    }
+
+    fn apply_spell_language(self: &Rc<Self>, code: &str) {
+        let saved = self.edit_config_file(|text| {
+            let text = lemma_config::set_value(
+                text,
+                "spell",
+                "language",
+                lemma_config::ConfigValue::Str(code),
+            )?;
+            lemma_config::set_value(
+                &text,
+                "spell",
+                "enabled",
+                lemma_config::ConfigValue::Bool(true),
+            )
+        });
+        if saved.is_err() {
+            let mut cfg = (*self.config.get()).clone();
+            cfg.spell.language = code.to_owned();
+            cfg.spell.enabled = true;
+            self.set_config(Rc::new(cfg));
+        }
+        self.refresh_spell_status();
+    }
+
+    /// Toggles Focus / Zen Mode (`win.toggle-focus-mode`), collapsing sidebar, PDF preview and
+    /// agent panel while remembering their exact prior visibility to restore on toggle-off.
+    pub fn set_focus_mode(&self, on: bool) {
+        if on {
+            if self.focus_saved_panes.get().is_some() {
+                return;
+            }
+            self.focus_saved_panes.set(Some((
+                self.sidebar.split.shows_sidebar(),
+                self.pdf_pane.is_visible(),
+                self.agent.split.shows_sidebar(),
+            )));
+            self.sidebar.split.set_show_sidebar(false);
+            self.pdf_pane.set_visible(false);
+            self.agent.split.set_show_sidebar(false);
+        } else {
+            let Some((sidebar, pdf, agent)) = self.focus_saved_panes.take() else {
+                return;
+            };
+            self.sidebar.split.set_show_sidebar(sidebar);
+            self.pdf_pane.set_visible(pdf);
+            self.agent.split.set_show_sidebar(agent);
+        }
+        if let Some(action) = self
+            .window
+            .lookup_action("toggle-focus-mode")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&on.into());
+        }
+        if let Some(editor) = self.active_editor() {
+            editor.view().grab_focus();
+        }
     }
 
     fn refresh_vim_status(&self) {
@@ -1892,14 +2386,7 @@ impl WindowState {
 
     /// The project root for display, with the home directory shown as `~`.
     fn root_display(&self) -> String {
-        let root = self.workspace.root();
-        let path = root.path();
-        let home = self.paths.as_ref().map(|p| p.home.as_path());
-        match home.and_then(|h| path.strip_prefix(h).ok()) {
-            Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-            Some(rest) => format!("~/{}", rest.display()),
-            None => path.display().to_string(),
-        }
+        crate::fsutil::tilde_path(self.workspace.root().path())
     }
 
     // ----- actions and signals -----
@@ -1955,6 +2442,148 @@ impl WindowState {
             &self.agent.split,
             "show-sidebar",
         ));
+
+        let focus_mode = gio::SimpleAction::new_stateful("toggle-focus-mode", None, &false.into());
+        let state = Rc::downgrade(self);
+        focus_mode.connect_activate(move |_, _| {
+            if let Some(state) = state.upgrade() {
+                state.set_focus_mode(state.focus_saved_panes.get().is_none());
+            }
+        });
+        window.add_action(&focus_mode);
+        crate::app::describe_action(
+            "win.toggle-focus-mode",
+            "Focus Mode",
+            crate::app::ShortcutGroup::General,
+            None,
+        );
+        crate::app::set_default_accels(self, &[("win.toggle-focus-mode", &["<Control><Alt>f"])]);
+    }
+
+    /// Installs the right-click context menu on `tab_view` and its `"tab"` action group.
+    fn install_tab_context_menu(self: &Rc<Self>) {
+        let target: Rc<RefCell<Option<glib::WeakRef<adw::TabPage>>>> = Rc::new(RefCell::new(None));
+        let group = gio::SimpleActionGroup::new();
+
+        let add = |name: &str, f: fn(&Rc<WindowState>, &adw::TabPage)| -> gio::SimpleAction {
+            let action = gio::SimpleAction::new(name, None);
+            let (state, target) = (Rc::downgrade(self), target.clone());
+            action.connect_activate(move |_, _| {
+                if let Some(state) = state.upgrade()
+                    && let Some(page) = target.borrow().as_ref().and_then(|w| w.upgrade())
+                {
+                    f(&state, &page);
+                }
+            });
+            group.add_action(&action);
+            action
+        };
+
+        let save = add("save", |state, page| {
+            if let Some(editor) = state.editor_for_widget(&page.child()) {
+                state.save_document(editor.document());
+            }
+        });
+        let reopen_closed = add("reopen-closed", |state, _| {
+            state.reopen_closed_tab();
+        });
+        let toggle_pin = add("toggle-pin", |state, page| {
+            state.tab_view.set_page_pinned(page, !page.is_pinned());
+        });
+        let close = add("close", |state, page| {
+            if !page.is_pinned() {
+                state.tab_view.close_page(page);
+            }
+        });
+        let close_others = add("close-others", |state, page| {
+            let others: Vec<adw::TabPage> = (0..state.tab_view.n_pages())
+                .map(|i| state.tab_view.nth_page(i))
+                .filter(|p| p != page && !p.is_pinned())
+                .collect();
+            for p in others {
+                state.tab_view.close_page(&p);
+            }
+        });
+        let close_right = add("close-right", |state, page| {
+            let pos = state.tab_view.page_position(page);
+            let right: Vec<adw::TabPage> = ((pos + 1)..state.tab_view.n_pages())
+                .map(|i| state.tab_view.nth_page(i))
+                .filter(|p| !p.is_pinned())
+                .collect();
+            for p in right {
+                state.tab_view.close_page(&p);
+            }
+        });
+        let copy_path = add("copy-relative-path", |state, page| {
+            let Some(editor) = state.editor_for_widget(&page.child()) else {
+                return;
+            };
+            let doc = editor.document();
+            let root = state.workspace.root();
+            let relative = root
+                .relative(doc.path())
+                .unwrap_or_else(|| doc.path())
+                .display()
+                .to_string();
+            drop(root);
+            state.window.clipboard().set_text(&relative);
+            state.toast(&format!("Copied “{relative}”"));
+        });
+
+        self.window.insert_action_group("tab", Some(&group));
+
+        let menu = gio::Menu::new();
+        let file_section = gio::Menu::new();
+        file_section.append(Some("_Save"), Some("tab.save"));
+        menu.append_section(None, &file_section);
+        let pin_section = gio::Menu::new();
+        pin_section.append(Some("_Pin Tab"), Some("tab.toggle-pin"));
+        menu.append_section(None, &pin_section);
+        let path_section = gio::Menu::new();
+        path_section.append(Some("Copy Relative _Path"), Some("tab.copy-relative-path"));
+        menu.append_section(None, &path_section);
+        let close_section = gio::Menu::new();
+        close_section.append(Some("_Close Tab"), Some("tab.close"));
+        close_section.append(Some("Close _Other Tabs"), Some("tab.close-others"));
+        close_section.append(Some("Close Tabs to the _Right"), Some("tab.close-right"));
+        close_section.append(Some("Reopen _Closed Tab"), Some("tab.reopen-closed"));
+        menu.append_section(None, &close_section);
+        self.tab_view.set_menu_model(Some(&menu));
+
+        let state = Rc::downgrade(self);
+        self.tab_view.connect_setup_menu(move |view, page| {
+            let Some(page) = page else {
+                return;
+            };
+            target.replace(Some(page.downgrade()));
+            let pinned = page.is_pinned();
+            pin_section.remove_all();
+            pin_section.append(
+                Some(if pinned { "Un_pin Tab" } else { "_Pin Tab" }),
+                Some("tab.toggle-pin"),
+            );
+            toggle_pin.set_enabled(true);
+            close.set_enabled(!pinned);
+            let n = view.n_pages();
+            let pos = view.page_position(page);
+            let has_other_unpinned = (0..n)
+                .map(|i| view.nth_page(i))
+                .any(|p| &p != page && !p.is_pinned());
+            let has_right_unpinned = ((pos + 1)..n)
+                .map(|i| view.nth_page(i))
+                .any(|p| !p.is_pinned());
+            close_others.set_enabled(has_other_unpinned);
+            close_right.set_enabled(has_right_unpinned);
+            let (has_editor, has_closed) = state.upgrade().map_or((false, false), |s| {
+                (
+                    s.editor_for_widget(&page.child()).is_some(),
+                    !s.closed_tabs.borrow().is_empty(),
+                )
+            });
+            save.set_enabled(has_editor);
+            copy_path.set_enabled(has_editor);
+            reopen_closed.set_enabled(has_closed);
+        });
     }
 
     /// The M3 actions (WP3.0). Each runs its module's function, so the modules fill them in
@@ -2152,14 +2781,35 @@ impl WindowState {
     /// for [`SESSION_DEBOUNCE`] (nothing happens while saves are off). Modules with session
     /// state of their own call it too.
     pub fn session_changed(self: &Rc<Self>) {
-        if !self.session_saves_enabled() {
+        if !self.session_saves_enabled() || self.focus_saved_panes.get().is_some() {
             return;
         }
-        self.cancel_session_save();
+        self.session.last_dirty.set(Some(Instant::now()));
+        if self.session_timer.borrow().is_some() {
+            return;
+        }
+        self.schedule_session_timer(self.session.debounce.get());
+    }
+
+    fn schedule_session_timer(self: &Rc<Self>, delay: Duration) {
         let state = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(self.session.debounce.get(), move || {
-            if let Some(state) = state.upgrade() {
-                state.session_timer.take();
+        let timer = glib::timeout_add_local_once(delay, move || {
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            state.session_timer.take();
+            let Some(dirty_at) = state.session.last_dirty.get() else {
+                return;
+            };
+            let debounce = state.session.debounce.get();
+            if let Some(remaining) = debounce.checked_sub(dirty_at.elapsed())
+                && !remaining.is_zero()
+            {
+                state.schedule_session_timer(remaining);
+                return;
+            }
+            state.session.last_dirty.set(None);
+            if state.session_saves_enabled() {
                 session::save(&state);
             }
         });
@@ -2181,6 +2831,7 @@ impl WindowState {
     }
 
     fn cancel_session_save(&self) {
+        self.session.last_dirty.set(None);
         if let Some(timer) = self.session_timer.take() {
             timer.remove();
         }
@@ -2192,11 +2843,6 @@ impl WindowState {
     /// it; tests may point it at temporary ones).
     pub fn set_settings_files(&self, files: Option<SettingsFiles>) {
         self.settings_files.replace(files);
-    }
-
-    /// The settings files the app reads, if any.
-    pub fn settings_files(&self) -> Option<SettingsFiles> {
-        self.settings_files.borrow().clone()
     }
 
     /// The `config.toml` the app reads (`LEMMA_CONFIG`, else `~/.config/lemma/config.toml`);
@@ -2240,6 +2886,17 @@ impl WindowState {
 
     fn connect_signals(self: &Rc<Self>) {
         let state = Rc::downgrade(self);
+        self.tab_overview
+            .connect_local("create-tab", false, move |values| {
+                if let Ok(overview) = values[0].get::<adw::TabOverview>() {
+                    overview.set_open(false);
+                }
+                if let Some(state) = state.upgrade() {
+                    let _ = WidgetExt::activate_action(&state.window, "win.new-file", None);
+                }
+                Some(None::<adw::TabPage>.to_value())
+            });
+        let state = Rc::downgrade(self);
         self.tab_view.connect_selected_page_notify(move |_| {
             if let Some(state) = state.upgrade() {
                 state.refresh_status();
@@ -2249,11 +2906,97 @@ impl WindowState {
             }
         });
         let state = Rc::downgrade(self);
-        self.tab_view.connect_n_pages_notify(move |_| {
+        self.tab_view.connect_n_pages_notify(move |view| {
             if let Some(state) = state.upgrade() {
                 state.show_editor_page();
+                if view.n_pages() == 0 {
+                    crate::projects::refresh_recent_ui(&state);
+                }
             }
         });
+        let ctx_click = gtk::GestureClick::new();
+        ctx_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let state = Rc::downgrade(self);
+        ctx_click.connect_released(move |gesture, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            if let Some(widget) = gesture.widget()
+                && !widget.contains(x, y)
+            {
+                return;
+            }
+            if let Some(state) = state.upgrade()
+                && let Some(editor) = state.active_editor()
+                && pairs::enclosing_env(&editor, editor.cursor_offset())
+                    .is_some_and(|env| env.name != "document")
+            {
+                let _ = WidgetExt::activate_action(&state.window, "win.change-environment", None);
+            }
+        });
+        self.status.latex_context.add_controller(ctx_click);
+        let spell_click = gtk::GestureClick::new();
+        spell_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let state = Rc::downgrade(self);
+        spell_click.connect_released(move |gesture, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            if let Some(widget) = gesture.widget()
+                && !widget.contains(x, y)
+            {
+                return;
+            }
+            if let Some(state) = state.upgrade()
+                && state.active_editor().is_some()
+            {
+                state.show_spell_language_popover();
+            }
+        });
+        self.status.spell_language.add_controller(spell_click);
+        let state = Rc::downgrade(self);
+        self.window
+            .connect_action_state_changed(Some(spell::TOGGLE_ACTION), move |_, _, _| {
+                if let Some(state) = state.upgrade() {
+                    state.refresh_spell_status();
+                }
+            });
+        let pos_click = gtk::GestureClick::new();
+        pos_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let state = Rc::downgrade(self);
+        pos_click.connect_released(move |gesture, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            if let Some(widget) = gesture.widget()
+                && !widget.contains(x, y)
+            {
+                return;
+            }
+            if let Some(state) = state.upgrade()
+                && state.active_editor().is_some()
+            {
+                quick_open::show_goto_line(&state);
+            }
+        });
+        self.status.position.add_controller(pos_click);
+        let build_click = gtk::GestureClick::new();
+        build_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let state = Rc::downgrade(self);
+        build_click.connect_released(move |gesture, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            if let Some(widget) = gesture.widget()
+                && !widget.contains(x, y)
+            {
+                return;
+            }
+            if let Some(state) = state.upgrade() {
+                diagnostics_panel::reveal(&state);
+            }
+        });
+        self.status.build.add_controller(build_click);
         let state = Rc::downgrade(self);
         self.tab_view.connect_page_detached(move |_, page, _| {
             if let Some(state) = state.upgrade() {
@@ -2417,6 +3160,11 @@ impl WindowState {
     }
 
     fn close_request(self: &Rc<Self>) -> glib::Propagation {
+        // Restore panes collapsed by Focus Mode before capturing the session so quitting in Focus
+        // Mode never overwrites the user's normal layout.
+        if self.focus_saved_panes.get().is_some() {
+            self.set_focus_mode(false);
+        }
         // The session as the user left it: every tab is still there.
         self.save_session_now();
         if self.scripted || self.close_confirmed.get() {
@@ -2504,6 +3252,49 @@ impl WindowState {
 /// The action enabled only while the PDF pane has the focus.
 const PDF_SEARCH_ACTION: &str = "pdf-search";
 
+/// Status-bar label for the LaTeX context at `editor`'s cursor (enclosing environment and/or
+/// math mode, e.g. `align* · Display Math`, `proof`, `Math`, `Prose`), plus whether the cursor
+/// is inside a non-`document` environment (so clicking triggers `win.change-environment`).
+fn latex_context_info(editor: &Editor) -> Option<(String, bool)> {
+    let doc = editor.document();
+    let is_tex = doc
+        .path()
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("tex")
+                || e.eq_ignore_ascii_case("ltx")
+                || e.eq_ignore_ascii_case("latex")
+        });
+    if !is_tex || !doc.has_line_states() {
+        return None;
+    }
+    let offset = editor.cursor_offset();
+    let ctx = match doc.context_at_byte(offset) {
+        lemma_syntax::Context::CommandName { start } => {
+            let line = doc.line_index().line_of(offset);
+            let line_start = doc.line_index().line_start(line);
+            doc.context_at_byte(line_start + start as usize)
+        }
+        other => other,
+    };
+    let math_mode = match ctx {
+        lemma_syntax::Context::Math { display: true, .. } => Some("Display Math"),
+        lemma_syntax::Context::Math { display: false, .. } => Some("Math"),
+        _ => None,
+    };
+    let env_name = pairs::enclosing_env(editor, offset)
+        .filter(|env| env.name != "document")
+        .map(|env| env.name);
+    let result = match (env_name, math_mode) {
+        (Some(env), Some(mode)) => (format!("{env} · {mode}"), true),
+        (Some(env), None) => (env, true),
+        (None, Some(mode)) => (mode.to_owned(), false),
+        (None, None) => ("Prose".to_owned(), false),
+    };
+    Some(result)
+}
+
 /// The actions of the find bar and Go to Line, enabled only while an editor or the find bar has
 /// the focus and Vim is off (Ctrl+F is also `win.pdf-search`'s; Ctrl+G is the next match in the
 /// PDF's search entry).
@@ -2582,22 +3373,8 @@ fn can_create_next_to(path: &Path) -> bool {
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let name = path.file_name().map_or_else(
-        || "config.toml".into(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let tmp = dir.join(format!(".{name}.lemma-{}", std::process::id()));
-    let written = std::fs::write(&tmp, text).and_then(|()| {
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, path)
-    });
-    // A write that failed halfway (a full disk) leaves no temporary file behind either.
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    crate::fsutil::write_atomic_with_permissions(path, text.as_bytes(), perms)
 }
 
 /// True when `LEMMA_WINDOW_SIZE` sets the size of new windows (a testing aid): the app then
@@ -2615,6 +3392,22 @@ fn offscreen() -> bool {
 /// file name (`main.tex`); tabs that share a basename include as many parent path components as
 /// needed to tell them apart (`ch1/sec.tex`, `ch2/sec.tex`).
 pub fn disambiguated_tab_names(paths: &[&Path]) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    // Fast path: when every open tab has a unique basename (the common case), skip component
+    // splitting and multi-pass collision resolution.
+    let mut seen: std::collections::HashSet<&std::ffi::OsStr> =
+        std::collections::HashSet::with_capacity(paths.len());
+    let all_unique = paths
+        .iter()
+        .all(|p| p.file_name().is_some_and(|name| seen.insert(name)));
+    if all_unique {
+        return paths
+            .iter()
+            .map(|p| crate::fsutil::display_name(p))
+            .collect();
+    }
     let components: Vec<Vec<String>> = paths
         .iter()
         .map(|p| {
@@ -2665,8 +3458,14 @@ mod tab_name_tests {
 
     #[test]
     fn unique_basenames_stay_short() {
-        let paths = [Path::new("/proj/main.tex"), Path::new("/proj/ch1/intro.tex")];
-        assert_eq!(disambiguated_tab_names(&paths), vec!["main.tex", "intro.tex"]);
+        let paths = [
+            Path::new("/proj/main.tex"),
+            Path::new("/proj/ch1/intro.tex"),
+        ];
+        assert_eq!(
+            disambiguated_tab_names(&paths),
+            vec!["main.tex", "intro.tex"]
+        );
     }
 
     #[test]

@@ -1,27 +1,13 @@
 //! Lexical path helpers. TeX, latexmk and biber print paths relative to the build directory; these
 //! turn them into clean paths without touching the file system.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Drops `.` components and folds each `..` into the component before it.
 ///
 /// A leading `..` of a relative path is kept; `/..` is `/`.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                Some(Component::CurDir | Component::ParentDir) | None => out.push(".."),
-            },
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    lemma_core::path::normalize_lexical(path)
 }
 
 /// `path` joined to `base` when relative, then normalized.

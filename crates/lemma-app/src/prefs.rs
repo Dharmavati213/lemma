@@ -49,7 +49,7 @@ use adw::prelude::*;
 use lemma_config::{Config, ConfigValue};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -128,6 +128,19 @@ const AUTOSAVE: &[(&str, &str)] = &[
     ("idle", "Two Seconds After a Change"),
 ];
 
+/// The values of `[agent] backend` ([`lemma_config::AgentBackend::as_str`]) and their labels.
+const AGENT_BACKENDS: &[(&str, &str)] = &[
+    ("claude", "Claude Code"),
+    ("api", "Anthropic API"),
+    ("pi", "Pi"),
+    ("codex", "Codex"),
+    ("grok", "Grok Build"),
+    ("gemini", "Gemini CLI"),
+    ("opencode", "OpenCode"),
+    ("copilot", "GitHub Copilot"),
+    ("custom", "Custom Agent"),
+];
+
 /// Every page, group and setting of the dialog, in order.
 pub const PAGES: &[Page] = &[
     Page {
@@ -144,7 +157,56 @@ pub const PAGES: &[Page] = &[
                         subtitle: "",
                         kind: Kind::Font,
                     },
-                    switch("editor", "wrap", "Wrap Long Lines", "", |c| c.editor.wrap),
+                    switch(
+                        "editor",
+                        "wrap",
+                        "Wrap Long Lines",
+                        "Soft-wrap lines at the edge of the editor",
+                        |c| c.editor.wrap,
+                    ),
+                    Setting {
+                        section: "editor",
+                        key: "line_spacing",
+                        title: "Line Spacing",
+                        subtitle: "Extra pixels between wrapped and paragraph lines",
+                        kind: Kind::Number {
+                            get: |c| i64::from(c.editor.line_spacing),
+                            min: 0,
+                            max: 12,
+                            step: 1,
+                        },
+                    },
+                    switch(
+                        "editor",
+                        "show_right_margin",
+                        "Show Right Margin",
+                        "Draw a vertical guide line at the margin column",
+                        |c| c.editor.show_right_margin,
+                    ),
+                    Setting {
+                        section: "editor",
+                        key: "right_margin_position",
+                        title: "Right Margin Column",
+                        subtitle: "Column for the right-margin guide",
+                        kind: Kind::Number {
+                            get: |c| i64::from(c.editor.right_margin_position),
+                            min: 40,
+                            max: 160,
+                            step: 5,
+                        },
+                    },
+                    Setting {
+                        section: "editor",
+                        key: "math_tint",
+                        title: "Math Highlight Tint",
+                        subtitle: "Subtle background tint strength for math regions",
+                        kind: Kind::Number {
+                            get: |c| i64::from(c.editor.math_tint),
+                            min: 0,
+                            max: 30,
+                            step: 2,
+                        },
+                    },
                     switch(
                         "editor",
                         "equation_numbers",
@@ -175,7 +237,7 @@ pub const PAGES: &[Page] = &[
                         section: "editor",
                         key: "autosave",
                         title: "Save Automatically",
-                        subtitle: "",
+                        subtitle: "Save modified documents without pressing Ctrl+S",
                         kind: Kind::Choice {
                             get: |c| c.editor.autosave.as_str(),
                             options: AUTOSAVE,
@@ -264,9 +326,13 @@ pub const PAGES: &[Page] = &[
             Group {
                 title: "Spelling",
                 settings: &[
-                    switch("spell", "enabled", "Check Spelling", "", |c| {
-                        c.spell.enabled
-                    }),
+                    switch(
+                        "spell",
+                        "enabled",
+                        "Check Spelling",
+                        "Underline misspelled words in LaTeX text",
+                        |c| c.spell.enabled,
+                    ),
                     Setting {
                         section: "spell",
                         key: "language",
@@ -285,7 +351,13 @@ pub const PAGES: &[Page] = &[
             Group {
                 title: "Build",
                 settings: &[
-                    switch("build", "on_save", "Build on Save", "", |c| c.build.on_save),
+                    switch(
+                        "build",
+                        "on_save",
+                        "Build on Save",
+                        "Compile the document automatically whenever you save",
+                        |c| c.build.on_save,
+                    ),
                     switch(
                         "build",
                         "on_agent_turn_end",
@@ -398,13 +470,37 @@ pub const PAGES: &[Page] = &[
         groups: &[
             Group {
                 title: "Agent",
-                settings: &[switch(
-                    "agent",
-                    "notify_on_turn_end",
-                    "Notify When a Turn Ends",
-                    "A desktop notification while Lemma is in the background",
-                    |c| c.agent.notify_on_turn_end,
-                )],
+                settings: &[
+                    Setting {
+                        section: "agent",
+                        key: "backend",
+                        title: "Default Backend",
+                        subtitle: "Agent backend used when opening the agent pane",
+                        kind: Kind::Choice {
+                            get: |c| c.agent.backend.as_str(),
+                            options: AGENT_BACKENDS,
+                        },
+                    },
+                    Setting {
+                        section: "agent",
+                        key: "idle_stop_min",
+                        title: "Stop Idle Agent After",
+                        subtitle: "Minutes before stopping an idle ACP agent (0 to keep running)",
+                        kind: Kind::Number {
+                            get: |c| i64::from(c.agent.idle_stop_min),
+                            min: 0,
+                            max: 240,
+                            step: 5,
+                        },
+                    },
+                    switch(
+                        "agent",
+                        "notify_on_turn_end",
+                        "Notify When a Turn Ends",
+                        "A desktop notification while Lemma is in the background",
+                        |c| c.agent.notify_on_turn_end,
+                    ),
+                ],
             },
             Group {
                 title: "Local History",
@@ -552,16 +648,26 @@ enum Control {
     Language(adw::ComboRow, Rc<RefCell<Vec<String>>>),
 }
 
+/// A style scheme combo row (`editor.scheme_light` or `editor.scheme_dark`) and its scheme ids.
+struct SchemeControl {
+    key: &'static str,
+    row: adw::ComboRow,
+    ids: Rc<RefCell<Vec<String>>>,
+}
+
 /// An open Preferences dialog.
 struct Prefs {
     dialog: adw::PreferencesDialog,
     state: Weak<WindowState>,
     controls: RefCell<Vec<(&'static Setting, Control)>>,
+    color_style: RefCell<Option<adw::ComboRow>>,
+    schemes: RefCell<Vec<SchemeControl>>,
     /// True while the controls are being set from the configuration (nothing is written).
     syncing: Cell<bool>,
     /// Numbers waiting to be written, by `section.key`.
     pending: RefCell<HashMap<String, (glib::SourceId, i64)>>,
     hook: Cell<Option<HookId>>,
+    style_handler: RefCell<Option<glib::SignalHandlerId>>,
 }
 
 /// The open Preferences dialog of each window.
@@ -608,9 +714,12 @@ pub fn show(state: &Rc<WindowState>) {
             .build(),
         state: Rc::downgrade(state),
         controls: RefCell::new(Vec::new()),
+        color_style: RefCell::new(None),
+        schemes: RefCell::new(Vec::new()),
         syncing: Cell::new(false),
         pending: RefCell::new(HashMap::new()),
         hook: Cell::new(None),
+        style_handler: RefCell::new(None),
     });
     prefs.build(state);
     OPEN.with_borrow_mut(|open| open.push((state.window.downgrade(), prefs.clone())));
@@ -641,6 +750,9 @@ impl Prefs {
                 .title(page.title)
                 .icon_name(page.icon)
                 .build();
+            if n == 0 {
+                p.add(&self.appearance_group(state, writable));
+            }
             for group in page.groups {
                 let g = adw::PreferencesGroup::builder().title(group.title).build();
                 for setting in group.settings {
@@ -786,6 +898,98 @@ impl Prefs {
         }
     }
 
+    /// The Appearance group: session color style and light/dark editor syntax schemes.
+    fn appearance_group(
+        self: &Rc<Self>,
+        state: &Rc<WindowState>,
+        writable: bool,
+    ) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder().title("Appearance").build();
+
+        let style_row = adw::ComboRow::builder()
+            .title("Color Style")
+            .subtitle("Switch between light and dark appearance")
+            .use_underline(false)
+            .model(&gtk::StringList::new(&["Follow System", "Light", "Dark"]))
+            .build();
+        style_row.set_selected(color_scheme_index(
+            adw::StyleManager::default().color_scheme(),
+        ));
+        let weak = Rc::downgrade(self);
+        style_row.connect_selected_notify(move |row| {
+            let Some(prefs) = weak.upgrade() else {
+                return;
+            };
+            if prefs.syncing.get() {
+                return;
+            }
+            let scheme = match row.selected() {
+                1 => adw::ColorScheme::ForceLight,
+                2 => adw::ColorScheme::ForceDark,
+                _ => adw::ColorScheme::Default,
+            };
+            adw::StyleManager::default().set_color_scheme(scheme);
+        });
+        let weak = Rc::downgrade(self);
+        let handler = adw::StyleManager::default().connect_color_scheme_notify(move |mgr| {
+            if let Some(prefs) = weak.upgrade()
+                && let Some(row) = prefs.color_style.borrow().as_ref()
+            {
+                let idx = color_scheme_index(mgr.color_scheme());
+                if row.selected() != idx {
+                    let was = prefs.syncing.replace(true);
+                    row.set_selected(idx);
+                    prefs.syncing.set(was);
+                }
+            }
+        });
+        self.style_handler.replace(Some(handler));
+        self.color_style.replace(Some(style_row.clone()));
+        group.add(&style_row);
+
+        for (key, title, wanted) in [
+            (
+                "scheme_light",
+                "Light Color Scheme",
+                state.config.editor.scheme_light.as_str(),
+            ),
+            (
+                "scheme_dark",
+                "Dark Color Scheme",
+                state.config.editor.scheme_dark.as_str(),
+            ),
+        ] {
+            let ids = Rc::new(RefCell::new(Vec::new()));
+            let expression = gtk::PropertyExpression::new(
+                gtk::StringObject::static_type(),
+                None::<&gtk::Expression>,
+                "string",
+            );
+            let row = adw::ComboRow::builder()
+                .title(title)
+                .enable_search(true)
+                .expression(&expression)
+                .use_subtitle(true)
+                .sensitive(writable)
+                .build();
+            fill_schemes(&row, &ids, wanted);
+            let weak = Rc::downgrade(self);
+            let list = ids.clone();
+            row.connect_selected_notify(move |row| {
+                let id = list.borrow().get(row.selected() as usize).cloned();
+                if let (Some(prefs), Some(id)) = (weak.upgrade(), id) {
+                    prefs.write_key("editor", key, title, ConfigValue::Str(&id));
+                }
+            });
+            group.add(&row);
+            self.schemes
+                .borrow_mut()
+                .push(SchemeControl { key, row, ids });
+        }
+
+        group
+    }
+
     /// The group with the configuration file's path and Open button.
     fn file_group(&self, state: &Rc<WindowState>, writable: bool) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
@@ -794,7 +998,13 @@ impl Prefs {
         let path = state.config_file();
         let shown = path.as_deref().map_or_else(
             || "No configuration file (no home directory)".to_owned(),
-            |p| tilde(p, state.paths.as_ref().map(|p| p.home.as_path())),
+            |p| {
+                if state.paths.is_some() {
+                    crate::fsutil::tilde_path(p)
+                } else {
+                    p.display().to_string()
+                }
+            },
         );
         if !writable {
             group.set_description(Some(
@@ -895,23 +1105,49 @@ impl Prefs {
                 _ => {}
             }
         }
+        if let Some(row) = self.color_style.borrow().as_ref() {
+            let idx = color_scheme_index(adw::StyleManager::default().color_scheme());
+            if row.selected() != idx {
+                row.set_selected(idx);
+            }
+        }
+        for scheme in self.schemes.borrow().iter() {
+            let wanted = if scheme.key == "scheme_light" {
+                &config.editor.scheme_light
+            } else {
+                &config.editor.scheme_dark
+            };
+            let index = scheme.ids.borrow().iter().position(|id| id == wanted);
+            match index {
+                Some(i) if scheme.row.selected() as usize == i => {}
+                Some(i) => scheme.row.set_selected(i as u32),
+                None => {
+                    fill_schemes(&scheme.row, &scheme.ids, wanted);
+                    if let Some(i) = scheme.ids.borrow().iter().position(|id| id == wanted) {
+                        scheme.row.set_selected(i as u32);
+                    }
+                }
+            }
+        }
         self.syncing.set(false);
     }
 
     /// Writes `value` to `[setting.section] setting.key` (see the module docs).
     fn write(&self, setting: &Setting, value: ConfigValue<'_>) {
+        self.write_key(setting.section, setting.key, setting.title, value);
+    }
+
+    fn write_key(&self, section: &str, key: &str, title: &str, value: ConfigValue<'_>) {
         if self.syncing.get() {
             return;
         }
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let result = state.edit_config_file(|text| {
-            set_keeping_comments(text, setting.section, setting.key, value)
-        });
+        let result = state.edit_config_file(|text| set_keeping_comments(text, section, key, value));
         match result {
             Ok(()) => {
-                if (setting.section, setting.key) == ("editor", "vim")
+                if (section, key) == ("editor", "vim")
                     && let ConfigValue::Bool(on) = value
                     && state.vim_enabled() != on
                 {
@@ -919,8 +1155,8 @@ impl Prefs {
                 }
             }
             Err(e) => {
-                tracing::warn!("preferences: {}.{}: {e}", setting.section, setting.key);
-                let message = format!("Could not change “{}”: {e}", setting.title);
+                tracing::warn!("preferences: {section}.{key}: {e}");
+                let message = format!("Could not change “{title}”: {e}");
                 self.dialog.add_toast(
                     adw::Toast::builder()
                         .title(&message)
@@ -978,6 +1214,9 @@ impl Prefs {
 
     fn closed(&self) {
         self.flush();
+        if let Some(handler) = self.style_handler.take() {
+            adw::StyleManager::default().disconnect(handler);
+        }
         if let (Some(state), Some(hook)) = (self.state.upgrade(), self.hook.take()) {
             state.disconnect(hook);
         }
@@ -994,11 +1233,55 @@ impl Prefs {
     }
 }
 
-/// `path` with the home directory written as `~`.
-fn tilde(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rel) => format!("~/{}", rel.display()),
-        None => path.display().to_string(),
+fn color_scheme_index(scheme: adw::ColorScheme) -> u32 {
+    match scheme {
+        adw::ColorScheme::ForceLight | adw::ColorScheme::PreferLight => 1,
+        adw::ColorScheme::ForceDark | adw::ColorScheme::PreferDark => 2,
+        _ => 0,
+    }
+}
+
+/// Fills a syntax color scheme combo row from GtkSourceView's installed schemes, plus `wanted`
+/// when it is not installed; selects `wanted`.
+fn fill_schemes(row: &adw::ComboRow, ids: &Rc<RefCell<Vec<String>>>, wanted: &str) {
+    let manager = sourceview5::StyleSchemeManager::default();
+    let mut entries: Vec<(String, String)> = manager
+        .scheme_ids()
+        .into_iter()
+        .map(|id| {
+            let id = id.to_string();
+            let name = manager
+                .scheme(&id)
+                .map(|s| s.name().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.clone());
+            (name, id)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    entries.dedup_by(|a, b| a.1 == b.1);
+    if !wanted.is_empty() && !entries.iter().any(|(_, id)| id == wanted) {
+        entries.push((format!("{wanted} (not installed)"), wanted.to_owned()));
+    }
+    let names: Vec<String> = entries
+        .iter()
+        .map(|(name, id)| {
+            if name.eq_ignore_ascii_case(id) {
+                name.clone()
+            } else {
+                format!("{name} ({id})")
+            }
+        })
+        .collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    ids.replace(entries.into_iter().map(|(_, id)| id).collect());
+    row.set_model(Some(&gtk::StringList::new(&name_refs)));
+    if let Some(i) = ids.borrow().iter().position(|id| id == wanted) {
+        row.set_selected(i as u32);
     }
 }
 
@@ -1209,11 +1492,6 @@ pub fn open_file(state: &Rc<WindowState>) {
     open_config_file(state);
 }
 
-/// The configuration file Preferences writes (`state.config_file()`), for messages.
-pub fn config_path(state: &WindowState) -> Option<PathBuf> {
-    state.config_file()
-}
-
 /// `--demo prefs`: the dialog open on its first page, drawn.
 pub async fn run_demo(state: Rc<WindowState>) -> Result<(), String> {
     show(&state);
@@ -1341,12 +1619,18 @@ mod tests {
         }
         assert_eq!(PAGES.len(), 3);
         assert!(seen.len() >= 33, "{}", seen.len());
-        // Preferences lists every auto-save value.
+        // Preferences lists every auto-save value and every agent backend.
         let autosave: Vec<&str> = AUTOSAVE.iter().map(|(v, _)| *v).collect();
         let all: Vec<&str> = lemma_config::Autosave::ALL
             .iter()
             .map(|a| a.as_str())
             .collect();
         assert_eq!(autosave, all);
+        let backends: Vec<&str> = AGENT_BACKENDS.iter().map(|(v, _)| *v).collect();
+        let all_backends: Vec<&str> = lemma_config::AgentBackend::ALL
+            .iter()
+            .map(|b| b.as_str())
+            .collect();
+        assert_eq!(backends, all_backends);
     }
 }

@@ -81,6 +81,10 @@ use std::time::{Duration, Instant};
 
 /// How long the live preview waits after the last change or cursor move.
 pub const LIVE_DELAY: Duration = Duration::from_millis(400);
+/// How long an uncached live render runs before showing the subtle "Updating…" caption.
+const UPDATING_DELAY: Duration = Duration::from_millis(250);
+/// Gap between a hover formula picture and its compact "Copy PNG" icon button.
+const COPY_GAP: i32 = 6;
 /// The most pixel data the cache holds (besides its `[preview] cache` entries).
 pub const CACHE_BYTES: usize = 16 << 20;
 /// Formulas wider than this (logical pixels) are shown smaller.
@@ -585,15 +589,12 @@ fn follow_edit(doc: &Document, edit: &TextEdit) {
         else {
             return;
         };
-        let index = doc.line_index();
         // While GTK numbers lines differently (a lone `\r`), reading a line reads the whole
         // text: such an edit is not followed.
-        if doc
-            .buffer()
-            .is_some_and(|b| u32::try_from(b.line_count()).ok() != Some(index.line_count()))
-        {
+        if !doc.gtk_lines_match() {
             return;
         }
+        let index = doc.line_index();
         let line = index.line_of(edit.range.start);
         let line_start = index.line_start(line);
         drop(index);
@@ -610,31 +611,53 @@ fn follow_edit(doc: &Document, edit: &TextEdit) {
     });
 }
 
+/// Parses `% !TEX` magic comments and `\documentclass[...]{subfiles}` from the first lines of
+/// `doc` without copying the whole buffer.
+pub(crate) fn parse_doc_magic(doc: &Document) -> lemma_syntax::Magic {
+    const MAGIC_SCAN_LINES: u32 = 64;
+    if let Some(buffer) = doc.buffer()
+        && doc.gtk_lines_match()
+    {
+        let end = buffer
+            .iter_at_line(MAGIC_SCAN_LINES as i32)
+            .unwrap_or_else(|| buffer.end_iter());
+        let prefix = buffer.slice(&buffer.start_iter(), &end, true);
+        return lemma_syntax::parse_magic(&prefix);
+    }
+    doc.with_text(|text| {
+        let end = text
+            .match_indices('\n')
+            .nth(MAGIC_SCAN_LINES as usize - 1)
+            .map_or(text.len(), |(i, _)| i + 1);
+        lemma_syntax::parse_magic(&text[..end])
+    })
+}
+
 /// The root document of `doc` (see the module docs), or `None`: its `% !TEX root` or subfiles
 /// parent, else itself when it is a complete document, else a root of the project index that
 /// includes it, else the last build's root when `doc` is in its directory.
 pub fn root_for(state: &WindowState, doc: &DocRef) -> Option<PathBuf> {
-    let path = crate::workspace::normalize(doc.path());
+    let path = doc.path();
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let index = state.workspace.index.borrow();
-    let indexed = index.files.get(&path);
+    let indexed = index.files.get(path);
     let magic = match indexed {
         Some(file) => file.magic.clone(),
-        None => doc.with_text(lemma_syntax::parse_magic),
+        None => parse_doc_magic(doc),
     };
     if let Some(root) = magic.root.or(magic.subfiles_parent) {
         return Some(tex_path(&dir, &root));
     }
     let complete = indexed.is_some_and(|f| f.has_documentclass && f.has_begin_document);
     if complete || doc_info(doc).complete {
-        return Some(path);
+        return Some(path.to_path_buf());
     }
     let mut roots: Vec<&PathBuf> = index
         .files
         .iter()
-        .filter(|(p, f)| f.has_documentclass && f.has_begin_document && **p != path)
+        .filter(|(p, f)| f.has_documentclass && f.has_begin_document && p.as_path() != path)
         .map(|(p, _)| p)
-        .filter(|root| index.project_files(root).contains(&path))
+        .filter(|root| index.project_files(root).iter().any(|p| p == path))
         .collect();
     roots.sort();
     if let Some(root) = roots.first() {
@@ -686,15 +709,127 @@ fn request_for(
     pipeline: &Pipeline,
     formula: &Formula,
 ) -> Request {
-    let doc = editor.document();
+    request_for_doc(state, editor.document(), editor, pipeline, formula)
+}
+
+// ----- the hover -----
+
+fn provide(
+    state: &Weak<WindowState>,
+    editor: &Weak<Editor>,
+    ctx: &HoverCtx,
+) -> Option<HoverContent> {
+    let state = state.upgrade()?;
+    let editor = editor.upgrade()?;
+    if !state.config.preview.math_hover {
+        return None;
+    }
+    let (range, formula) = find_at(&ctx.document, ctx.offset, &state.config.preview.envs)?;
+    ctx.set_range(range);
+    let pipeline = pipeline(&state);
+    let request = request_for(&state, &editor, &pipeline, &formula);
+    let bound = state.config.preview.cache as usize;
+    if let Some(delivered) = pipeline.lookup(request.key, bound) {
+        return Some(HoverContent::Widget(content_widget(&delivered, &formula)));
+    }
+    let rx = pipeline.request(request);
+    Some(HoverContent::pending(async move {
+        let delivered = rx.recv().await.ok()?;
+        Some(HoverContent::Widget(content_widget(&delivered, &formula)))
+    }))
+}
+
+/// The popover content for a render: the picture (with compact Copy PNG button), or the error.
+fn content_widget(delivered: &Delivered, formula: &Formula) -> gtk::Widget {
+    match &**delivered {
+        Ok(picture) => {
+            let widget = FormulaPicture::with_copy_button(picture.clone(), &formula.text);
+            widget.set_margin_top(4);
+            widget.set_margin_bottom(4);
+            widget.set_margin_start(4);
+            widget.set_margin_end(4);
+            widget.upcast()
+        }
+        Err(error) => error_widget(error).upcast(),
+    }
+}
+
+/// Asynchronously renders an equation reference for `labels::hovers` when no PDF crop is
+/// available (dirty or unbuilt buffer). Gated on `[preview] math_hover`; falls back silently to
+/// `None` on any TeX error or missing TeX installation.
+pub(crate) async fn render_equation(
+    state: &Rc<WindowState>,
+    path: &Path,
+    lines: &[String],
+    label_offset: Option<usize>,
+) -> Option<FormulaPicture> {
+    if !state.config.preview.math_hover {
+        return None;
+    }
+    let formula = state
+        .workspace
+        .get(path)
+        .and_then(|doc| {
+            let offset = label_offset?;
+            find_at(&doc, offset, &state.config.preview.envs).map(|(_, f)| f)
+        })
+        .or_else(|| {
+            let text = lines.join("\n");
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let complete = (trimmed.starts_with("\\begin{") && trimmed.contains("\\end{"))
+                || (trimmed.starts_with("\\[") && trimmed.ends_with("\\]"))
+                || (trimmed.starts_with("$$") && trimmed.ends_with("$$"));
+            if !complete {
+                return None;
+            }
+            let env = trimmed
+                .strip_prefix("\\begin{")
+                .and_then(|rest| rest.split_once('}'))
+                .map(|(name, _)| name.trim().to_owned());
+            Some(Formula {
+                kind: lemma_preview::FormulaKind::Display,
+                text: trimmed.to_owned(),
+                start: Point::new(0, 0),
+                end: Point::new(0, 0),
+                env,
+            })
+        })?;
+    let editor = state.active_editor()?;
+    let pipeline = pipeline(state);
+    let request = match state.workspace.get(path) {
+        Some(doc) => request_for_doc(state, &doc, &editor, &pipeline, &formula),
+        None => request_for_path(state, path, &editor, &pipeline, &formula),
+    };
+    let bound = state.config.preview.cache as usize;
+    let delivered = match pipeline.lookup(request.key, bound) {
+        Some(d) => d,
+        None => pipeline.request(request).recv().await.ok()?,
+    };
+    match &*delivered {
+        Ok(picture) => Some(FormulaPicture::new(picture.clone(), &formula.text)),
+        Err(_) => None,
+    }
+}
+
+/// Like [`request_for`], for a specific open `doc` (using `scale_editor` for font/display scale).
+fn request_for_doc(
+    state: &WindowState,
+    doc: &DocRef,
+    scale_editor: &Editor,
+    pipeline: &Pipeline,
+    formula: &Formula,
+) -> Request {
     let own = doc_info(doc);
     let dir = doc.path().parent().unwrap_or(Path::new("/")).to_path_buf();
     let root = root_for(state, doc);
-    let (scale, device_scale) = scale_for(state, editor);
+    let (scale, device_scale) = scale_for(state, scale_editor);
     let mut defs = String::new();
     let mut disk_root = None;
     let (source, hash) = match &root {
-        Some(root) if *root == crate::workspace::normalize(doc.path()) && own.complete => {
+        Some(root) if root.as_path() == doc.path() && own.complete => {
             defs.push_str(&own.definitions);
             (
                 PreambleSource::Text(own.preamble.clone().expect("a complete document")),
@@ -716,7 +851,6 @@ fn request_for(
                 None if open.is_none() => {
                     defs.push_str(&own.definitions);
                     disk_root = Some(root.clone());
-                    // Unknown until a render read it: a key nothing is stored under.
                     let hash = pipeline
                         .disk_hashes
                         .borrow()
@@ -763,45 +897,62 @@ fn request_for(
     }
 }
 
-// ----- the hover -----
-
-fn provide(
-    state: &Weak<WindowState>,
-    editor: &Weak<Editor>,
-    ctx: &HoverCtx,
-) -> Option<HoverContent> {
-    let state = state.upgrade()?;
-    let editor = editor.upgrade()?;
-    if !state.config.preview.math_hover {
-        return None;
-    }
-    let (range, formula) = find_at(&ctx.document, ctx.offset, &state.config.preview.envs)?;
-    ctx.set_range(range);
-    let pipeline = pipeline(&state);
-    let request = request_for(&state, &editor, &pipeline, &formula);
-    let bound = state.config.preview.cache as usize;
-    if let Some(delivered) = pipeline.lookup(request.key, bound) {
-        return Some(HoverContent::Widget(content_widget(&delivered, &formula)));
-    }
-    let rx = pipeline.request(request);
-    Some(HoverContent::pending(async move {
-        let delivered = rx.recv().await.ok()?;
-        Some(HoverContent::Widget(content_widget(&delivered, &formula)))
-    }))
-}
-
-/// The popover content for a render: the picture, or the error.
-fn content_widget(delivered: &Delivered, formula: &Formula) -> gtk::Widget {
-    match &**delivered {
-        Ok(picture) => {
-            let widget = FormulaPicture::new(picture.clone(), &formula.text);
-            widget.set_margin_top(4);
-            widget.set_margin_bottom(4);
-            widget.set_margin_start(4);
-            widget.set_margin_end(4);
-            widget.upcast()
+/// Like [`request_for_doc`], for a closed file at `path` (using the project's root preamble).
+fn request_for_path(
+    state: &WindowState,
+    path: &Path,
+    scale_editor: &Editor,
+    pipeline: &Pipeline,
+    formula: &Formula,
+) -> Request {
+    let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let root = crate::labels::resolve::project_root(state, path);
+    let (scale, device_scale) = scale_for(state, scale_editor);
+    let mut defs = String::new();
+    let mut disk_root = None;
+    let open = state.workspace.get(&root);
+    let info = open.as_ref().map(doc_info);
+    let (source, hash) = match info.filter(|i| i.complete) {
+        Some(info) => {
+            defs.push_str(&info.definitions);
+            (
+                PreambleSource::Text(info.preamble.clone().expect("complete")),
+                info.preamble_hash,
+            )
         }
-        Err(error) => error_widget(error).upcast(),
+        None if root.is_file() => {
+            disk_root = Some(root.clone());
+            let hash = pipeline
+                .disk_hashes
+                .borrow()
+                .get(&root)
+                .copied()
+                .unwrap_or_else(|| {
+                    lemma_core::fnv1a64(&[b"unread root", root.as_os_str().as_encoded_bytes()])
+                });
+            (PreambleSource::Root, hash)
+        }
+        None => (PreambleSource::Default, preamble_hash(DEFAULT_PREAMBLE)),
+    };
+    let job = Job {
+        root: if matches!(source, PreambleSource::Default) {
+            None
+        } else {
+            Some(root)
+        },
+        dir,
+        preamble: source,
+        definitions: defs,
+        kind: formula.kind.clone(),
+        formula: formula.text.clone(),
+        scale,
+    };
+    let key = cache_key(hash, &job.definitions, &job.kind, &job.formula, job.scale);
+    Request {
+        key,
+        job,
+        disk_root,
+        device_scale,
     }
 }
 
@@ -870,6 +1021,7 @@ mod imp {
     #[derive(Default)]
     pub struct FormulaPicture {
         pub picture: RefCell<Option<Rc<Picture>>>,
+        pub copy_button: RefCell<Option<gtk::Button>>,
     }
 
     #[glib::object_subclass]
@@ -884,7 +1036,13 @@ mod imp {
         }
     }
 
-    impl ObjectImpl for FormulaPicture {}
+    impl ObjectImpl for FormulaPicture {
+        fn dispose(&self) {
+            if let Some(btn) = self.copy_button.borrow_mut().take() {
+                btn.unparent();
+            }
+        }
+    }
 
     impl WidgetImpl for FormulaPicture {
         fn request_mode(&self) -> gtk::SizeRequestMode {
@@ -897,12 +1055,30 @@ mod imp {
                 .borrow()
                 .as_ref()
                 .map_or((0.0, 0.0), |p| p.logical_size());
-            let size = match orientation {
+            let mut size = match orientation {
                 gtk::Orientation::Horizontal => w,
                 _ => h,
             }
             .ceil() as i32;
+            if let Some(btn) = self.copy_button.borrow().as_ref() {
+                let (_, bsize, _, _) = btn.measure(orientation, -1);
+                match orientation {
+                    gtk::Orientation::Horizontal => size += COPY_GAP + bsize,
+                    _ => size = size.max(bsize),
+                }
+            }
             (size, size, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            if let Some(btn) = self.copy_button.borrow().as_ref() {
+                let (_, bw, _, _) = btn.measure(gtk::Orientation::Horizontal, -1);
+                let (_, bh, _, _) = btn.measure(gtk::Orientation::Vertical, bw);
+                let bw = bw.min(width);
+                let bh = bh.min(height);
+                let alloc = gtk::Allocation::new((width - bw).max(0), 0, bw, bh);
+                btn.size_allocate(&alloc, -1);
+            }
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -911,8 +1087,12 @@ mod imp {
             };
             let widget = self.obj();
             let (w, h) = picture.logical_size();
-            // Centred in what the widget got (it may be given more than it asked for).
-            let x = ((f64::from(widget.width()) - w) / 2.0).max(0.0).round();
+            let avail_w = match self.copy_button.borrow().as_ref() {
+                Some(btn) => (widget.width() - btn.width() - COPY_GAP).max(0),
+                None => widget.width(),
+            };
+            // Centred in the formula area (the widget may be given more than it asked for).
+            let x = ((f64::from(avail_w) - w) / 2.0).max(0.0).round();
             let y = ((f64::from(widget.height()) - h) / 2.0).max(0.0).round();
             let rect = graphene::Rect::new(x as f32, y as f32, w as f32, h as f32);
             let color = widget.color();
@@ -923,7 +1103,7 @@ mod imp {
                 snapshot.append_color(&color, &rect);
                 snapshot.pop();
             } else {
-                let dark = luminance(&color) > 0.5;
+                let dark = crate::editor::rgba_luminance(&color) > 0.5;
                 if dark {
                     let (matrix, offset) = dark_transform();
                     snapshot.push_color_matrix(
@@ -935,6 +1115,9 @@ mod imp {
                 if dark {
                     snapshot.pop();
                 }
+            }
+            if let Some(btn) = self.copy_button.borrow().as_ref() {
+                widget.snapshot_child(btn, snapshot);
             }
         }
     }
@@ -960,29 +1143,44 @@ impl FormulaPicture {
         widget
     }
 
+    /// Like [`FormulaPicture::new`], with a compact non-focusable "Copy PNG" icon button at the
+    /// top-right (for hover popovers).
+    fn with_copy_button(picture: Rc<Picture>, source: &str) -> Self {
+        let widget = Self::new(picture.clone(), source);
+        let btn = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy formula as PNG")
+            .can_focus(false)
+            .focusable(false)
+            .focus_on_click(false)
+            .css_classes(["flat", "circular"])
+            .build();
+        btn.update_property(&[gtk::accessible::Property::Label("Copy formula as PNG")]);
+        let texture = picture.texture.clone();
+        btn.connect_clicked(move |btn| {
+            let png = texture.save_to_png_bytes();
+            let provider = gdk::ContentProvider::for_bytes("image/png", &png);
+            let _ = btn.clipboard().set_content(Some(&provider));
+        });
+        btn.set_parent(&widget);
+        widget.imp().copy_button.replace(Some(btn));
+        widget.queue_resize();
+        widget
+    }
+
     /// The picture shown.
     pub fn picture(&self) -> Option<Rc<Picture>> {
         self.imp().picture.borrow().clone()
     }
 }
 
-fn luminance(c: &gdk::RGBA) -> f32 {
-    0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
-}
-
 /// CSS `invert(1) hue-rotate(180deg)` as `push_color_matrix` arguments (GTK computes
 /// `transpose(matrix) · pixel + offset` on unpremultiplied RGBA): light and dark swap, hues stay.
 fn dark_transform() -> ([f32; 16], [f32; 4]) {
-    // hue-rotate(180°), row-major (CSS filter effects); the inversion makes it 1 − H·c.
-    let h: [[f32; 3]; 3] = [
-        [-0.574, 1.430, 0.144],
-        [0.426, 0.430, 0.144],
-        [0.426, 1.430, -0.856],
-    ];
     let mut m = [0.0f32; 16];
-    for (i, row) in h.iter().enumerate() {
+    for (i, row) in lemma_pdf::dark::HUE_180.iter().enumerate() {
         for (j, v) in row.iter().enumerate() {
-            // transpose(m)[i][j] = m[j][i] = −h[i][j]
+            // transpose(m)[i][j] = m[j][i] = −HUE_180[i][j]
             m[j * 4 + i] = -v;
         }
     }
@@ -1012,7 +1210,9 @@ struct Attached {
 struct CardWidgets {
     frame: gtk::Box,
     picture: gtk::Box,
+    error_row: gtk::Box,
     error: gtk::Label,
+    updating: gtk::Label,
 }
 
 fn attached(view: &TexView) -> Option<Rc<Attached>> {
@@ -1023,13 +1223,50 @@ fn attached(view: &TexView) -> Option<Rc<Attached>> {
     })
 }
 
-/// Called once per window after the M2 install hooks: follows `[preview] math_hover` (the
-/// provider is registered only while it is on) and `[preview] live` (the live preview's signals
-/// are connected only while it is on). Nothing else happens before the first hover.
+/// Called once per window after the M2 install hooks: registers `win.toggle-live-preview` and
+/// follows `[preview] math_hover` (the provider is registered only while it is on) and
+/// `[preview] live` (the live preview's signals are connected only while it is on). Nothing else
+/// happens before the first hover.
 pub fn install(state: &Rc<WindowState>) {
-    state.connect_config_changed(|state, file| {
+    let toggle = gio::SimpleAction::new_stateful(
+        "toggle-live-preview",
+        None,
+        &state.config.preview.live.to_variant(),
+    );
+    let weak = Rc::downgrade(state);
+    toggle.connect_change_state(move |action, value| {
+        let Some(on) = value.and_then(bool::from_variant) else {
+            return;
+        };
+        action.set_state(&on.to_variant());
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let saved = state.edit_config_file(|text| {
+            lemma_config::set_value(text, "preview", "live", lemma_config::ConfigValue::Bool(on))
+        });
+        if let Err(e) = saved {
+            tracing::info!("preview.live not saved: {e}");
+            let mut config = (*state.config.get()).clone();
+            config.preview.live = on;
+            state.set_config(Rc::new(config));
+        }
+    });
+    let toggle_ref = toggle.clone();
+    state.window.add_action(&toggle);
+    crate::app::describe_action(
+        "win.toggle-live-preview",
+        "Toggle Live Math Preview",
+        crate::app::ShortcutGroup::Editing,
+        None,
+    );
+    state.connect_config_changed(move |state, file| {
         if file != ConfigFile::Config {
             return;
+        }
+        let on = state.config.preview.live;
+        if toggle_ref.state().as_ref().and_then(bool::from_variant) != Some(on) {
+            toggle_ref.set_state(&on.to_variant());
         }
         for editor in state.editors() {
             if let Some(a) = attached(editor.view()) {
@@ -1110,6 +1347,10 @@ struct Live {
     /// The view's card widgets ([`Attached::card`]).
     widgets: Rc<RefCell<Option<CardWidgets>>>,
     timer: RefCell<Option<glib::SourceId>>,
+    /// Shows the subtle "Updating…" caption after [`UPDATING_DELAY`] during an uncached render.
+    updating_timer: RefCell<Option<glib::SourceId>>,
+    /// Deadline for the pending debounce timer so rapid cursor moves avoid GLib timer churn.
+    deadline: Cell<Option<Instant>>,
     signals: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
     /// The Vim context whose mode notifications are connected.
     vim: RefCell<Option<(sourceview5::VimIMContext, glib::SignalHandlerId)>>,
@@ -1122,7 +1363,9 @@ struct Live {
 struct LiveCard {
     frame: gtk::Box,
     picture: gtk::Box,
+    error_row: gtk::Box,
     error: gtk::Label,
+    updating: gtk::Label,
     /// Reserves the space (in the buffer's tag table while the live preview is on).
     tag: gtk::TextTag,
     /// The formula's start and end (marks follow edits).
@@ -1191,6 +1434,8 @@ fn sync_live(state: &Rc<WindowState>, a: &Rc<Attached>) {
         state: a.state.clone(),
         widgets: a.card.clone(),
         timer: RefCell::new(None),
+        updating_timer: RefCell::new(None),
+        deadline: Cell::new(None),
         signals: RefCell::new(Vec::new()),
         vim: RefCell::new(None),
         card: RefCell::new(None),
@@ -1222,20 +1467,38 @@ fn sync_live(state: &Rc<WindowState>, a: &Rc<Attached>) {
 }
 
 impl Live {
-    /// (Re)starts the [`LIVE_DELAY`] timer.
+    /// Sets the debounce deadline to [`LIVE_DELAY`] from now, arming a single GLib timer if none
+    /// is pending so rapid cursor moves create zero timer churn.
     fn schedule(self: &Rc<Self>) {
         self.watch_vim();
-        if let Some(timer) = self.timer.take() {
-            timer.remove();
+        self.deadline.set(Some(Instant::now() + LIVE_DELAY));
+        if self.timer.borrow().is_none() {
+            self.arm_timer(LIVE_DELAY);
         }
+    }
+
+    fn arm_timer(self: &Rc<Self>, delay: Duration) {
         let weak = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(LIVE_DELAY, move || {
+        let timer = glib::timeout_add_local_once(delay, move || {
             if let Some(live) = weak.upgrade() {
-                live.timer.take();
-                live.update();
+                live.on_timer();
             }
         });
         self.timer.replace(Some(timer));
+    }
+
+    fn on_timer(self: &Rc<Self>) {
+        self.timer.take();
+        let Some(deadline) = self.deadline.get() else {
+            return;
+        };
+        let now = Instant::now();
+        if now < deadline {
+            self.arm_timer((deadline - now).max(Duration::from_millis(1)));
+            return;
+        }
+        self.deadline.set(None);
+        self.update();
     }
 
     /// Follows Vim's mode (leaving insert mode hides the card at once).
@@ -1332,6 +1595,29 @@ impl Live {
             self.show(&range, &formula, &delivered);
             return;
         }
+        self.clear_updating();
+        let weak_timer = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(UPDATING_DELAY, move || {
+            if let Some(live) = weak_timer.upgrade() {
+                live.updating_timer.take();
+                if live.generation.get() != generation {
+                    return;
+                }
+                let shown = {
+                    let card = live.card.borrow();
+                    if let Some(card) = card.as_ref().filter(|c| c.frame.is_visible()) {
+                        card.updating.set_visible(true);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if shown {
+                    live.place();
+                }
+            }
+        });
+        self.updating_timer.replace(Some(timer));
         let rx = pipeline.request(request);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1344,6 +1630,7 @@ impl Live {
             if live.generation.get() != generation {
                 return;
             }
+            live.clear_updating();
             // Still the formula at the cursor?
             match live.formula_at_cursor() {
                 Some((now, f)) if now.start == range.start && f.text == formula.text => {
@@ -1355,8 +1642,20 @@ impl Live {
         });
     }
 
+    fn clear_updating(&self) {
+        if let Some(id) = self.updating_timer.take() {
+            id.remove();
+        }
+        if let Some(card) = self.card.borrow().as_ref()
+            && card.updating.is_visible()
+        {
+            card.updating.set_visible(false);
+        }
+    }
+
     /// Shows `delivered` in the card below the formula at `range`.
     fn show(&self, range: &Range<usize>, formula: &Formula, delivered: &Delivered) {
+        self.clear_updating();
         let Some(editor) = self.editor.upgrade() else {
             return;
         };
@@ -1386,7 +1685,9 @@ impl Live {
             self.card.replace(Some(LiveCard {
                 frame: widgets.frame,
                 picture: widgets.picture,
+                error_row: widgets.error_row,
                 error: widgets.error,
+                updating: widgets.updating,
                 tag,
                 start: buffer.create_mark(None, &start, true),
                 end: buffer.create_mark(None, &end, false),
@@ -1395,6 +1696,14 @@ impl Live {
         }
         let card = self.card.borrow();
         let card = card.as_ref().expect("created above");
+        // Clear any stale picture from a different formula (prevents cross-formula ghosting
+        // while keeping dimmed-stale retention for edits inside the same formula).
+        let same_formula = card.frame.is_visible() && buffer.iter_at_mark(&card.start) == start;
+        if !same_formula {
+            while let Some(child) = card.picture.first_child() {
+                card.picture.remove(&child);
+            }
+        }
         buffer.move_mark(&card.start, &start);
         buffer.move_mark(&card.end, &end);
         match &**delivered {
@@ -1406,7 +1715,9 @@ impl Live {
                     .append(&FormulaPicture::new(picture.clone(), &formula.text));
                 card.picture.set_opacity(1.0);
                 card.picture.set_visible(true);
+                card.error_row.set_visible(false);
                 card.error.set_visible(false);
+                card.frame.remove_css_class("has-error");
             }
             Err(e) => {
                 let stale = card.picture.first_child().is_some();
@@ -1414,6 +1725,9 @@ impl Live {
                 card.picture.set_opacity(0.45);
                 card.error.set_text(&e.to_string());
                 card.error.set_visible(true);
+                card.error_row.set_margin_top(if stale { 0 } else { 6 });
+                card.error_row.set_visible(true);
+                card.frame.add_css_class("has-error");
             }
         }
         card.frame.set_visible(true);
@@ -1431,8 +1745,10 @@ impl Live {
         };
         let view = editor.view();
         let buffer = editor.buffer();
+        let start = buffer.iter_at_mark(&card.start);
         let end = buffer.iter_at_mark(&card.end);
         let line = end.line();
+        let (_, card_w, _, _) = card.frame.measure(gtk::Orientation::Horizontal, -1);
         let (_, natural, _, _) = card.frame.measure(gtk::Orientation::Vertical, -1);
         let reserved = natural + 2 * LIVE_GAP;
         if card.line.get() != line || card.tag.pixels_below_lines() != reserved {
@@ -1449,19 +1765,24 @@ impl Live {
             buffer.apply_tag(&card.tag, &line_start, &line_end);
             card.line.set(line);
         }
-        // Below the text of the last display line of the formula.
+        // Below the text of the last display line of the formula, anchored to its start x.
         let mut last = end;
         if !last.ends_line() {
             last.forward_to_line_end();
         }
         let rect = view.iter_location(&last);
-        let x = view.left_margin() + 12;
+        let vis = view.visible_rect();
+        let min_x = view.left_margin();
+        let max_x = (vis.x() + vis.width() - card_w - view.right_margin()).max(min_x);
+        let x = view.iter_location(&start).x().clamp(min_x, max_x);
         view.move_overlay(&card.frame, x, rect.y() + rect.height() + LIVE_GAP);
     }
 
-    /// Hides the card and frees its space.
+    /// Hides the card, clears any cached formula picture, and frees its space.
     fn hide(&self) {
+        self.deadline.set(None);
         self.generation.set(self.generation.get() + 1);
+        self.clear_updating();
         let Some(editor) = self.editor.upgrade() else {
             return;
         };
@@ -1469,6 +1790,12 @@ impl Live {
         let Some(card) = card.as_ref() else {
             return;
         };
+        while let Some(child) = card.picture.first_child() {
+            card.picture.remove(&child);
+        }
+        card.error_row.set_visible(false);
+        card.error.set_visible(false);
+        card.frame.remove_css_class("has-error");
         if card.frame.is_visible() {
             card.frame.set_visible(false);
             super::remove_tag_everywhere(editor.buffer(), &card.tag);
@@ -1478,9 +1805,11 @@ impl Live {
 
     /// Disconnects everything and removes the card, its tag and its marks.
     fn stop(&self) {
+        self.deadline.set(None);
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
+        self.clear_updating();
         for (object, id) in self.signals.take() {
             object.disconnect(id);
         }
@@ -1518,23 +1847,51 @@ fn card_widgets() -> CardWidgets {
         .margin_start(10)
         .margin_end(10)
         .build();
+    picture.add_css_class("lemma-math-live-picture");
+    let error_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(10)
+        .margin_end(10)
+        .visible(false)
+        .build();
+    let error_icon = gtk::Image::builder()
+        .icon_name("dialog-warning-symbolic")
+        .valign(gtk::Align::Start)
+        .build();
+    error_icon.add_css_class("warning");
     let error = gtk::Label::builder()
         .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
         .max_width_chars(70)
+        .xalign(0.0)
+        .visible(false)
+        .build();
+    error.add_css_class("caption");
+    error.add_css_class("error");
+    error_row.append(&error_icon);
+    error_row.append(&error);
+    let updating = gtk::Label::builder()
+        .label("Updating…")
         .xalign(0.0)
         .margin_start(10)
         .margin_end(10)
         .margin_bottom(6)
         .visible(false)
         .build();
-    error.add_css_class("caption");
-    error.add_css_class("error");
+    updating.add_css_class("caption");
+    updating.add_css_class("dim-label");
     frame.append(&picture);
-    frame.append(&error);
+    frame.append(&error_row);
+    frame.append(&updating);
     CardWidgets {
         frame,
         picture,
+        error_row,
         error,
+        updating,
     }
 }
 

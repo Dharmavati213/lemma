@@ -25,6 +25,7 @@
 //! build and runs `latexmk -c` on the next build's thread before latexmk builds.
 
 use crate::diagnostics_panel::{self, DiagnosticsPanel, EditJournal, Problem};
+use crate::fsutil::{display_name, lock};
 use crate::saver::SaveError;
 use crate::window::WindowState;
 use adw::prelude::*;
@@ -41,7 +42,7 @@ use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Why a build was requested.
@@ -111,10 +112,6 @@ struct StopSlot {
 
 type SharedStop = Arc<Mutex<StopSlot>>;
 
-fn lock_stop(slot: &SharedStop) -> MutexGuard<'_, StopSlot> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 struct Finished {
     outcome: BuildOutcome,
     problems: Vec<Problem>,
@@ -180,14 +177,17 @@ struct Inner {
     /// The missing latexmk was toasted; automatic builds now only say so in the status bar.
     /// Cleared by a build whose latexmk started.
     latexmk_missing_told: Cell<bool>,
+    /// Whether saving a document automatically triggers a build (`win.toggle-auto-build`).
+    auto_build: Cell<bool>,
     diagnostics: DiagnosticsPanel,
     indicator: Indicator,
 }
 
-/// The header-bar build state: a spinner while building, then ✓ or ✗ with counts.
+/// The header-bar build state: a spinner with caption while building, then ✓ or ✗ with counts.
 struct Indicator {
     button: gtk::Button,
     spinner: adw::Spinner,
+    status_label: gtk::Label,
     icon: gtk::Image,
     errors: gtk::Label,
     warning_icon: gtk::Image,
@@ -221,6 +221,16 @@ impl BuildController {
     /// True while a request is being prepared or a build runs or waits.
     pub fn is_busy(&self) -> bool {
         self.inner.preparing.get() || self.inner.queue.borrow().is_running()
+    }
+
+    /// True when saving a document automatically triggers a build (`win.toggle-auto-build`).
+    pub fn auto_build_enabled(&self) -> bool {
+        self.inner.auto_build.get()
+    }
+
+    /// Enables or pauses automatic builds on save for this window and syncs `win.toggle-auto-build`.
+    pub fn set_auto_build(&self, on: bool) {
+        self.inner.set_auto_build(on);
     }
 
     /// The outcome of the last finished build.
@@ -266,6 +276,18 @@ impl BuildController {
 }
 
 impl Inner {
+    fn set_auto_build(&self, on: bool) {
+        self.auto_build.set(on);
+        if let Some(state) = self.state.upgrade()
+            && let Some(action) = state
+                .window
+                .lookup_action("toggle-auto-build")
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&on.into());
+        }
+    }
+
     /// [`BuildController::request`].
     fn request(self: &Rc<Self>, reason: Reason) {
         let inner = self.clone();
@@ -630,7 +652,7 @@ impl Inner {
             let mut running = self.running.borrow_mut();
             if let Some(running) = running.as_mut() {
                 running.stop_requested = true;
-                let mut slot = lock_stop(&running.stop);
+                let mut slot = lock(&running.stop);
                 slot.stopped = true;
                 if let Some(canceller) = &slot.canceller {
                     canceller.cancel();
@@ -701,6 +723,8 @@ impl Inner {
             let journal = self.waiting_journal.take();
             let clean = self.waiting_clean.take();
             self.start(next, self.waiting_reason.get(), journal, clean);
+        } else if let Some(pdf) = state.pdf.get() {
+            pdf.set_building(false);
         }
     }
 
@@ -754,6 +778,7 @@ impl Inner {
         let root = detection.root.ok_or("could not find the main document")?;
         if self.remembered_root.borrow().is_none() {
             self.remembered_root.replace(Some(root.clone()));
+            self.update_idle_build_tooltip(&state);
         }
         let outdir = state.config.build.outdir.clone();
         let (pdf, modified, stamp) = gio::spawn_blocking(move || {
@@ -783,6 +808,23 @@ impl Inner {
         Ok(pdf)
     }
 
+    fn update_idle_build_tooltip(&self, state: &WindowState) {
+        if self.running.borrow().is_some() {
+            return;
+        }
+        let target = self
+            .remembered_root
+            .borrow()
+            .as_deref()
+            .map(display_name)
+            .or_else(|| state.active_editor().map(|e| e.document().display_name()));
+        let tip = match target {
+            Some(name) => format!("Build {name} (F5)"),
+            None => "Build Document (F5)".to_owned(),
+        };
+        state.header.build_button.set_tooltip_text(Some(&tip));
+    }
+
     fn show_running(&self) {
         let Some(state) = self.state.upgrade() else {
             return;
@@ -805,10 +847,21 @@ impl Inner {
             building
         };
         state.status.build.set_text(&text);
+        if let Some(pdf) = state.pdf.get() {
+            pdf.set_building(true);
+        }
         let i = &self.indicator;
         i.button.set_visible(true);
         i.button.set_tooltip_text(Some(&text));
         i.spinner.set_visible(true);
+        i.status_label.set_text(if running.stop_requested {
+            "Stopping…"
+        } else if running.clean {
+            "Cleaning…"
+        } else {
+            "Building…"
+        });
+        i.status_label.set_visible(true);
         for widget in [
             i.icon.upcast_ref::<gtk::Widget>(),
             i.errors.upcast_ref(),
@@ -820,6 +873,9 @@ impl Inner {
         let button = &state.header.build_button;
         button.set_icon_name("media-playback-stop-symbolic");
         button.set_tooltip_text(Some("Stop Build (Shift+F5)"));
+        button
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label("Stop Build")]);
         button.set_action_name(Some("win.stop-build"));
     }
 
@@ -837,8 +893,11 @@ impl Inner {
         if self.running.borrow().is_none() {
             let button = &state.header.build_button;
             button.set_icon_name("media-playback-start-symbolic");
-            button.set_tooltip_text(Some("Build (F5)"));
             button.set_action_name(Some("win.build"));
+            button
+                .upcast_ref::<gtk::Widget>()
+                .update_property(&[gtk::accessible::Property::Label("Build Document")]);
+            self.update_idle_build_tooltip(state);
         }
         let (errors, warnings, bad_boxes) = self.diagnostics.counts();
         let text = status_text(outcome, errors, warnings);
@@ -856,6 +915,7 @@ impl Inner {
         i.button.set_visible(true);
         i.button.set_tooltip_text(Some(&tooltip));
         i.spinner.set_visible(false);
+        i.status_label.set_visible(false);
         for class in ["success", "error", "dim-label"] {
             i.icon.remove_css_class(class);
         }
@@ -1020,7 +1080,7 @@ fn run_build(
 ) {
     let started = |canceller: Canceller| {
         {
-            let mut slot = lock_stop(stop);
+            let mut slot = lock(stop);
             if slot.stopped {
                 canceller.cancel();
             }
@@ -1093,7 +1153,7 @@ fn run_build(
         problems,
         copy_error,
     })));
-    if dump && built {
+    if dump && built && !lock(stop).stopped {
         let started = Instant::now();
         match preamble::dump_preamble(request) {
             Ok(true) => tracing::info!(
@@ -1291,10 +1351,9 @@ fn index_project(root: &Path, index: &mut ProjectIndex) {
 /// The index of the file at `path`; empty when it is not a regular file, cannot be read or is
 /// larger than [`MAX_INDEXED_BYTES`].
 fn read_index(path: &Path) -> FileIndex {
-    match read_text(path, MAX_INDEXED_BYTES) {
-        Some((text, true)) => index_file(&text),
-        _ => FileIndex::default(),
-    }
+    crate::fsutil::read_regular_bounded(path, MAX_INDEXED_BYTES)
+        .map(|text| index_file(&text))
+        .unwrap_or_default()
 }
 
 /// The text of the regular file at `path` (symlinks followed), at most `cap` bytes, with invalid
@@ -1364,18 +1423,15 @@ fn existing_pdf(root: &Path, outdir: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
-}
-
 fn build_indicator() -> Indicator {
     let spinner = adw::Spinner::new();
+    let status_label = gtk::Label::builder()
+        .visible(false)
+        .css_classes(["caption", "dim-label"])
+        .build();
     let icon = gtk::Image::new();
     let errors = gtk::Label::builder()
-        .css_classes(["error", "numeric", "heading"])
+        .css_classes(["error", "numeric"])
         .build();
     let warning_icon = gtk::Image::builder()
         .icon_name("dialog-warning-symbolic")
@@ -1387,6 +1443,7 @@ fn build_indicator() -> Indicator {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     for widget in [
         spinner.upcast_ref::<gtk::Widget>(),
+        status_label.upcast_ref(),
         icon.upcast_ref(),
         errors.upcast_ref(),
         warning_icon.upcast_ref(),
@@ -1399,9 +1456,11 @@ fn build_indicator() -> Indicator {
         .visible(false)
         .css_classes(["flat", "lemma-build-indicator"])
         .build();
+    button.update_property(&[gtk::accessible::Property::Label("Build Status")]);
     Indicator {
         button,
         spinner,
+        status_label,
         icon,
         errors,
         warning_icon,
@@ -1440,6 +1499,7 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
         toast: RefCell::new(None),
         clean_next: Cell::new(false),
         latexmk_missing_told: Cell::new(false),
+        auto_build: Cell::new(state.config.build.on_save),
         diagnostics: DiagnosticsPanel::new(state),
         indicator,
     });
@@ -1467,10 +1527,52 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
         }
     });
     state.window.add_action(&clean);
-    set_default_accels(state, ACCELS);
+    let toggle_auto = gio::SimpleAction::new_stateful(
+        "toggle-auto-build",
+        None,
+        &state.config.build.on_save.into(),
+    );
+    let weak = Rc::downgrade(&inner);
+    toggle_auto.connect_activate(move |_, _| {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let next = !inner.auto_build.get();
+        inner.set_auto_build(next);
+        if let Some(state) = inner.state.upgrade() {
+            state.toast(if next {
+                "Build on save resumed"
+            } else {
+                "Build on save paused"
+            });
+        }
+    });
+    state.window.add_action(&toggle_auto);
+    crate::app::describe_action(
+        "win.toggle-auto-build",
+        "Build on Save",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+    let show_problems = gio::SimpleAction::new("show-problems", None);
+    let weak = Rc::downgrade(state);
+    show_problems.connect_activate(move |_, _| {
+        if let Some(state) = weak.upgrade() {
+            diagnostics_panel::reveal(&state);
+        }
+    });
+    state.window.add_action(&show_problems);
+    crate::app::describe_action(
+        "win.show-problems",
+        "Show Problems",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+    crate::app::set_default_accels(state, ACCELS);
 
-    // Switching project roots drops stale root detections and loads the new project's PDF when
-    // the preview still shows one from outside the new root.
+    // Switching project roots drops stale root detections, clears a stale build indicator while
+    // idle, and loads the new project's PDF when the preview still shows one from outside the
+    // new root.
     let weak = Rc::downgrade(&inner);
     state.connect_root_changed(move |state| {
         let Some(inner) = weak.upgrade() else {
@@ -1486,6 +1588,13 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
         {
             inner.remembered_root.replace(None);
         }
+        if inner.running.borrow().is_none() && !inner.preparing.get() {
+            inner.last.replace(None);
+            inner.last_root.replace(None);
+            inner.indicator.button.set_visible(false);
+            state.status.build.set_text("Not built");
+        }
+        inner.update_idle_build_tooltip(state);
         let stale_pdf = state
             .pdf
             .get()
@@ -1508,14 +1617,18 @@ pub fn install(state: &Rc<WindowState>) -> BuildController {
         let Some(inner) = weak.upgrade() else {
             return;
         };
+        if let Some(state) = inner.state.upgrade() {
+            inner.update_idle_build_tooltip(&state);
+        }
         let has_pdf = inner
             .state
             .upgrade()
             .and_then(|s| {
                 let root = s.workspace.root();
-                s.pdf
-                    .get()
-                    .map(|p| p.requested_pdf().is_some_and(|pdf| pdf.starts_with(root.path())))
+                s.pdf.get().map(|p| {
+                    p.requested_pdf()
+                        .is_some_and(|pdf| pdf.starts_with(root.path()))
+                })
             })
             .unwrap_or(true);
         if !has_pdf {
@@ -1558,13 +1671,6 @@ pub(crate) fn install_css_once(id: &'static str, css: &'static str) {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
-}
-
-/// Sets the default accelerators of actions the user did not rebind in `[keys]`. An empty
-/// override (no chord) and a valid one were applied by `app::set_accels`; an invalid one is
-/// ignored, as there, so the default stays.
-pub(crate) fn set_default_accels(state: &WindowState, accels: &[(&str, &[&str])]) {
-    crate::app::set_default_accels(state, accels);
 }
 
 #[cfg(test)]

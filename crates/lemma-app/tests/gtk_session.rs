@@ -1279,7 +1279,7 @@ fn scripted_runs() {
     let run = |extra: &[&str]| -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_lemma"))
             .arg(dir.join("main.tex"))
-            .args(["--quit-after-ms", "1500"])
+            .args(["--quit-after-ms", "1"])
             .args(extra)
             .env("LEMMA_CONFIG", "/dev/null")
             .env("LEMMA_LOG", "lemma_app::session=info")
@@ -1410,7 +1410,7 @@ fn reopen_runs() {
     let run = |args: &[&str]| -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_lemma"))
             .current_dir(&elsewhere)
-            .args(["--quit-after-ms", "1500"])
+            .args(["--quit-after-ms", "1"])
             .args(args)
             .env("LEMMA_CONFIG", "/dev/null")
             .env("LEMMA_LOG", "lemma_app::session=info")
@@ -1816,8 +1816,8 @@ fn recovery_copies() {
     recovery::set_enabled(&state, Some(true));
     recovery::set_delays(
         &state,
-        Duration::from_millis(150),
-        Duration::from_millis(700),
+        Duration::from_millis(100),
+        Duration::from_millis(200),
     );
     insert_at_start("y");
     assert!(recovery::is_scheduled(&state));
@@ -2741,7 +2741,7 @@ fn kill_editing_child(
             libc::kill(pid, ignored);
         }
         // A signal the app handles closes its window within milliseconds.
-        let closed = wait_for("closed", Duration::from_secs(2));
+        let closed = wait_for("closed", Duration::from_millis(300));
         let running = child.try_wait().unwrap().is_none();
         if closed || !running {
             let _ = child.kill();
@@ -2797,7 +2797,7 @@ fn recovery_child(file: std::ffi::OsString) -> ExitCode {
         // The document's recovery file has been looked for by then.
         let since = opened.get().unwrap_or_else(Instant::now);
         opened.set(Some(since));
-        if since.elapsed() < Duration::from_millis(500) {
+        if since.elapsed() < Duration::from_millis(150) {
             return glib::ControlFlow::Continue;
         }
         let buffer = view.buffer();

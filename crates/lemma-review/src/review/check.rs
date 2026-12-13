@@ -67,7 +67,10 @@ pub(super) fn check_model(r: &FileReview, current: &str) -> Result<(), String> {
         if h.cur_bytes.start < cur || h.base_bytes.start < base {
             return Err(format!("hunk {k} overlaps its predecessor: {h:?}"));
         }
-        if current.get(cur..h.cur_bytes.start) != r.baseline.get(base..h.base_bytes.start) {
+        if current
+            .get(cur..h.cur_bytes.start)
+            .is_none_or(|gap| !r.baseline.range_eq(base..h.base_bytes.start, gap))
+        {
             return Err(format!("gap before hunk {k} differs"));
         }
         if current.get(h.cur_bytes.clone()) != Some(m.new_text.as_str()) {
@@ -75,11 +78,11 @@ pub(super) fn check_model(r: &FileReview, current: &str) -> Result<(), String> {
                 "hunk {k} new_text is not current[cur_bytes]: {h:?} {m:?}"
             ));
         }
-        if r.baseline.get(h.base_bytes.clone()) != Some(h.old_text.as_str()) {
+        if !r.baseline.range_eq(h.base_bytes.clone(), &h.old_text) {
             return Err(format!("hunk {k} old_text is not baseline[base_bytes]"));
         }
         let cur_line = to_u32(count_newlines(&current.as_bytes()[..h.cur_bytes.start]));
-        let base_line = to_u32(count_newlines(&r.baseline.as_bytes()[..h.base_bytes.start]));
+        let base_line = to_u32(r.baseline.count_newlines(0..h.base_bytes.start));
         if h.cur_lines != line_span(cur_line, &m.new_text)
             || h.base_lines != line_span(base_line, &h.old_text)
         {
@@ -91,7 +94,10 @@ pub(super) fn check_model(r: &FileReview, current: &str) -> Result<(), String> {
         cur = h.cur_bytes.end;
         base = h.base_bytes.end;
     }
-    if current.get(cur..) != r.baseline.get(base..) {
+    if current
+        .get(cur..)
+        .is_none_or(|tail| !r.baseline.range_eq(base..r.baseline.len(), tail))
+    {
         return Err("text after the last hunk differs".into());
     }
     if r.expected_len() != current.len() {

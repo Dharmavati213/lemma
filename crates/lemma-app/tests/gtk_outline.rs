@@ -1532,10 +1532,8 @@ mod real_clicks {
     //! with the arrow is remembered when the row is made again.
 
     use super::*;
+    use broadway_input::Browser;
     use gtk::gdk;
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::sync::{Arc, Mutex};
 
     pub fn parent() {
         broadway_input::run_child("outline_real_clicks_child", 17);
@@ -1546,15 +1544,16 @@ mod real_clicks {
         f.open("main.tex");
         f.show_outline();
         f.wait_tree("the project", |tree| tree == GOLDEN_PROJ);
-        let mut mouse = Mouse::connect();
-        common::pump_until(TIMEOUT, || mouse.window_surface().is_some());
+        let mut browser = Browser::connect_drawing();
+        browser.settle = Duration::from_millis(40);
+        common::pump_until(TIMEOUT, || browser.window_surface().is_some());
         let window = f.state.window.clone();
         // A click on the title of "3 Descent" goes to its line.
         let editor = f.state.active_editor().unwrap();
         assert!(editor.place_cursor_at(0));
         f.settle_follow();
         let title = label_in_outline(&f, "Descent").expect("the row's title");
-        mouse.click_widget(&window, &title);
+        browser.click_widget(&title, &window);
         f.wait_cursor("main.tex", f.line_of("main.tex", "\\section{Descent}"));
         common::pump_until(TIMEOUT, || editor.view().has_focus());
         // A click on the arrow of "2 The Yoneda lemma" collapses it and goes nowhere.
@@ -1564,7 +1563,7 @@ mod real_clicks {
         f.settle_follow();
         let arrow =
             arrow_of(&label_in_outline(&f, "The Yoneda lemma").unwrap()).expect("the row's arrow");
-        mouse.click_widget(&window, &arrow);
+        browser.click_widget(&arrow, &window);
         common::pump_until(TIMEOUT, || {
             is_expanded(&f.state, "2 The Yoneda lemma") == Some(false)
         });
@@ -1579,7 +1578,7 @@ mod real_clicks {
         assert_eq!(is_expanded(&f.state, "2 The Yoneda lemma"), Some(false));
         // Its arrow again: expanded, the lemma is back.
         let arrow = arrow_of(&label_in_outline(&f, "The Yoneda lemma").unwrap()).unwrap();
-        mouse.click_widget(&window, &arrow);
+        browser.click_widget(&arrow, &window);
         common::pump_until(TIMEOUT, || {
             rows(&f.state)
                 .iter()
@@ -1590,22 +1589,22 @@ mod real_clicks {
         common::pump_until(TIMEOUT, || window.is_active());
         assert!(outline::focus_row(&f.state, "3 Descent"));
         common::pump_for(Duration::from_millis(50));
-        mouse.key(gdk::Key::Left);
+        browser.key(gdk::Key::Left, 0);
         common::pump_until(TIMEOUT, || {
             is_expanded(&f.state, "3 Descent") == Some(false)
         });
-        mouse.key(gdk::Key::Right);
+        browser.key(gdk::Key::Right, 0);
         common::pump_until(TIMEOUT, || is_expanded(&f.state, "3 Descent") == Some(true));
-        mouse.key(gdk::Key::Right);
+        browser.key(gdk::Key::Right, 0);
         common::pump_until(TIMEOUT, || {
             selected_row(&f.state).as_deref() == Some("Definition 3.1")
         });
-        mouse.key(gdk::Key::Left);
+        browser.key(gdk::Key::Left, 0);
         common::pump_until(TIMEOUT, || {
             selected_row(&f.state).as_deref() == Some("3 Descent")
         });
-        mouse.key(gdk::Key::Down);
-        mouse.key(gdk::Key::Return);
+        browser.key(gdk::Key::Down, 0);
+        browser.key(gdk::Key::Return, 0);
         f.wait_cursor("main.tex", f.line_of("main.tex", "\\begin{definition}"));
         // Typing on the list filters it; Enter goes to the best match.
         assert!(label_in_outline(&f, "Introduction").is_some());
@@ -1613,13 +1612,13 @@ mod real_clicks {
         assert!(outline::focus_row(&f.state, "1 Introduction"));
         common::pump_for(Duration::from_millis(50));
         for key in [gdk::Key::f, gdk::Key::p, gdk::Key::q] {
-            mouse.key(key);
+            browser.key(key, 0);
         }
         common::pump_until(TIMEOUT, || {
             filter_results(&f.state).0.first().map(String::as_str)
                 == Some("Theorem 3.2 (fpqc descent)")
         });
-        mouse.key(gdk::Key::Return);
+        browser.key(gdk::Key::Return, 0);
         f.wait_cursor("main.tex", f.line_of("main.tex", "\\begin{theorem}[fpqc"));
     }
 
@@ -1678,277 +1677,5 @@ mod real_clicks {
             out.push(w);
         }
         out
-    }
-
-    const ENTER: i32 = 0;
-    const POINTER_MOVE: i32 = 2;
-    const BUTTON_PRESS: i32 = 3;
-    const BUTTON_RELEASE: i32 = 4;
-    const KEY_PRESS: i32 = 7;
-    const KEY_RELEASE: i32 = 8;
-    const ROUNDTRIP_NOTIFY: i32 = 14;
-    const BUTTON1_MASK: i32 = 1 << 8;
-
-    /// A browser client of the daemon that sends pointer events (the key client of
-    /// `broadway_input` sends keys only) and answers the roundtrips, so frames are drawn.
-    /// The surfaces of the display: (id, x, y, width, height).
-    type Surfaces = Arc<Mutex<Vec<(i32, i32, i32, i32, i32)>>>;
-
-    struct Mouse {
-        writer: Arc<Mutex<TcpStream>>,
-        /// The surfaces, from the display stream.
-        surfaces: Surfaces,
-        time: i32,
-    }
-
-    impl Mouse {
-        fn connect() -> Self {
-            let port: u16 = std::env::var(broadway_input::CHILD_PORT_ENV)
-                .expect("in the child")
-                .parse()
-                .unwrap();
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            write!(
-                stream,
-                "GET /socket HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
-                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: broadway\r\n\
-                 Origin: http://127.0.0.1:{port}\r\n\r\n"
-            )
-            .unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0u8];
-            while !head.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).expect("handshake");
-                head.push(byte[0]);
-            }
-            assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
-            let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
-            let surfaces: Surfaces = Arc::default();
-            let (answers, known) = (writer.clone(), surfaces.clone());
-            std::thread::spawn(move || {
-                let mut reader = stream;
-                while let Ok(message) = read_message(&mut reader) {
-                    for command in commands(&message) {
-                        match command {
-                            Command::Roundtrip(id, tag) => {
-                                send(&answers, &[ROUNDTRIP_NOTIFY, 0, 0, id, tag]);
-                            }
-                            Command::Surface(id, x, y, w, h) => {
-                                let mut known = known.lock().unwrap();
-                                known.retain(|s| s.0 != id);
-                                known.push((id, x, y, w, h));
-                            }
-                            Command::Move(id, pos, size) => {
-                                let mut known = known.lock().unwrap();
-                                if let Some(s) = known.iter_mut().find(|s| s.0 == id) {
-                                    if let Some((x, y)) = pos {
-                                        (s.1, s.2) = (x, y);
-                                    }
-                                    if let Some((w, h)) = size {
-                                        (s.3, s.4) = (w, h);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-            Self {
-                writer,
-                surfaces,
-                time: 1000,
-            }
-        }
-
-        /// The largest surface (the window): id and position.
-        fn window_surface(&self) -> Option<(i32, i32, i32)> {
-            let surfaces = self.surfaces.lock().unwrap();
-            surfaces
-                .iter()
-                .max_by_key(|s| s.3 * s.4)
-                .map(|s| (s.0, s.1, s.2))
-        }
-
-        /// Clicks button 1 on the middle of `widget` (enter, move, press, release).
-        fn click_widget(&mut self, window: &adw::ApplicationWindow, widget: &gtk::Widget) {
-            let middle = gtk::graphene::Point::new(
-                widget.width() as f32 / 2.0,
-                widget.height() as f32 / 2.0,
-            );
-            let point = widget
-                .compute_point(window, &middle)
-                .expect("the widget is in the window");
-            let (dx, dy) = window.native().unwrap().surface_transform();
-            let (x, y) = (
-                (f64::from(point.x()) + dx).round() as i32,
-                (f64::from(point.y()) + dy).round() as i32,
-            );
-            let (id, sx, sy) = self.window_surface().expect("the window's surface");
-
-            let (rx, ry) = (sx + x, sy + y);
-            let mut event = |kind: i32, state: i32, extra: &[i32]| {
-                self.time += 20;
-                let mut words = vec![kind, 0, self.time, id, id, rx, ry, x, y, state];
-                words.extend_from_slice(extra);
-                send(&self.writer, &words);
-                common::pump_for(Duration::from_millis(30));
-            };
-            event(ENTER, 0, &[0]);
-            event(POINTER_MOVE, 0, &[]);
-            event(BUTTON_PRESS, BUTTON1_MASK, &[1]);
-            event(BUTTON_RELEASE, 0, &[1]);
-            common::pump_for(Duration::from_millis(100));
-        }
-
-        /// Presses and releases `key` (no modifiers) in the focused window.
-        fn key(&mut self, key: gdk::Key) {
-            use glib::translate::IntoGlib;
-            let keysym = i32::try_from(key.into_glib()).unwrap();
-            self.time += 20;
-            send(&self.writer, &[KEY_PRESS, 0, self.time, keysym, 0]);
-            send(&self.writer, &[KEY_RELEASE, 0, self.time + 5, keysym, 0]);
-            common::pump_for(Duration::from_millis(40));
-        }
-    }
-
-    enum Command {
-        Roundtrip(i32, i32),
-        Surface(i32, i32, i32, i32, i32),
-        Move(i32, Option<(i32, i32)>, Option<(i32, i32)>),
-    }
-
-    /// The commands of a display-stream message this client cares about (the op layout of
-    /// `broadway_input`'s parser).
-    fn commands(message: &[u8]) -> Vec<Command> {
-        let mut found = Vec::new();
-        let mut pos = 0usize;
-        let u16_at = |p: usize| {
-            message
-                .get(p..p + 2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        };
-        let i16_at = |p: usize| u16_at(p).map(|v| i32::from(v as i16));
-        let u32_at = |p: usize| {
-            message
-                .get(p..p + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        while pos + 5 <= message.len() {
-            let op = message[pos];
-            pos += 5;
-            let size = match op {
-                0 => 3,
-                1 | 10 => 0,
-                2 => {
-                    if let (Some(id), Some(x), Some(y), Some(w), Some(h)) = (
-                        u16_at(pos),
-                        i16_at(pos + 2),
-                        i16_at(pos + 4),
-                        u16_at(pos + 6),
-                        u16_at(pos + 8),
-                    ) {
-                        found.push(Command::Surface(
-                            i32::from(id),
-                            x,
-                            y,
-                            i32::from(w),
-                            i32::from(h),
-                        ));
-                    }
-                    10
-                }
-                3..=7 | 12 => 2,
-                9 => 4,
-                8 => {
-                    let (Some(id), Some(&flags)) = (u16_at(pos), message.get(pos + 2)) else {
-                        break;
-                    };
-                    let mut at = pos + 3;
-                    let mut position = None;
-                    let mut size = None;
-                    if flags & 1 != 0 {
-                        position = i16_at(at).zip(i16_at(at + 2));
-                        at += 4;
-                    }
-                    if flags & 2 != 0 {
-                        size = u16_at(at)
-                            .zip(u16_at(at + 2))
-                            .map(|(w, h)| (i32::from(w), i32::from(h)));
-                    }
-                    found.push(Command::Move(i32::from(id), position, size));
-                    3 + if flags & 1 != 0 { 4 } else { 0 } + if flags & 2 != 0 { 4 } else { 0 }
-                }
-                13 => match u32_at(pos + 4) {
-                    Some(n) => 8 + n as usize,
-                    None => break,
-                },
-                14 => 4,
-                15 => match u32_at(pos + 2) {
-                    Some(n) => 6 + 4 * n as usize,
-                    None => break,
-                },
-                16 => {
-                    if let (Some(id), Some(tag)) = (u16_at(pos), u32_at(pos + 2)) {
-                        found.push(Command::Roundtrip(i32::from(id), tag as i32));
-                    }
-                    6
-                }
-                _ => break,
-            };
-            pos += size;
-        }
-        found
-    }
-
-    fn send(writer: &Mutex<TcpStream>, words: &[i32]) {
-        let payload: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        let mask = [0x5a, 0x17, 0xc3, 0x08];
-        let mut frame = vec![0x82, 0x80 | u8::try_from(payload.len()).unwrap()];
-        frame.extend_from_slice(&mask);
-        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        if let Ok(mut stream) = writer.lock() {
-            let _ = stream.write_all(&frame);
-        }
-    }
-
-    fn read_message(reader: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-        let mut message = Vec::new();
-        loop {
-            let mut head = [0u8; 2];
-            reader.read_exact(&mut head)?;
-            let (fin, opcode) = (head[0] & 0x80 != 0, head[0] & 0x0f);
-            let mut len = u64::from(head[1] & 0x7f);
-            if len == 126 {
-                let mut ext = [0u8; 2];
-                reader.read_exact(&mut ext)?;
-                len = u64::from(u16::from_be_bytes(ext));
-            } else if len == 127 {
-                let mut ext = [0u8; 8];
-                reader.read_exact(&mut ext)?;
-                len = u64::from_be_bytes(ext);
-            }
-            let mut mask = [0u8; 4];
-            if head[1] & 0x80 != 0 {
-                reader.read_exact(&mut mask)?;
-            }
-            let mut payload = vec![0u8; usize::try_from(len).unwrap_or(0)];
-            reader.read_exact(&mut payload)?;
-            if head[1] & 0x80 != 0 {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i % 4];
-                }
-            }
-            if opcode == 0x8 {
-                return Err(std::io::ErrorKind::ConnectionAborted.into());
-            }
-            if opcode >= 0x8 {
-                continue;
-            }
-            message.extend_from_slice(&payload);
-            if fin {
-                return Ok(message);
-            }
-        }
     }
 }

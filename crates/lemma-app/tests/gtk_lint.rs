@@ -36,6 +36,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 fn main() -> ExitCode {
+    spell_tests::setup_test_dictionary();
     let ignored = std::env::args().any(|a| a == "--ignored" || a == "--include-ignored");
     let mut tests: Vec<common::Test> = vec![
         ("lint_on_open_and_save_follows_edits", lint_open_and_save),
@@ -86,6 +87,9 @@ fn main() -> ExitCode {
             word_count_stops_with_the_window,
         ),
     ];
+    tests.extend_from_slice(regress_b::TESTS);
+    tests.extend_from_slice(regress_b_unit::TESTS);
+    spell_tests::append_tests(&mut tests);
     if ignored {
         tests.push(("perf_problems_long_list", perf_long_list));
         tests.push((
@@ -1461,8 +1465,12 @@ fn perf_long_list() {
             f.state.sidebar.show_page(lemma_app::window::PAGE_OUTLINE);
         }
         assert!(block_on(testmode::wait_for_frames(&f.state.window, 1)));
+        #[cfg(not(debug_assertions))]
+        const RUNS: usize = 5;
+        #[cfg(debug_assertions)]
+        const RUNS: usize = 1;
         let (mut set, mut longest, mut work) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..5 {
+        for _ in 0..RUNS {
             common::pump_for(Duration::from_millis(100));
             let replacement = problems.clone();
             let frames = painted.get();
@@ -1485,7 +1493,8 @@ fn perf_long_list() {
         set.sort();
         longest.sort();
         work.sort();
-        (set[2], longest[2], work[2], rows(&f))
+        let mid = RUNS / 2;
+        (set[mid], longest[mid], work[mid], rows(&f))
     };
     let (hidden_set, hidden_step, hidden_work, hidden_rows) = measure(false);
     let (shown_set, shown_step, shown_work, shown_rows) = measure(true);
@@ -1552,7 +1561,11 @@ fn perf_problems_from_many_files() {
             source: DiagSource::Tex,
         })
         .collect();
-    let mut times: Vec<Duration> = (0..5)
+    #[cfg(not(debug_assertions))]
+    const RUNS: usize = 5;
+    #[cfg(debug_assertions)]
+    const RUNS: usize = 1;
+    let mut times: Vec<Duration> = (0..RUNS)
         .map(|_| {
             let started = std::time::Instant::now();
             let problems =
@@ -1563,13 +1576,15 @@ fn perf_problems_from_many_files() {
         })
         .collect();
     times.sort();
+    let mid = RUNS / 2;
     println!(
         "perf_problems_from_many_files: 24000 diagnostics in 300 files: median {:.2?}, max \
          {:.2?}",
-        times[2], times[4]
+        times[mid],
+        times[RUNS - 1]
     );
     if !cfg!(debug_assertions) {
-        assert!(times[2] <= Duration::from_millis(60), "{times:?}");
+        assert!(times[mid] <= Duration::from_millis(60), "{times:?}");
     }
 }
 
@@ -1885,4 +1900,1656 @@ fn word_count_hidden() {
     config.status.word_count = true;
     f.state.set_config(Rc::new(config));
     assert!(f.state.status.word_count.is_visible());
+}
+
+mod regress_b {
+    //! Regression tests for verified M1 defects in builds and diagnostics (review area B). Each test
+    //! fails until its defect is fixed.
+    //!
+    //! Run offscreen: `scripts/broadway.sh cargo test -p lemma-app --test gtk_regress_b`. Tests that
+    //! build need latexmk and print `SKIP` without it.
+
+    use super::common;
+
+    use super::common::Canonical as _;
+
+    use adw::prelude::*;
+    use lemma_app::build_ui::Reason;
+    use lemma_app::diagnostics_panel::ERROR_CATEGORY;
+    use lemma_app::window::WindowState;
+    use lemma_app::workspace::Workspace;
+    use lemma_build::{BuildOutcome, BuildStatus};
+    use lemma_config::Config;
+    use lemma_core::{ProjectRoot, Severity};
+    use sourceview5::prelude::*;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    pub(super) const TESTS: &[common::Test] = &[
+        (
+            "regress_invalid_key_override_keeps_default_accels",
+            regress_invalid_key_override_keeps_default_accels,
+        ),
+        (
+            "regress_diag_marks_follow_edits_made_during_the_build",
+            regress_diag_marks_follow_edits_made_during_the_build,
+        ),
+        (
+            "regress_problem_click_goes_to_the_marked_line",
+            regress_problem_click_goes_to_the_marked_line,
+        ),
+        (
+            "regress_include_with_dot_slash_builds",
+            regress_include_with_dot_slash_builds,
+        ),
+        (
+            "regress_latin1_root_builds_when_not_open",
+            regress_latin1_root_builds_when_not_open,
+        ),
+        (
+            "regress_remembered_root_stays_in_its_project",
+            regress_remembered_root_stays_in_its_project,
+        ),
+        (
+            "regress_stop_cancels_a_request_being_prepared",
+            regress_stop_cancels_a_request_being_prepared,
+        ),
+        (
+            "regress_fifo_input_does_not_wedge_root_detection",
+            regress_fifo_input_does_not_wedge_root_detection,
+        ),
+        (
+            "regress_saving_the_bib_builds_its_document",
+            regress_saving_the_bib_builds_its_document,
+        ),
+        (
+            "regress_status_bar_names_the_earlier_pdf",
+            regress_status_bar_names_the_earlier_pdf,
+        ),
+        (
+            "regress_marks_follow_edits_in_a_reopened_file",
+            regress_marks_follow_edits_in_a_reopened_file,
+        ),
+    ];
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+    const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
+
+    fn have_latexmk() -> bool {
+        let found = Command::new("latexmk")
+            .arg("-v")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !found {
+            println!("  SKIP: latexmk is not installed");
+        }
+        found
+    }
+
+    /// A copy of the sources of `tests/fixtures/proj`.
+    fn copy_proj(name: &str) -> PathBuf {
+        let dir = common::temp_dir(name);
+        let src = common::fixtures().join("proj");
+        std::fs::create_dir_all(dir.join("chapters")).unwrap();
+        for file in ["main.tex", "refs.bib", "chapters/yoneda.tex"] {
+            std::fs::copy(src.join(file), dir.join(file)).unwrap();
+        }
+        dir.canonical().unwrap()
+    }
+
+    /// Writes `files` (relative path, bytes) into a fresh test directory.
+    fn write_project(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let dir = common::temp_dir(name);
+        for (file, bytes) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        dir.canonical().unwrap()
+    }
+
+    fn config(on_save: bool) -> Config {
+        let mut config = Config::default();
+        config.build.on_save = on_save;
+        config
+    }
+
+    /// A scripted window (never blocks on a dialog) whose project root is `dir`.
+    fn window(dir: &Path, config: Config) -> Rc<WindowState> {
+        let workspace = Workspace::new(ProjectRoot::new(dir).unwrap());
+        let state = WindowState::new(
+            &common::application(),
+            Rc::new(config),
+            None,
+            workspace,
+            true,
+        );
+        state.window.present();
+        common::pump_until(TIMEOUT, || state.window.is_mapped());
+        state
+    }
+
+    fn open(state: &Rc<WindowState>, path: &Path) -> Rc<lemma_app::editor::Editor> {
+        glib::MainContext::default()
+            .block_on(state.open_file(path))
+            .expect("open the document")
+    }
+
+    /// Records every finished build of `state`.
+    fn outcomes(state: &WindowState) -> Rc<RefCell<Vec<BuildOutcome>>> {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let seen = outcomes.clone();
+        state
+            .build
+            .get()
+            .unwrap()
+            .connect_finished(move |o| seen.borrow_mut().push(o.clone()));
+        outcomes
+    }
+
+    /// Pumps the main loop until `done` or `limit`; whether `done` became true.
+    fn pump_while_not(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + limit;
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// 0-based lines of `buffer` that carry an error mark.
+    fn error_mark_lines(buffer: &sourceview5::Buffer) -> Vec<i32> {
+        (0..buffer.line_count())
+            .filter(|&l| {
+                !buffer
+                    .source_marks_at_line(l, Some(ERROR_CATEGORY))
+                    .is_empty()
+            })
+            .collect()
+    }
+
+    /// 0-based line of the first occurrence of `needle`.
+    fn line_of(buffer: &sourceview5::Buffer, needle: &str) -> Option<i32> {
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        text.lines()
+            .position(|l| l.contains(needle))
+            .map(|l| l as i32)
+    }
+
+    const UNDEFINED: &str = "\\undefinedcommand ";
+
+    /// B14: an unparsable `[keys]` override of `win.stop-build` (likewise `win.sync-forward`,
+    /// `win.pdf-invert`) leaves the action with no accelerator at all; app and review actions keep
+    /// their default in the same case.
+    fn regress_invalid_key_override_keeps_default_accels() {
+        let app = common::application();
+        let mut config = config(false);
+        for action in ["win.stop-build", "win.sync-forward", "win.pdf-invert"] {
+            app.set_accels_for_action(action, &[]);
+            config
+                .keys
+                .bindings
+                .insert(action.into(), "Ctrl+Alt+J".into());
+        }
+        assert!(
+            gtk::accelerator_parse("Ctrl+Alt+J").is_none(),
+            "precondition: the override is invalid"
+        );
+        lemma_app::app::set_accels(&app, &config.keys);
+        let dir = common::temp_dir("accels");
+        let state = window(&dir, config);
+        // Compared as parsed chords: GTK reports `<Control><Shift>i` as `<Shift><Control>i`.
+        let parse = |accel: &str| gtk::accelerator_parse(accel).expect("a valid accelerator");
+        let got: Vec<(&str, Vec<_>)> = ["win.stop-build", "win.sync-forward", "win.pdf-invert"]
+            .into_iter()
+            .map(|a| {
+                (
+                    a,
+                    app.accels_for_action(a).iter().map(|s| parse(s)).collect(),
+                )
+            })
+            .collect();
+        state.window.destroy();
+        lemma_app::app::set_accels(&app, &lemma_config::KeysCfg::default());
+        assert_eq!(
+            got,
+            vec![
+                ("win.stop-build", vec![parse("<Shift>F5")]),
+                ("win.sync-forward", vec![parse("<Control><Alt>j")]),
+                ("win.pdf-invert", vec![parse("<Control><Shift>i")]),
+            ],
+            "an invalid override must be ignored, keeping the default"
+        );
+    }
+
+    /// B2/B4: lines added above an error while latexmk runs are not accounted for: the error's
+    /// gutter mark (and underline) lands on the line number the saved snapshot had.
+    fn regress_diag_marks_follow_edits_made_during_the_build() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = copy_proj("drift-during");
+        let state = window(&dir, config(true));
+        let editor = open(&state, &dir.join("main.tex"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        let buffer = editor.buffer();
+        buffer.insert(&mut buffer.iter_at_line(65).unwrap(), UNDEFINED);
+        state.save_document(editor.document());
+        common::pump_until(TIMEOUT, || build.is_running());
+        // The user keeps typing while the build runs: three new lines at the top.
+        buffer.insert(&mut buffer.start_iter(), "%\n%\n%\n");
+        common::pump_until(BUILD_TIMEOUT, || !outcomes.borrow().is_empty());
+        let problems = build.diagnostics().problems();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.line == Some(66) && p.severity == Severity::Error),
+            "precondition: the build reports the error at the saved line 66: {problems:#?}"
+        );
+        let text_line = line_of(buffer, UNDEFINED.trim()).unwrap();
+        let marks = error_mark_lines(buffer);
+        state.window.destroy();
+        assert_eq!(
+            text_line, 68,
+            "precondition: the error text moved down 3 lines"
+        );
+        assert_eq!(
+            marks,
+            vec![text_line],
+            "the error mark must sit on the line holding the error text (0-based {text_line})"
+        );
+    }
+
+    /// B2/B16: after an edit above an error the gutter mark follows the text, but activating the
+    /// problem in the Problems list jumps to the build's stale line number.
+    fn regress_problem_click_goes_to_the_marked_line() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = copy_proj("drift-after");
+        let state = window(&dir, config(true));
+        let editor = open(&state, &dir.join("main.tex"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        let buffer = editor.buffer();
+        buffer.insert(&mut buffer.iter_at_line(65).unwrap(), UNDEFINED);
+        state.save_document(editor.document());
+        common::pump_until(BUILD_TIMEOUT, || !outcomes.borrow().is_empty());
+        let problems = build.diagnostics().problems();
+        let index = problems
+            .iter()
+            .position(|p| p.line == Some(66) && p.severity == Severity::Error)
+            .unwrap_or_else(|| panic!("precondition: an error at line 66: {problems:#?}"));
+        // One new line at the top, after the build.
+        buffer.insert(&mut buffer.start_iter(), "%\n");
+        let marks = error_mark_lines(buffer);
+        assert_eq!(marks, vec![66], "precondition: the mark followed the text");
+        buffer.place_cursor(&buffer.start_iter());
+        build.diagnostics().activate(index);
+        let moved = pump_while_not(TIMEOUT, || {
+            buffer.iter_at_mark(&buffer.get_insert()).line() != 0
+        });
+        let cursor = buffer.iter_at_mark(&buffer.get_insert()).line();
+        state.window.destroy();
+        assert!(moved, "activating the problem did not move the cursor");
+        assert_eq!(
+            cursor, 66,
+            "activating the problem must go to the marked line (0-based 66), not the build's line"
+        );
+    }
+
+    /// B3: `\include{./chapters/intro}` (a leading `./`) yields no mirror directory, so TeX cannot
+    /// write `.build/chapters/intro.aux` and the build fails.
+    fn regress_include_with_dot_slash_builds() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "include-dot",
+            &[
+                (
+                    "main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\n\\include{./chapters/intro}\n\\end{document}\n",
+                ),
+                ("chapters/intro.tex", b"Hello from an included chapter.\n"),
+            ],
+        );
+        let state = window(&dir, config(false));
+        open(&state, &dir.join("main.tex"));
+        let outcomes = outcomes(&state);
+        state.build.get().unwrap().request(Reason::Manual);
+        common::pump_until(BUILD_TIMEOUT, || !outcomes.borrow().is_empty());
+        let outcome = outcomes.borrow()[0].clone();
+        let problems = state.build.get().unwrap().diagnostics().problems();
+        state.window.destroy();
+        assert_eq!(
+            outcome.status,
+            BuildStatus::Success,
+            "problems: {:?}",
+            problems.iter().map(|p| &p.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// B6: a Latin-1 main document that is not open is read as strict UTF-8, so detection says it
+    /// "does not exist" and nothing is built.
+    fn regress_latin1_root_builds_when_not_open() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "latin1",
+            &[
+                (
+                    "main.tex",
+                    b"\\documentclass{article}\n\\usepackage[latin1]{inputenc}\n\\begin{document}\nCaf\xe9.\n\\input{chapters/a}\n\\end{document}\n",
+                ),
+                (
+                    "chapters/a.tex",
+                    b"% !TEX root = ../main.tex\nSome text.\n",
+                ),
+            ],
+        );
+        let state = window(&dir, config(false));
+        open(&state, &dir.join("chapters/a.tex"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        build.request(Reason::Manual);
+        common::pump_until(BUILD_TIMEOUT, || !build.is_busy());
+        let status = state.status.build.text().to_string();
+        let built = outcomes.borrow().len();
+        state.window.destroy();
+        assert_eq!(built, 1, "no build ran; status bar: {status:?}");
+    }
+
+    /// B7: the window's remembered root applies to any file without a detectable root, even in an
+    /// unrelated directory: saving `B/notes.tex` builds project A.
+    fn regress_remembered_root_stays_in_its_project() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "remembered",
+            &[
+                (
+                    "A/main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\nProject A.\n\\end{document}\n",
+                ),
+                ("B/notes.tex", b"Some unrelated notes.\n"),
+            ],
+        );
+        let state = window(&dir.join("A"), config(false));
+        open(&state, &dir.join("A/main.tex"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        build.request(Reason::Manual);
+        common::pump_until(BUILD_TIMEOUT, || !outcomes.borrow().is_empty());
+        assert_eq!(build.root(), Some(dir.join("A/main.tex")));
+
+        open(&state, &dir.join("B/notes.tex"));
+        build.request(Reason::Save);
+        common::pump_until(BUILD_TIMEOUT, || !build.is_busy());
+        let status = state.status.build.text().to_string();
+        let builds = outcomes.borrow().len();
+        state.window.destroy();
+        assert_eq!(
+            builds,
+            1,
+            "saving B/notes.tex built {:?}; status bar: {status:?}",
+            dir.join("A/main.tex")
+        );
+    }
+
+    /// B13: Stop while a request is still saving or detecting does not cancel it; its build starts
+    /// afterwards.
+    fn regress_stop_cancels_a_request_being_prepared() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "stop-preparing",
+            &[(
+                "main.tex",
+                b"\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
+            )],
+        );
+        let state = window(&dir, config(false));
+        open(&state, &dir.join("main.tex"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        build.request(Reason::Manual);
+        assert!(
+            build.is_busy() && !build.is_running(),
+            "precondition: preparing"
+        );
+        WidgetExt::activate_action(&state.window, "win.stop-build", None).unwrap();
+        let mut started = false;
+        common::pump_until(BUILD_TIMEOUT, || {
+            started |= build.is_running();
+            !build.is_busy()
+        });
+        let builds = outcomes.borrow().len();
+        state.window.destroy();
+        assert!(
+            !started && builds == 0,
+            "Stop was ignored: a build started (finished builds: {builds})"
+        );
+    }
+
+    /// B15: root detection reads `\input` targets with an unbounded `read_to_string` and no
+    /// regular-file check (`metadata().len()` is 0 for a FIFO, /dev/zero, …). A FIFO blocks the
+    /// jobs thread forever: the request stays "preparing" and no build ever starts.
+    fn regress_fifo_input_does_not_wedge_root_detection() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "fifo",
+            &[(
+                "main.tex",
+                b"\\documentclass{article}\n\\begin{document}\n\\input{ch}\n\\end{document}\n",
+            )],
+        );
+        let fifo = dir.join("ch.tex");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success(), "mkfifo");
+        let state = window(&dir, config(false));
+        open(&state, &dir.join("main.tex"));
+        let build = state.build.get().unwrap();
+        build.request(Reason::Manual);
+        // Detection is done once a build runs (TeX may then block on the FIFO; that is latexmk's
+        // timeout's business) or the request ended.
+        let detected = pump_while_not(Duration::from_secs(15), || {
+            build.is_running() || !build.is_busy()
+        });
+        // Clean up either way: release a reader blocked in open(), replace the FIFO by a file and
+        // stop any build.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+        }
+        std::fs::remove_file(&fifo).unwrap();
+        std::fs::write(&fifo, "Chapter.\n").unwrap();
+        let _ = pump_while_not(Duration::from_secs(5), || build.is_running());
+        build.stop();
+        let _ = pump_while_not(Duration::from_secs(30), || !build.is_busy());
+        state.window.destroy();
+        assert!(
+            detected,
+            "root detection was still blocked on the FIFO ch.tex after 15 s"
+        );
+    }
+
+    /// B18: with refs.bib as the active file, root detection ignores `\bibliography{refs}`, so a
+    /// save of the .bib file builds nothing.
+    fn regress_saving_the_bib_builds_its_document() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = write_project(
+            "bib",
+            &[
+                (
+                    "main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+                ),
+                (
+                    "refs.bib",
+                    b"@book{knuth, author = {D. Knuth}, title = {TAOCP}, publisher = {AW}, year = {1968}}\n",
+                ),
+            ],
+        );
+        let state = window(&dir, config(true));
+        open(&state, &dir.join("refs.bib"));
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        build.request(Reason::Save);
+        common::pump_until(BUILD_TIMEOUT, || !build.is_busy());
+        let status = state.status.build.text().to_string();
+        let builds = outcomes.borrow().len();
+        let root = build.root();
+        state.window.destroy();
+        assert_eq!(
+            builds, 1,
+            "saving refs.bib built nothing; status bar: {status:?}"
+        );
+        assert_eq!(root, Some(dir.join("main.tex")));
+    }
+
+    /// Known item: while the preview shows the PDF an earlier session built and this session has not
+    /// built yet, the status bar said "Not built".
+    fn regress_status_bar_names_the_earlier_pdf() {
+        let dir = write_project(
+            "earlier-pdf",
+            &[(
+                "main.tex",
+                b"\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
+            )],
+        );
+        let pdf = dir.join(".build/main.pdf");
+        std::fs::create_dir_all(dir.join(".build")).unwrap();
+        std::fs::copy(common::fixtures().join("proj/main.pdf"), &pdf).unwrap();
+        let state = window(&dir, config(false));
+        open(&state, &dir.join("main.tex"));
+        let controller = state.pdf.get().unwrap();
+        let shown = pump_while_not(TIMEOUT, || {
+            controller.pdf().is_some() && state.status.build.text() != "Not built"
+        });
+        let status = state.status.build.text().to_string();
+        let requested = controller.requested_pdf();
+        state.window.destroy();
+        assert_eq!(
+            requested,
+            Some(pdf),
+            "precondition: the earlier PDF is shown"
+        );
+        assert!(
+            shown && status.starts_with("PDF from "),
+            "status bar: {status:?}"
+        );
+    }
+
+    /// B2: a file edited (and saved) after the build, closed and opened again gets its marks on the
+    /// moved lines: the reopened document is followed from where the old one left off.
+    fn regress_marks_follow_edits_in_a_reopened_file() {
+        if !have_latexmk() {
+            return;
+        }
+        let dir = copy_proj("drift-reopen");
+        let state = window(&dir, config(false));
+        let main = dir.join("main.tex");
+        let editor = open(&state, &main);
+        let build = state.build.get().unwrap();
+        let outcomes = outcomes(&state);
+        let buffer = editor.buffer();
+        buffer.insert(&mut buffer.iter_at_line(65).unwrap(), UNDEFINED);
+        build.request(Reason::Manual);
+        common::pump_until(BUILD_TIMEOUT, || !outcomes.borrow().is_empty());
+        assert!(
+            build
+                .diagnostics()
+                .problems()
+                .iter()
+                .any(|p| p.line == Some(66) && p.severity == Severity::Error),
+            "precondition: an error at line 66"
+        );
+        // Two lines more at the top, saved (no build), then the tab is closed and reopened.
+        buffer.insert(&mut buffer.start_iter(), "%\n%\n");
+        let doc = editor.document().clone();
+        glib::MainContext::default()
+            .block_on(doc.save())
+            .expect("save main.tex");
+        state.close_editor(&editor, false);
+        drop((editor, doc));
+        common::pump_until(TIMEOUT, || state.editors().is_empty());
+        let reopened = open(&state, &main);
+        let buffer = reopened.buffer();
+        let text_line = line_of(buffer, UNDEFINED.trim()).unwrap();
+        let marks = error_mark_lines(buffer);
+        state.window.destroy();
+        assert_eq!(
+            text_line, 67,
+            "precondition: the error text moved down 2 lines"
+        );
+        assert_eq!(
+            marks,
+            vec![text_line],
+            "the error mark must follow the saved edit"
+        );
+    }
+}
+
+mod regress_b_unit {
+    //! Regression tests for verified M1 defects in the Problems list's data (review area B) that
+    //! need no display. Each test fails until its defect is fixed. GTK behaviour is covered by
+    //! `gtk_regress_b.rs`.
+
+    use super::common;
+
+    pub(super) const TESTS: &[common::Test] = &[
+        (
+            "regress_outdir_dot_keeps_lines_of_source_diagnostics",
+            regress_outdir_dot_keeps_lines_of_source_diagnostics,
+        ),
+        (
+            "regress_errors_are_listed_before_other_files_warnings",
+            regress_errors_are_listed_before_other_files_warnings,
+        ),
+    ];
+
+    use lemma_app::diagnostics_panel::problems_from;
+    use lemma_core::{DiagSource, Diagnostic, Severity};
+    use std::path::{Path, PathBuf};
+
+    fn diag(path: &Path, line: Option<u32>, severity: Severity, message: &str) -> Diagnostic {
+        Diagnostic {
+            path: path.to_path_buf(),
+            line,
+            severity,
+            message: message.into(),
+            context: None,
+            source: DiagSource::Tex,
+        }
+    }
+
+    /// A project directory with `main.tex` and `chapters/a.tex` (canonical paths).
+    fn project(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("lemma-regress-b-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chapters")).expect("mkdir");
+        std::fs::write(dir.join("main.tex"), "x\n").expect("write");
+        std::fs::write(dir.join("chapters/a.tex"), "x\n").expect("write");
+        dir.canonicalize().expect("canonical")
+    }
+
+    /// B5: with `[build] outdir = "."` (output next to the sources) every source file lies "under
+    /// the output directory", so every diagnostic is treated as generated: it loses its line and is
+    /// moved to the root (no gutter mark, no underline, no line in the list).
+    fn regress_outdir_dot_keeps_lines_of_source_diagnostics() {
+        let dir = project("outdir-dot");
+        let root = dir.join("main.tex");
+        let chapter = dir.join("chapters/a.tex");
+        let diagnostics = vec![
+            diag(
+                &root,
+                Some(66),
+                Severity::Error,
+                "Undefined control sequence.",
+            ),
+            diag(&chapter, Some(3), Severity::Warning, "Reference undefined"),
+        ];
+        for outdir in [".", "./"] {
+            let problems = problems_from(&diagnostics, &root, outdir);
+            let got: Vec<(PathBuf, Option<u32>)> =
+                problems.iter().map(|p| (p.path.clone(), p.line)).collect();
+            assert_eq!(
+                got,
+                vec![(root.clone(), Some(66)), (chapter.clone(), Some(3))],
+                "outdir {outdir:?}: {problems:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B17: the build-stopping error in an `\input` chapter is listed after all of the root's
+    /// warnings, so "Show" in the "Build failed: 1 error" toast opens a page whose visible top holds
+    /// only warnings.
+    fn regress_errors_are_listed_before_other_files_warnings() {
+        let dir = project("error-order");
+        let root = dir.join("main.tex");
+        let chapter = dir.join("chapters/a.tex");
+        let mut diagnostics: Vec<Diagnostic> = (1..=26)
+            .map(|i| {
+                diag(
+                    &root,
+                    Some(i * 2),
+                    Severity::Warning,
+                    &format!("Citation 'k{i}' undefined"),
+                )
+            })
+            .collect();
+        diagnostics.push(diag(
+            &chapter,
+            Some(5),
+            Severity::Error,
+            "Undefined control sequence.",
+        ));
+        let problems = problems_from(&diagnostics, &root, ".build");
+        let first_error = problems
+            .iter()
+            .position(|p| p.severity == Severity::Error)
+            .expect("the error is listed");
+        assert_eq!(
+            first_error, 0,
+            "the only error is row {first_error}, after {first_error} warnings"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod spell_tests {
+    //! Spell checking (WP2.9b acceptance; ARCHITECTURE §5 "Spell check").
+    //!
+    //! libspelling checks the buffer in the background, so every test waits until the underlined
+    //! words are the expected ones (and checks again a little later that nothing else appears).
+    //! The cursor stays on the empty last line: libspelling never underlines the word at the
+    //! cursor (the word being typed).
+    //!
+    //! The words a word list adds stay accepted for the rest of the process (enchant's session list
+    //! of the language), so each test uses words of its own.
+    //!
+    //! Enchant gets a configuration directory of the tests' own (`test_dictionary`): the user's
+    //! personal word lists are not read, and a tiny dictionary of a made-up language lets the tests
+    //! that need a dictionary but no English words run on machines without an English one.
+    //!
+    //! Run offscreen: `scripts/broadway.sh cargo test -p lemma-app --test gtk_spell`.
+
+    use super::common;
+
+    use adw::prelude::*;
+    use gtk::gdk;
+    use lemma_app::editor::{Editor, highlight, spell};
+    use lemma_app::window::WindowState;
+    use lemma_app::workspace::Workspace;
+    use lemma_config::Config;
+    use lemma_core::ProjectRoot;
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    pub(super) fn setup_test_dictionary() {
+        test_dictionary();
+    }
+
+    pub(super) fn append_tests(out: &mut Vec<common::Test>) {
+        let mut tests: Vec<common::Test> = vec![
+            (
+                "misspellings_in_text_are_flagged_and_latex_is_not",
+                text_and_latex,
+            ),
+            ("words_of_the_users_lists_are_not_flagged", word_lists),
+            ("context_menu_suggestions_and_actions", context_menu),
+            ("the_toggle_and_config_reloads", toggle_and_reload),
+            ("a_missing_dictionary_falls_back", missing_language),
+            ("loaded_after_the_first_frame_only", lazy),
+            ("bib_files_are_not_checked", bib),
+            (
+                "latex_on_lines_never_on_screen_is_not_flagged",
+                offscreen_latex,
+            ),
+            ("detach_removes_everything", detach),
+            (
+                "switching_off_and_on_leaves_no_tags",
+                switching_leaves_no_tags,
+            ),
+            (
+                "an_adapter_held_elsewhere_keeps_its_tag",
+                a_held_adapter_keeps_its_tag,
+            ),
+            (
+                "math_environments_of_a_config_reload_are_followed_off_screen",
+                math_envs_reload,
+            ),
+            (
+                "checking_stopped_at_work_or_while_starting_is_quiet",
+                stopped_at_work_or_starting,
+            ),
+            (
+                "edge_words_are_underlined_when_the_answers_come_late",
+                late_answers,
+            ),
+        ];
+        // The words flagged are English ones: without an English dictionary nothing is checked.
+        // (libspelling needs GTK; without a display `common::run` skips everything.)
+        if gtk::init().is_ok() && !common::english_dictionary() {
+            println!("SKIP: no en_US spelling dictionary installed; only the tests that need none");
+            tests.retain(|(name, _)| {
+                [
+                    "bib_files_are_not_checked",
+                    "switching_off_and_on_leaves_no_tags",
+                    "an_adapter_held_elsewhere_keeps_its_tag",
+                    "math_environments_of_a_config_reload_are_followed_off_screen",
+                    "checking_stopped_at_work_or_while_starting_is_quiet",
+                ]
+                .contains(name)
+            });
+        }
+        out.extend(tests);
+    }
+
+    /// The language of the tests' own dictionary, [`TEST_WORDS`]: tests that need a dictionary but
+    /// not English words use it, so they run on every machine with enchant's hunspell module.
+    const TEST_LANGUAGE: &str = "zz";
+    const TEST_WORDS: &[&str] = &["fine", "here", "text", "words"];
+
+    /// Gives enchant a configuration directory of the tests' own (before anything loads it), with
+    /// the [`TEST_LANGUAGE`] dictionary and the hunspell dictionaries of the user's own enchant
+    /// directory (not their personal word lists).
+    fn test_dictionary() {
+        let dir = common::target_tmpdir().join(format!("lemma-app-{}-enchant", std::process::id()));
+        let hunspell = dir.join("hunspell");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&hunspell).expect("create the dictionary directory");
+        // (`scripts/broadway.sh` names another directory on a machine without an English one.)
+        let user = std::env::var_os("ENCHANT_CONFIG_DIR").map_or_else(
+            || glib::user_config_dir().join("enchant/hunspell"),
+            |dir| PathBuf::from(dir).join("hunspell"),
+        );
+        for entry in std::fs::read_dir(user).into_iter().flatten().flatten() {
+            let _ = std::fs::copy(entry.path(), hunspell.join(entry.file_name()));
+        }
+        std::fs::write(
+            hunspell.join(format!("{TEST_LANGUAGE}.aff")),
+            "SET UTF-8\nWORDCHARS ’0123456789\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hunspell.join(format!("{TEST_LANGUAGE}.dic")),
+            format!("{}\n{}\n", TEST_WORDS.len(), TEST_WORDS.join("\n")),
+        )
+        .unwrap();
+        // SAFETY: no other thread exists yet.
+        unsafe { std::env::set_var("ENCHANT_CONFIG_DIR", &dir) };
+    }
+
+    /// Whether enchant has the tests' own dictionary (see [`test_dictionary`]).
+    fn has_test_dictionary() -> bool {
+        let ok = libspelling::Provider::default().supports_language(TEST_LANGUAGE);
+        if !ok {
+            println!("    SKIP: enchant cannot load the test dictionary (no hunspell module)");
+        }
+        ok
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        glib::MainContext::default().block_on(f)
+    }
+
+    // ───────────── Fixture ─────────────
+
+    struct Fixture {
+        state: Rc<WindowState>,
+        editor: Rc<Editor>,
+        dir: PathBuf,
+    }
+
+    fn config(lists: Vec<PathBuf>) -> Config {
+        let mut config = Config::default();
+        config.build.on_save = false;
+        config.build.on_agent_turn_end = false;
+        config.editor.vim = false;
+        config.spell.enabled = true;
+        config.spell.language = "en_US".into();
+        config.spell.word_lists = lists;
+        config.agent.node = "/nonexistent/lemma-test/node".into();
+        config.agent.claude = "/nonexistent/lemma-test/claude".into();
+        config
+    }
+
+    /// A window on `file` (written with `text`) in a fresh project, after its first frame.
+    fn fixture(name: &str, file: &str, text: &str, mut config: Config) -> Fixture {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_cursor_blink(false);
+            settings.set_gtk_enable_animations(false);
+        }
+        let dir = common::temp_dir(name);
+        std::fs::write(dir.join(file), text).unwrap();
+        config.agent.adapter_dir = dir.join(".no-adapter");
+        let app = common::application();
+        let ws = Workspace::new(ProjectRoot::new(&dir).unwrap());
+        let state = WindowState::new(&app, Rc::new(config), None, ws, true);
+        state.window.set_default_size(900, 700);
+        state.pdf_pane.set_visible(false);
+        state.window.present();
+        common::pump_until(TIMEOUT, || state.window.is_mapped());
+        let editor = block_on(state.open_file(&dir.join(file))).expect("open");
+        common::pump_until(TIMEOUT, || editor.view().has_focus());
+        let buffer = editor.buffer();
+        buffer.place_cursor(&buffer.end_iter());
+        Fixture { state, editor, dir }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.state.window.destroy();
+            common::pump_for(Duration::from_millis(20));
+        }
+    }
+
+    impl Fixture {
+        /// Waits until the underlined words, sorted, are `expected`, and still are a little later.
+        fn expect_flagged(&self, expected: &[&str], what: &str) {
+            let mut expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            expected.sort();
+            let flagged = || {
+                let mut words = spell::misspelled(&self.editor);
+                words.sort();
+                words
+            };
+            let deadline = Instant::now() + TIMEOUT;
+            while !(spell::is_checking(&self.editor) && flagged() == expected) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: flagged {:?}, expected {expected:?}",
+                    flagged()
+                );
+                common::pump_for(Duration::from_millis(20));
+            }
+            common::pump_for(Duration::from_millis(80));
+            assert_eq!(flagged(), expected, "{what}: after a while");
+        }
+
+        fn config(&self, edit: impl FnOnce(&mut Config)) {
+            let mut config = (*self.state.config.get()).clone();
+            edit(&mut config);
+            self.state.set_config(Rc::new(config));
+            common::pump_for(Duration::from_millis(20));
+        }
+
+        fn text(&self) -> String {
+            self.editor.document().text()
+        }
+
+        fn iter_in(&self, word: &str) -> gtk::TextIter {
+            let at = self.text().find(word).expect("the word");
+            let chars = self.text()[..at].chars().count() + 1;
+            self.editor
+                .buffer()
+                .iter_at_offset(i32::try_from(chars).unwrap())
+        }
+
+        /// The labels of the spelling section's suggestions.
+        fn suggestions(&self) -> Vec<String> {
+            let menu = self.editor.extra_menu();
+            let Some(section) = menu.item_link(0, "section") else {
+                return Vec::new();
+            };
+            let mut labels = Vec::new();
+            collect_labels(&section, "spelling.correct", &mut labels);
+            labels
+        }
+    }
+
+    /// The labels of the items of `model` (and its sections) whose action is `action`.
+    fn collect_labels(model: &gio::MenuModel, action: &str, out: &mut Vec<String>) {
+        for i in 0..model.n_items() {
+            let item_action = model
+                .item_attribute_value(i, "action", None)
+                .and_then(|v| v.get::<String>());
+            if item_action.as_deref() == Some(action)
+                && let Some(label) = model
+                    .item_attribute_value(i, "label", None)
+                    .and_then(|v| v.get::<String>())
+            {
+                out.push(label);
+            }
+            for link in ["section", "submenu"] {
+                if let Some(sub) = model.item_link(i, link) {
+                    collect_labels(&sub, action, out);
+                }
+            }
+        }
+    }
+
+    fn write_list(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    // ───────────── Tests ─────────────
+
+    const DOC: &str = "\\documentclass{article}
+    \\usepackage{amsmath}
+    \\begin{document}
+    \\section{Introdcution}
+    Thsi is a sentense with $\\qqmathword + \\alpha_{qqsub}$ and \\qqcommand{} here.
+    See \\ref{qqref}, \\cite{qqcite} and \\label{qqlabel} with \\emph{emphasisd} text.
+    \\begin{qqenvname}
+    % a commment with mistaks
+    \\end{qqenvname}
+    \\[ qqdisplay \\]
+    \\textbf{boldd} \\footnote{footnoet} \\verb!qqverb!
+    By Lemmma~\\ref{qqlem} and a wordd\\footnote{Fine.} or $x$ and smal$y$.
+    \\end{document}
+    ";
+
+    /// Misspellings in text (and in text arguments such as `\emph`) are underlined; math,
+    /// commands, labels, references, citations, environment names, comments and verbatim are not.
+    /// Words right before LaTeX (`emphasisd}`, `Lemmma~`, `wordd\footnote`, `smal$`), which
+    /// libspelling itself skips, are underlined too.
+    fn text_and_latex() {
+        let f = fixture("text", "main.tex", DOC, config(Vec::new()));
+        f.expect_flagged(
+            &[
+                "Introdcution",
+                "Thsi",
+                "sentense",
+                "emphasisd",
+                "boldd",
+                "footnoet",
+                "Lemmma",
+                "wordd",
+                "smal",
+            ],
+            "the fixture",
+        );
+        // Typing a new misspelling in text, and one in math.
+        let buffer = f.editor.buffer();
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, "Anothr line $qqtyped$.\n");
+        buffer.place_cursor(&buffer.end_iter());
+        f.expect_flagged(
+            &[
+                "Introdcution",
+                "Thsi",
+                "sentense",
+                "emphasisd",
+                "boldd",
+                "footnoet",
+                "Lemmma",
+                "wordd",
+                "smal",
+                "Anothr",
+            ],
+            "after typing",
+        );
+        // Correcting a word right before `}` removes its underline.
+        let at = f.text().find("emphasisd").unwrap();
+        let start = buffer.iter_at_offset(i32::try_from(f.text()[..at].chars().count()).unwrap());
+        let mut end = start;
+        end.forward_chars(9);
+        let (mut start, mut end) = (start, end);
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, "emphasis");
+        buffer.place_cursor(&buffer.end_iter());
+        f.expect_flagged(
+            &[
+                "Introdcution",
+                "Thsi",
+                "sentense",
+                "boldd",
+                "footnoet",
+                "Lemmma",
+                "wordd",
+                "smal",
+                "Anothr",
+            ],
+            "after correcting",
+        );
+        // A word being typed right before `}` is underlined once the cursor leaves it.
+        let at = f.text().find("Anothr").unwrap();
+        let mut iter =
+            buffer.iter_at_offset(i32::try_from(f.text()[..at].chars().count()).unwrap());
+        buffer.insert(&mut iter, "\\emph{}");
+        iter.backward_char();
+        buffer.place_cursor(&iter);
+        for c in ["q", "q", "t", "y", "p", "d"] {
+            let mut cursor = buffer.iter_at_mark(&buffer.get_insert());
+            buffer.insert(&mut cursor, c);
+            common::pump_for(Duration::from_millis(20));
+        }
+        common::pump_for(Duration::from_millis(300));
+        assert!(
+            !spell::misspelled(&f.editor).contains(&"qqtypd".to_owned()),
+            "not while it is typed"
+        );
+        buffer.place_cursor(&buffer.end_iter());
+        f.expect_flagged(
+            &[
+                "Introdcution",
+                "Thsi",
+                "sentense",
+                "boldd",
+                "footnoet",
+                "Lemmma",
+                "wordd",
+                "smal",
+                "qqtypd",
+                "Anothr",
+            ],
+            "after the cursor left",
+        );
+        // An edit right before a misspelled word keeps its underline (libspelling clears the word
+        // after an edit and skips it when checking again).
+        let at = f.text().find("sentense").unwrap();
+        let mut iter =
+            buffer.iter_at_offset(i32::try_from(f.text()[..at].chars().count()).unwrap());
+        buffer.insert(&mut iter, "(q) ");
+        buffer.place_cursor(&buffer.end_iter());
+        common::pump_for(Duration::from_millis(300));
+        f.expect_flagged(
+            &[
+                "Introdcution",
+                "Thsi",
+                "sentense",
+                "boldd",
+                "footnoet",
+                "Lemmma",
+                "wordd",
+                "smal",
+                "qqtypd",
+                "Anothr",
+            ],
+            "after an edit before a misspelled word",
+        );
+    }
+
+    /// Puts the usual wait for the dictionary's answers back when a test that changed it ends.
+    struct UsualEdgeWait;
+
+    impl Drop for UsualEdgeWait {
+        fn drop(&mut self) {
+            spell::set_edge_wait(None);
+        }
+    }
+
+    /// The words libspelling skips are underlined as well when the dictionary's answers come after
+    /// the pass that asked for them, as they do while libspelling's own check of a long text holds
+    /// the dictionary: everything `text_and_latex` checks, with no wait for the answers at all.
+    fn late_answers() {
+        spell::set_edge_wait(Some(Duration::ZERO));
+        let _usual = UsualEdgeWait;
+        text_and_latex();
+    }
+
+    /// Words of `spell.word_lists` are accepted: split on blanks and hyphens, with `'s` (and `’s`)
+    /// for capitalised names; a lower-case entry in any capitalisation, a capitalised one not in
+    /// lower case. The lists load on a config reload too.
+    fn word_lists() {
+        let doc =
+            "Qqgroth's work on qqcolimit and Qqcolimit, QQCOLIMIT, Qqbarr Qqbeck, Qqmac Qqlane,
+    qqinfin, Qqgroth again, Qqgroth’s too, but qqgroth is wrong and Qqother too.
+    ";
+        let f = fixture("lists", "main.tex", doc, config(Vec::new()));
+        // Without the list (and first in this process): all of them.
+        let all = [
+            "Qqgroth",
+            "qqcolimit",
+            "Qqcolimit",
+            "QQCOLIMIT",
+            "Qqbarr",
+            "Qqbeck",
+            "Qqmac",
+            "Qqlane",
+            "qqinfin",
+            "Qqgroth",
+            "Qqgroth’s",
+            "qqgroth",
+            "Qqother",
+        ];
+        // (libspelling reads `Qqgroth's` as `Qqgroth` and `s`, and `Qqgroth’s` as one word.)
+        f.expect_flagged(&all, "without the list");
+        // The list, as the user's Neovim dictionaries are written.
+        let list = write_list(
+            &f.dir,
+            "math.txt",
+            "Qqgroth\nqqcolimit\nQqbarr-Qqbeck\nQqmac Qqlane\nA-qqinfin\n",
+        );
+        f.config(|c| c.spell.word_lists = vec![list]);
+        f.expect_flagged(&["qqgroth", "Qqother"], "with the list");
+        // A list added later is read on the next reload.
+        let more = write_list(&f.dir, "more.txt", "Qqother\n");
+        let first = f.dir.join("math.txt");
+        f.config(|c| c.spell.word_lists = vec![first, more]);
+        f.expect_flagged(&["qqgroth"], "with a second list");
+    }
+
+    /// The spelling menu is the first section of the context menu; a right click (or the Menu key)
+    /// fills in the suggestions for the word; its actions correct and ignore words.
+    fn context_menu() {
+        let f = fixture(
+            "menu",
+            "main.tex",
+            "Thsi sentence has a qqzzword and wrongg spelling.\n",
+            config(Vec::new()),
+        );
+        f.expect_flagged(&["Thsi", "qqzzword", "wrongg"], "the fixture");
+        let adapter = spell::adapter(&f.editor).expect("an adapter");
+        let menu = f.editor.extra_menu();
+        assert_eq!(
+            menu.item_link(0, "section"),
+            Some(adapter.menu_model()),
+            "spelling is the first section"
+        );
+        // A right click on `Thsi`: the cursor moves there and the suggestions appear.
+        let at = f.iter_in("Thsi");
+        spell::prepare_context_menu(&f.editor, Some(&at));
+        common::pump_for(Duration::from_millis(50));
+        let cursor = f
+            .editor
+            .buffer()
+            .iter_at_mark(&f.editor.buffer().get_insert());
+        assert_eq!(cursor.offset(), at.offset());
+        let suggestions = f.suggestions();
+        assert!(
+            suggestions.iter().any(|s| s == "This"),
+            "suggestions {suggestions:?}"
+        );
+        // Correct it through the view's `spelling` actions.
+        f.editor
+            .view()
+            .activate_action("spelling.correct", Some(&"This".to_variant()))
+            .expect("the spelling actions are on the view");
+        common::pump_for(Duration::from_millis(50));
+        assert!(f.text().starts_with("This sentence"), "{}", f.text());
+        // The Menu key prepares the suggestions for the word at the cursor.
+        let at = f.iter_in("wrongg");
+        f.editor.buffer().place_cursor(&at);
+        assert!(spell::menu_key_pressed(
+            &f.editor,
+            gdk::Key::Menu,
+            gdk::ModifierType::empty()
+        ));
+        assert!(spell::menu_key_pressed(
+            &f.editor,
+            gdk::Key::F10,
+            gdk::ModifierType::SHIFT_MASK
+        ));
+        assert!(!spell::menu_key_pressed(
+            &f.editor,
+            gdk::Key::F10,
+            gdk::ModifierType::empty()
+        ));
+        let controller = (0..f.editor.view().observe_controllers().n_items())
+            .filter_map(|i| f.editor.view().observe_controllers().item(i))
+            .filter_map(|o| o.downcast::<gtk::EventControllerKey>().ok())
+            .any(|c| c.name().as_deref() == Some("lemma-spell-menu-key"));
+        assert!(controller, "the view watches the Menu key");
+        common::pump_for(Duration::from_millis(50));
+        let suggestions = f.suggestions();
+        assert!(
+            suggestions.iter().any(|s| s == "wrong"),
+            "suggestions {suggestions:?}"
+        );
+        // Ignore `qqzzword` for the session.
+        let at = f.iter_in("qqzzword");
+        spell::prepare_context_menu(&f.editor, Some(&at));
+        f.editor
+            .view()
+            .activate_action("spelling.ignore", None)
+            .expect("ignore");
+        f.editor
+            .buffer()
+            .place_cursor(&f.editor.buffer().end_iter());
+        f.expect_flagged(&["wrongg"], "after Ignore");
+    }
+
+    /// `win.toggle-spell` switches checking for the window; `spell.enabled` and `spell.language`
+    /// apply on a config reload.
+    fn toggle_and_reload() {
+        let f = fixture(
+            "toggle",
+            "main.tex",
+            "A qqtoggled wordd.\n",
+            config(Vec::new()),
+        );
+        f.expect_flagged(&["qqtoggled", "wordd"], "on");
+        let action = f
+            .state
+            .window
+            .lookup_action(spell::TOGGLE_ACTION)
+            .expect("win.toggle-spell");
+        assert_eq!(action.state().and_then(|s| s.get::<bool>()), Some(true));
+        let in_menu = (0..f.state.header.menu_view.n_items()).any(|i| {
+            f.state
+                .header
+                .menu_view
+                .item_attribute_value(i, "action", None)
+                .and_then(|v| v.get::<String>())
+                .as_deref()
+                == Some("win.toggle-spell")
+        });
+        assert!(in_menu, "Check Spelling is in the main menu");
+        let sections = f.editor.extra_menu().n_items();
+        let tag = spell::adapter(&f.editor)
+            .and_then(|a| a.tag())
+            .expect("the tag");
+
+        // Off: no adapter, no underlines, no menu section, no actions.
+        action.activate(None);
+        common::pump_for(Duration::from_millis(20));
+        assert_eq!(action.state().and_then(|s| s.get::<bool>()), Some(false));
+        assert!(spell::adapter(&f.editor).is_none());
+        let buffer = f.editor.buffer();
+        let mut start = buffer.start_iter();
+        assert!(
+            !start.starts_tag(Some(&tag)) && !start.forward_to_tag_toggle(Some(&tag)),
+            "no underline is left"
+        );
+        assert_eq!(f.editor.extra_menu().n_items(), sections - 1);
+        assert!(
+            f.editor
+                .view()
+                .activate_action("spelling.add", None)
+                .is_err()
+        );
+        // On again.
+        action.activate(None);
+        f.expect_flagged(&["qqtoggled", "wordd"], "on again");
+        assert_eq!(f.editor.extra_menu().n_items(), sections);
+
+        // `spell.enabled = false` in the config switches it off, `true` on.
+        f.config(|c| c.spell.enabled = false);
+        assert!(spell::adapter(&f.editor).is_none());
+        assert_eq!(action.state().and_then(|s| s.get::<bool>()), Some(false));
+        f.config(|c| c.spell.enabled = true);
+        f.expect_flagged(&["qqtoggled", "wordd"], "enabled by the config");
+
+        // Another installed language, if there is one.
+        let provider = libspelling::Provider::default();
+        let languages = provider.list_languages();
+        let other = (0..languages.n_items())
+            .filter_map(|i| languages.item(i))
+            .filter_map(|o| o.downcast::<libspelling::Language>().ok())
+            .filter_map(|l| l.code())
+            .map(|c| c.to_string())
+            .find(|c| c != "en_US" && provider.supports_language(c));
+        if let Some(other) = other {
+            f.config(|c| c.spell.language = other.clone());
+            common::pump_until(TIMEOUT, || {
+                spell::language(&f.editor).as_deref() == Some(other.as_str())
+            });
+        } else {
+            println!("only en_US is installed: language switch not checked");
+        }
+    }
+
+    /// A language without a dictionary falls back to the default one.
+    fn missing_language() {
+        let mut config = config(Vec::new());
+        config.spell.language = "xx_YY".into();
+        let f = fixture("missing", "main.tex", "A wrongg word.\n", config);
+        f.expect_flagged(&["wrongg"], "with the fallback");
+        let fallback = libspelling::Provider::default()
+            .default_code()
+            .map(|c| c.to_string());
+        assert_eq!(spell::language(&f.editor), fallback);
+    }
+
+    /// Nothing of spell checking exists before the editor's first frame.
+    fn lazy() {
+        let dir = common::temp_dir("lazy");
+        std::fs::write(dir.join("main.tex"), "A wrongg word.\n").unwrap();
+        let mut config = config(Vec::new());
+        config.agent.adapter_dir = dir.join(".no-adapter");
+        let app = common::application();
+        let ws = Workspace::new(ProjectRoot::new(&dir).unwrap());
+        let state = WindowState::new(&app, Rc::new(config), None, ws, true);
+        // Not presented yet: no frame is drawn.
+        let editor = block_on(state.open_file(&dir.join("main.tex"))).expect("open");
+        common::pump_for(Duration::from_millis(50));
+        assert!(
+            spell::adapter(&editor).is_none(),
+            "no adapter before a frame"
+        );
+        assert!(state.window.lookup_action(spell::TOGGLE_ACTION).is_none());
+        state.window.set_default_size(900, 700);
+        state.window.present();
+        common::pump_until(TIMEOUT, || spell::is_checking(&editor));
+        assert!(state.window.lookup_action(spell::TOGGLE_ACTION).is_some());
+        state.window.destroy();
+        common::pump_for(Duration::from_millis(20));
+    }
+
+    /// `.bib` files are not checked.
+    /// libspelling checks the whole buffer, also lines the highlighter never tagged (they were
+    /// never on screen): LaTeX there is not underlined either, prose there is, and a change that
+    /// turns those lines into a comment (or back) without editing them is followed.
+    fn offscreen_latex() {
+        const PLAIN: &str = "Plain words only here.\n";
+        let mut text = String::from(
+            "\\documentclass{article}\n\\begin{document}\nOnscreen qqvisiblez text.\n",
+        );
+        text.push_str(&PLAIN.repeat(200));
+        let first = text.matches('\n').count() as u32;
+        text.push_str(
+            "Prose qqoffscreenz with \\qqcmdword{} and $\\qqmathword + qqsubword$ here.\n\
+    See \\ref{qqrefword}, \\cite{qqcitekey} and \\label{qqlabelword} there.\n\
+    % qqcommentword here\n\
+    \\begin{qqenvword}\n\
+    \\end{qqenvword}\n\
+    \\verb|qqverbword| and \\emph{qqemphz} end.\n\
+    \\[ qqdisplayword \\] \\textbf{fine} \\hyperref[qqhyperword]{fine}.\n",
+        );
+        let last = text.matches('\n').count() as u32;
+        text.push_str(&PLAIN.repeat(200));
+        text.push_str("\\end{document}\n");
+        let f = fixture("offscreen", "main.tex", &text, config(Vec::new()));
+        let all = ["qqvisiblez", "qqoffscreenz", "qqemphz"];
+        f.expect_flagged(&all, "the whole buffer");
+        let h = highlight::highlighter(&f.editor).expect("highlighted");
+        assert!(
+            (first..last).all(|l| !h.is_tagged(l)),
+            "the middle lines were never tagged: {:?}",
+            h.tagged_lines()
+        );
+        // A comment environment opened near the top (on screen) runs to the end of the document.
+        let buffer = f.editor.buffer();
+        let mut at = buffer.iter_at_line(3).unwrap();
+        buffer.insert(&mut at, "\\begin{comment}\n");
+        buffer.place_cursor(&buffer.end_iter());
+        f.expect_flagged(&["qqvisiblez"], "after opening a comment");
+        assert!((first + 1..last + 1).all(|l| !h.is_tagged(l)));
+        // And closed again.
+        let mut start = buffer.iter_at_line(3).unwrap();
+        let mut end = buffer.iter_at_line(4).unwrap();
+        buffer.delete(&mut start, &mut end);
+        buffer.place_cursor(&buffer.end_iter());
+        f.expect_flagged(&all, "after removing it");
+    }
+
+    fn bib() {
+        let f = fixture(
+            "bib",
+            "refs.bib",
+            "@book{qqkey, author = {Qqauthor}, title = {Wrongg}}\n",
+            config(Vec::new()),
+        );
+        common::pump_for(Duration::from_millis(300));
+        assert!(spell::adapter(&f.editor).is_none());
+    }
+
+    /// `detach` (closing the tab) removes the adapter, its underlines, menu section and actions;
+    /// attaching again works.
+    fn detach() {
+        let f = fixture("detach", "main.tex", "A wrongg word.\n", config(Vec::new()));
+        f.expect_flagged(&["wrongg"], "attached");
+        let tag = spell::adapter(&f.editor)
+            .and_then(|a| a.tag())
+            .expect("the tag");
+        let sections = f.editor.extra_menu().n_items();
+        let controllers = f.editor.view().observe_controllers().n_items();
+        let layer = f.editor.view().key_layer().expect("a key layer");
+        let handlers = layer.len();
+        spell::detach(&f.state, &f.editor);
+        assert!(spell::adapter(&f.editor).is_none());
+        assert_eq!(f.editor.extra_menu().n_items(), sections - 1);
+        assert_eq!(
+            f.editor.view().observe_controllers().n_items(),
+            controllers - 2,
+            "the right-click gesture and the Menu-key controller"
+        );
+        assert_eq!(layer.len(), handlers, "nothing in the key layer");
+        let buffer = f.editor.buffer();
+        let mut start = buffer.start_iter();
+        assert!(!start.starts_tag(Some(&tag)) && !start.forward_to_tag_toggle(Some(&tag)));
+        assert!(
+            f.editor
+                .view()
+                .activate_action("spelling.add", None)
+                .is_err()
+        );
+        // Twice is harmless; attaching again checks again.
+        spell::detach(&f.state, &f.editor);
+        spell::attach_after_first_frame(&f.state, &f.editor);
+        f.expect_flagged(&["wrongg"], "attached again");
+        // Closing the tab detaches it.
+        let editor = f.editor.clone();
+        f.state.close_editor(&editor, true);
+        common::pump_for(Duration::from_millis(50));
+        assert!(spell::adapter(&editor).is_none());
+    }
+
+    /// Switching checking off and on, and closing the tab, take the adapter's underline tag out of
+    /// the buffer's tag table: each switch used to leave one more tag there (libspelling does not
+    /// remove it), and every tag in a buffer slows each of GTK's tag operations.
+    fn switching_leaves_no_tags() {
+        if !has_test_dictionary() {
+            return;
+        }
+        let mut config = config(Vec::new());
+        config.spell.language = TEST_LANGUAGE.into();
+        let f = fixture("no-tags", "main.tex", "fine qqzzwrong text here\n", config);
+        f.expect_flagged(&["qqzzwrong"], "on");
+        let table = f.editor.buffer().tag_table();
+        let tags = table.size();
+        let action = f
+            .state
+            .window
+            .lookup_action(spell::TOGGLE_ACTION)
+            .expect("win.toggle-spell");
+        for _ in 0..3 {
+            action.activate(None);
+            common::pump_for(Duration::from_millis(20));
+            assert_eq!(table.size(), tags - 1, "off: the underline tag is gone");
+            action.activate(None);
+            f.expect_flagged(&["qqzzwrong"], "on again");
+            assert_eq!(table.size(), tags, "on again: one underline tag");
+        }
+        spell::detach(&f.state, &f.editor);
+        common::pump_for(Duration::from_millis(20));
+        assert_eq!(table.size(), tags - 1, "detached");
+    }
+
+    /// The adapter keeps a plain pointer to its underline tag and uses it for as long as it lives,
+    /// so the tag leaves the tag table only once the adapter is gone. Something else may hold the
+    /// adapter after checking is switched off (here the test does): with the tag freed under it,
+    /// the highlighter's next no-spell tag made GTK log criticals about a text tag that is none,
+    /// or crashed (seen when a file opened from the PDF was highlighted).
+    fn a_held_adapter_keeps_its_tag() {
+        if !has_test_dictionary() {
+            return;
+        }
+        let mut config = config(Vec::new());
+        config.spell.language = TEST_LANGUAGE.into();
+        let f = fixture("held", "main.tex", "fine qqzzwrong text here\n", config);
+        f.expect_flagged(&["qqzzwrong"], "on");
+        let buffer = f.editor.buffer();
+        let table = buffer.tag_table();
+        let tags = table.size();
+        let held = spell::adapter(&f.editor).expect("the adapter");
+        let action = f
+            .state
+            .window
+            .lookup_action(spell::TOGGLE_ACTION)
+            .expect("win.toggle-spell");
+        action.activate(None);
+        common::pump_for(Duration::from_millis(20));
+        assert!(spell::adapter(&f.editor).is_none(), "switched off");
+        // What the highlighter does to a line: the held adapter still listens to it.
+        let no_spell = table
+            .lookup(lemma_app::editor::highlight::NO_SPELL_TAG)
+            .expect("the no-spell tag");
+        let (start, end) = buffer.bounds();
+        let problems = common::logged_problems();
+        buffer.apply_tag(&no_spell, &start, &end);
+        buffer.remove_tag(&no_spell, &start, &end);
+        held.set_enabled(true);
+        held.set_enabled(false);
+        common::pump_for(Duration::from_millis(20));
+        common::assert_no_new_problems(problems);
+        assert_eq!(table.size(), tags, "the tag stays while its adapter lives");
+        drop(held);
+        common::pump_for(Duration::from_millis(20));
+        assert_eq!(table.size(), tags - 1, "and leaves with it");
+    }
+
+    /// An adapter that checking has let go of (switched off, or its window closed) can live a
+    /// little longer, and listens to the buffer meanwhile: when the highlighter then applies a
+    /// no-spell tag (a line comes on screen), it removes its underline tag there. That tag was out
+    /// of the buffer's tag table already, which GTK answered with a critical for every such line
+    /// (`gtk_text_buffer_remove_tag: assertion 'GTK_IS_TEXT_TAG (tag)' failed`); it leaves the table
+    /// with the adapter now. And checking that is switched off while it still starts, before its
+    /// word lists are read and the scanner's states are there, lets go of the adapter at once: the
+    /// task that was starting it kept it until it ran again.
+    fn stopped_at_work_or_starting() {
+        if !has_test_dictionary() {
+            return;
+        }
+        let mut config = config(Vec::new());
+        config.spell.language = TEST_LANGUAGE.into();
+        let f = fixture("stop-starting", "main.tex", "fine text here\n", config);
+        f.expect_flagged(&[], "on");
+        let action = f
+            .state
+            .window
+            .lookup_action(spell::TOGGLE_ACTION)
+            .expect("win.toggle-spell");
+        let buffer = f.editor.buffer();
+        let tags = buffer.tag_table().size();
+        // What the highlighter does when a line comes on screen.
+        let retag = || {
+            let (start, end) = buffer.bounds();
+            buffer.apply_tag_by_name(highlight::NO_SPELL_TAG, &start, &end);
+            buffer.remove_tag_by_name(highlight::NO_SPELL_TAG, &start, &end);
+        };
+        // Off while libspelling has work queued (for the text just typed), which holds the adapter.
+        let before = common::logged_problems();
+        buffer.insert_at_cursor("qqzzwrong words\n");
+        action.activate(None);
+        retag();
+        common::assert_no_new_problems(before);
+        assert!(spell::adapter(&f.editor).is_none(), "off");
+        // The underline tag goes with the adapter, once libspelling's queued work has let go of it.
+        common::pump_until(TIMEOUT, || buffer.tag_table().size() == tags - 1);
+        common::pump_for(Duration::from_millis(100));
+        // On, and off again before the main loop runs the task that starts the checking.
+        action.activate(None);
+        let adapter = spell::adapter(&f.editor)
+            .expect("an adapter, not checking yet")
+            .downgrade();
+        assert!(!spell::is_checking(&f.editor));
+        action.activate(None);
+        assert!(spell::adapter(&f.editor).is_none(), "off again");
+        assert!(adapter.upgrade().is_none(), "the adapter is gone");
+        // (The tag leaves from an idle callback, after the adapter's own clean-up.)
+        common::pump_for(Duration::from_millis(20));
+        assert_eq!(
+            buffer.tag_table().size(),
+            tags - 1,
+            "with its underline tag"
+        );
+        retag();
+        common::assert_no_new_problems(before);
+        common::pump_for(Duration::from_millis(100));
+        assert!(spell::adapter(&f.editor).is_none() && !spell::is_checking(&f.editor));
+        // And it starts again.
+        action.activate(None);
+        f.expect_flagged(&["qqzzwrong"], "on again");
+    }
+
+    /// A config reload that makes an environment math (`[editor] math_envs`), or prose again,
+    /// changes the scanner's view of lines no one edited: on a line never on screen, the word in
+    /// it loses its underline, and gets it back. The text does not change, so the tokens the filter
+    /// keeps for the last line it looked at must not outlive the rules they were scanned with.
+    fn math_envs_reload() {
+        if !has_test_dictionary() {
+            return;
+        }
+        let mut config = config(Vec::new());
+        config.spell.language = TEST_LANGUAGE.into();
+        // Only words of the test dictionary before it, so that the line below is the last one the
+        // filter is asked about.
+        let mut text = "fine text here\n".repeat(200);
+        text.push_str("\\begin{qqzzmath} qqzzinside \\end{qqzzmath}\n");
+        let f = fixture("math-envs", "main.tex", &text, config);
+        f.expect_flagged(&["qqzzinside"], "an environment the scanner does not know");
+        let h = highlight::highlighter(&f.editor).expect("highlighted");
+        assert!(
+            !h.is_tagged(200),
+            "the environment's line was never on screen"
+        );
+        f.config(|c| c.editor.math_envs = vec!["qqzzmath".into()]);
+        f.expect_flagged(&[], "a math environment");
+        f.config(|c| c.editor.math_envs = Vec::new());
+        f.expect_flagged(&["qqzzinside"], "prose again");
+    }
 }

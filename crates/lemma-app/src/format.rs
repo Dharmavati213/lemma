@@ -24,12 +24,10 @@ use crate::review_ui;
 use crate::window::WindowState;
 use adw::prelude::*;
 use lemma_core::{Origin, TextEdit};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long latexindent may run.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
@@ -76,13 +74,11 @@ static OVERRIDE: Mutex<Option<(PathBuf, Duration)>> = Mutex::new(None);
 /// Uses `program` (a fake latexindent) with `timeout` from the next window on; `None` restores
 /// `latexindent` and [`TIMEOUT`].
 pub fn set_program(program: Option<(PathBuf, Duration)>) {
-    *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = program;
+    *crate::fsutil::lock(&OVERRIDE) = program;
 }
 
 fn program() -> (PathBuf, Duration) {
-    OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::fsutil::lock(&OVERRIDE)
         .clone()
         .unwrap_or_else(|| (PathBuf::from("latexindent"), TIMEOUT))
 }
@@ -204,53 +200,23 @@ fn run_in(
     dir: &Path,
 ) -> Result<String, String> {
     let name = program.display();
-    let mut child = lemma_core::process::command(program)
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{name} {NOT_STARTED}: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let input = input.to_owned();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(input.as_bytes());
-    });
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let mut stderr = child.stderr.take().ok_or("no stderr")?;
-    let errors = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stderr.read_to_end(&mut out);
-        out
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{name} took longer than {} s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("{name}: {e}")),
-        }
-    };
-    let _ = writer.join();
-    let out = reader.join().unwrap_or_default();
-    let err = errors.join().unwrap_or_default();
+    let mut cmd = lemma_core::process::command(program);
+    cmd.args(args).current_dir(dir);
+    let output =
+        lemma_core::process::run_with_timeout(&mut cmd, Some(input.as_bytes()), timeout, None)
+            .map_err(|e| format!("{name} {NOT_STARTED}: {e}"))?;
+    if output.timed_out {
+        return Err(format!("{name} took longer than {} s", timeout.as_secs()));
+    }
+    let status = output
+        .status
+        .ok_or_else(|| format!("{name} stopped unexpectedly"))?;
     if !status.success() {
-        let err = String::from_utf8_lossy(&err);
+        let err = String::from_utf8_lossy(&output.stderr);
         let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         return Err(format!("{name} failed ({status}): {first}"));
     }
-    String::from_utf8(out).map_err(|_| format!("{name} wrote text that is not UTF-8"))
+    String::from_utf8(output.stdout).map_err(|_| format!("{name} wrote text that is not UTF-8"))
 }
 
 /// Formats `input` with latexindent at `program` (on the calling thread).
@@ -467,7 +433,7 @@ mod tests {
         );
         let err = run(sh, &["-c", "echo oops >&2; exit 3"], "", TIMEOUT).unwrap_err();
         assert!(err.contains("oops"), "{err}");
-        let t = Instant::now();
+        let t = std::time::Instant::now();
         let err = run(sh, &["-c", "sleep 5"], "", Duration::from_millis(200)).unwrap_err();
         assert!(err.contains("took longer"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(3));

@@ -99,10 +99,8 @@ pub async fn run_hover_ref_demo(state: Rc<WindowState>) -> Result<(), String> {
     })
     .await?;
     // The PDF crop, when there is one, replaces the source lines.
-    let _ = testmode::wait_until(Duration::from_secs(5), "the PDF crop", || {
-        super::crop::settled(&view)
-    })
-    .await;
+    let _ =
+        testmode::wait_until(Duration::from_secs(5), "the PDF crop", super::crop::settled).await;
     if !testmode::wait_for_frames(&state.window, 1).await {
         return Err("the window drew no frame".into());
     }
