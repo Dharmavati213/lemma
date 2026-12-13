@@ -69,6 +69,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.0.0" date="2026-12-13">
+      <url type="details">https://github.com/dharmavati213/lemma/releases/tag/2</url>
+      <description>
+        <p>
+          Lemma 2: native rsT (rstex) LaTeX compiler integration for full builds and math/TikZ-CD
+          previews, mathematician workflow improvements, native GTK/libadwaita UI polish, faster
+          quick fixes, and bug fixes.
+        </p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-10-25">
       <url type="details">https://github.com/dharmavati213/lemma/releases/tag/zeta</url>
       <description>

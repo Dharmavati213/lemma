@@ -451,7 +451,7 @@ resolver = "3"
 members = ["crates/*", "tools/lemma-fake-agent", "xtask"]
 
 [workspace.package]
-version = "0.2.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.92"
 license = "GPL-3.0-or-later"

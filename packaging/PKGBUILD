@@ -1,6 +1,6 @@
 # Lemma for Arch Linux, built from the local repository this file lives in (see README).
 pkgname=lemma
-pkgver=0.2.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="LaTeX editor that shows an AI agent's edits inline for review (GTK 4)"
 arch=('x86_64')

@@ -4,10 +4,21 @@ Releases are named after Greek letters; the version number is in `Cargo.toml`. E
 notes, with its downloads, are in [`docs/releases/`](docs/releases/) and on the
 [releases page](https://github.com/dharmavati213/lemma/releases).
 
-## Unreleased
+## 2 (2.0.0), 2026-12-13
 
 ### Added
 
+- **rsT (`rstex`) compiler integration**: Lemma now uses [rsT](https://github.com/Dharmavati213/rstex)
+  (`rstex --until-stable`) automatically for pdfLaTeX builds and math/TikZ-CD hover & live previews
+  whenever `rstex` is installed on `PATH` or beside Lemma, with automatic fallback to `latexmk` for
+  LuaLaTeX, XeLaTeX, `latexmkrc` projects, or custom `[build] latexmk` wrappers. Includes external
+  tool handback (`bibtex`, `biber`, `makeindex`), pure-Rust Clean Build Files without needing
+  `latexmk`, `[build] compiler` (`auto`, `rstex`, `latexmk`) and `[build] rstex` settings, and a
+  **Compiler** selector in **Preferences → Preview → Build**.
+- **Mathematician workflow & UI polish**: project-wide diff history and step-diff navigation,
+  automatic project-root & agent sync, LaTeX editing hotkeys and smart list items, refined native
+  GTK/libadwaita styling, aligned toolbars, PDF HUD, and improved SyncTeX inverse search and
+  root-switching.
 - A small pill of two labelled buttons in the top left corner of the PDF jumps between the
   source and the PDF. **Source** opens the source line at the middle of the page on screen (the
   page number the toolbar shows), or, while the PDF has not moved since **PDF**, the line that
