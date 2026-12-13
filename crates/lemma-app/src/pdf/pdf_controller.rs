@@ -35,22 +35,34 @@
 //! [`search`]: super::search
 //! [`sidebar`]: super::sidebar
 
-use super::pdf_view::{PageRect, PdfView, Reveal};
+use super::pdf_view::{Fit, PageRect, PdfView, Reveal};
+use super::portal::{self, PinnedSpec, Portal, PortalCallbacks};
+use super::selection::{Selection, SelectionCallbacks};
+use super::sidebar::NoteRow;
+use super::tabs::{PdfTabState, PdfTabs, TabCallbacks};
 use super::{detach, links, search, sidebar};
 use crate::app::set_default_accels;
 use crate::build_ui::install_css_once;
 use crate::diagnostics_panel;
+use crate::palette::{Picker, PickerRow, PickerSpec};
+use crate::references;
+use crate::references::annotations::{HighlightColor, PdfAnnotations};
+use crate::references::history::PdfReadPlace;
 use crate::window::WindowState;
 use adw::prelude::*;
 use gtk::gdk;
 use lemma_build::PdfStamp;
-use lemma_pdf::{PdfCmd, PdfEvent, PdfHandle, SpreadMode, SyncBox, ThumbReq, Thumbnail};
+use lemma_pdf::{
+    Anchor, CropReq, MathIndex, PdfCmd, PdfEvent, PdfHandle, PdfMetadata, RenderedCrop, SpreadMode,
+    SyncBox, ThumbReq, Thumbnail,
+};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Follow-cursor mode searches this long after the cursor stops moving.
 const FOLLOW_DELAY: Duration = Duration::from_millis(200);
@@ -183,13 +195,17 @@ struct Inner {
     source_flash: RefCell<Option<(glib::WeakRef<sourceview5::Buffer>, glib::SourceId)>>,
     /// Logical page labels `(generation, labels)` for page-jump fallback when the strip is unbuilt.
     page_labels: RefCell<(u64, Vec<String>)>,
-    /// The "pdf" page of `stack`: toolbar, search bar, strip and view.
+    /// The "pdf" page of `stack`: tabs, toolbar, search bar, portal, strip and view.
     content: gtk::Box,
+    tabs: OnceCell<Rc<PdfTabs>>,
+    portal: OnceCell<Rc<Portal>>,
+    selection: OnceCell<Rc<Selection>>,
     zoom_in_action: OnceCell<gio::SimpleAction>,
     zoom_out_action: OnceCell<gio::SimpleAction>,
     follow_cursor_action: OnceCell<gio::SimpleAction>,
     two_page_action: OnceCell<gio::SimpleAction>,
     cover_page_action: OnceCell<gio::SimpleAction>,
+    trim_margins_action: OnceCell<gio::SimpleAction>,
     // M3 modules (WP3.4), registered by their `install`.
     search: OnceCell<Rc<search::Search>>,
     links: OnceCell<Rc<links::Links>>,
@@ -197,6 +213,31 @@ struct Inner {
     /// The thumbnail requests of the preview and of the strip, sent as one list.
     thumb_wants: RefCell<(Vec<ThumbReq>, Vec<ThumbReq>)>,
     launch_hook: RefCell<Option<Box<LaunchHook>>>,
+    /// Math theorem/definition/equation/citation index of the shown generation.
+    math_index: RefCell<Option<(u64, Arc<MathIndex>)>>,
+    /// Extracted PDF metadata and DOI/arXiv identifiers of the shown generation.
+    metadata: RefCell<Option<(u64, PdfMetadata)>>,
+    /// Persistent non-destructive highlights and notes for the shown PDF.
+    annotations: RefCell<PdfAnnotations>,
+    /// Latest compiled build PDF and stamp (kept while reading a reference PDF tab).
+    build_latest: RefCell<Option<(PathBuf, Option<PdfStamp>)>>,
+    /// Saved tab / reading-history state applied once the next `PdfEvent::Opened` completes.
+    pending_restore: RefCell<Option<PendingRestore>>,
+    /// Guard against re-entering tab switching during tab selection callbacks.
+    switching_tab: Cell<bool>,
+}
+
+/// View/tab state restored once a switched or reopened PDF finishes opening.
+struct PendingRestore {
+    path: PathBuf,
+    anchor: Option<Anchor>,
+    zoom: Option<f64>,
+    fit: Fit,
+    dark: Option<bool>,
+    trim_margins: bool,
+    back: Vec<Anchor>,
+    forward: Vec<Anchor>,
+    pinned: Vec<PinnedSpec>,
 }
 
 /// A forward search waiting for its answer.
@@ -388,6 +429,74 @@ impl PdfController {
     pub(super) fn strip(&self) -> Option<&Rc<sidebar::Strip>> {
         self.inner.strip.get()
     }
+
+    /// Opens an arbitrary reference PDF (book, paper, Zotero attachment) in a PDF tab, showing
+    /// the PDF pane and restoring any saved reading position.
+    pub fn open_reference(&self, path: &Path, bib_key: Option<String>) {
+        self.inner.open_reference(path, bib_key);
+    }
+
+    /// The BibTeX key associated with the currently shown PDF, if any.
+    pub fn current_bib_key(&self) -> Option<String> {
+        self.inner.current_bib_key()
+    }
+
+    /// The indexed theorems, definitions, equations and bibliography entries of the shown PDF.
+    pub fn math_index(&self) -> Option<Arc<MathIndex>> {
+        let shown_gen = self.generation()?;
+        let guard = self.inner.math_index.borrow();
+        guard
+            .as_ref()
+            .filter(|(g, _)| *g == shown_gen)
+            .map(|(_, idx)| Arc::clone(idx))
+    }
+
+    /// DOI / arXiv identifiers detected on the first pages of the shown PDF.
+    pub fn detected_identifiers(&self) -> Vec<String> {
+        let Some(shown_gen) = self.generation() else {
+            return Vec::new();
+        };
+        let guard = self.inner.metadata.borrow();
+        guard
+            .as_ref()
+            .filter(|(g, _)| *g == shown_gen)
+            .map(|(_, m)| m.identifiers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pins a theorem/definition/equation crop into the Pinned References portal.
+    pub fn pin_ref(&self, spec: PinnedSpec) {
+        if let Some(portal) = self.inner.portal.get() {
+            portal.pin(spec);
+        }
+    }
+
+    /// Enables or disables Smart Margin Crop ("Trim Margins") on the PDF view.
+    pub fn set_trim_margins(&self, enabled: bool) {
+        self.inner.set_trim_margins(enabled);
+    }
+
+    /// Wires `Selection`, `Links`, `Strip`, `Portal`, and `references` open-PDF callbacks once
+    /// all PDF modules have been installed.
+    pub fn wire_extras(&self) {
+        self.inner.wire_extras();
+    }
+}
+
+/// The texture of a rendered crop (no copy); `None` for a malformed bitmap.
+fn crop_texture(crop: RenderedCrop) -> Option<(CropReq, gdk::Texture)> {
+    let RenderedCrop {
+        req,
+        width,
+        height,
+        stride,
+        data,
+    } = crop;
+    let Some((texture, _)) = super::bgra_texture(width, height, stride, data) else {
+        tracing::warn!("dropping a malformed crop for {req:?}");
+        return None;
+    };
+    Some((req, texture))
 }
 
 /// The texture of a thumbnail from the PDF thread (no copy) and its size in bytes; `None` for a
@@ -432,6 +541,19 @@ impl Inner {
     }
 
     fn open(&self, pdf: &Path, stamp: Option<PdfStamp>) {
+        self.build_latest.replace(Some((pdf.to_path_buf(), stamp)));
+        if let Some(tabs) = self.tabs.get() {
+            let (_id, active) = tabs.ensure_build_tab(pdf);
+            if !active {
+                // User is reading a reference PDF tab: remember the rebuilt PDF without
+                // yanking them away; the build tab shows a subtle update indicator.
+                return;
+            }
+        }
+        self.open_path_now(pdf, stamp);
+    }
+
+    fn open_path_now(&self, pdf: &Path, stamp: Option<PdfStamp>) {
         let generation = self.last_generation.get() + 1;
         self.last_generation.set(generation);
         // A rebuild of the file asked for last shows with its page sizes until the PDF thread has
@@ -458,6 +580,564 @@ impl Inner {
         });
     }
 
+    fn current_bib_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .tabs
+            .get()
+            .and_then(|t| t.active())
+            .and_then(|tab| tab.bib_key)
+        {
+            return Some(key);
+        }
+        let state = self.state.upgrade()?;
+        let (_, path) = self.shown.borrow().clone()?;
+        references::find_bib_key_for_pdf(&state, &path)
+    }
+
+    fn save_active_tab_state(&self) {
+        let Some((_, shown_path)) = self.shown.borrow().clone() else {
+            return;
+        };
+        let anchor = self.view.anchor();
+        let zoom = self.view.zoom();
+        let fit = self.view.fit();
+        let dark = self.dark_overrides.borrow().get(&shown_path).copied();
+        let trim_margins = self.view.is_trim_margins();
+        let (back, forward) = self
+            .links
+            .get()
+            .map(|l| l.history_snapshot())
+            .unwrap_or_default();
+        let pinned = self
+            .portal
+            .get()
+            .map(|p| p.snapshot_specs())
+            .unwrap_or_default();
+        if let Some(tabs) = self.tabs.get() {
+            tabs.update_active_state(|tab| {
+                tab.anchor = anchor;
+                tab.zoom = zoom;
+                tab.fit = fit;
+                tab.dark = dark;
+                tab.trim_margins = trim_margins;
+                tab.back = back;
+                tab.forward = forward;
+                tab.pinned = pinned;
+            });
+        }
+        if let (Some(state), Some(anchor)) = (self.state.upgrade(), anchor) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let fit_str = match fit {
+                Fit::Width => "width",
+                Fit::Page => "page",
+                Fit::None => "none",
+            }
+            .to_owned();
+            references::history_record(
+                &state,
+                &shown_path,
+                PdfReadPlace {
+                    page: anchor.page,
+                    frac: anchor.frac,
+                    x: anchor.x,
+                    zoom,
+                    fit: fit_str,
+                    dark,
+                    trim_margins,
+                    last_opened_unix: now,
+                },
+            );
+        }
+    }
+
+    fn open_reference(&self, path: &Path, bib_key: Option<String>) {
+        if !path.is_file() {
+            if let Some(state) = self.state.upgrade() {
+                state.toast(&format!("PDF file not found: {}", path.display()));
+            }
+            return;
+        }
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if detach::is_detached(&state) {
+            detach::present(&state);
+        } else {
+            state.pdf_pane.set_visible(true);
+        }
+        let resolved_key = bib_key.or_else(|| references::find_bib_key_for_pdf(&state, path));
+        let Some(tabs) = self.tabs.get() else {
+            self.open_path_now(path, None);
+            return;
+        };
+        let prev_active = tabs.active_id();
+        self.save_active_tab_state();
+        self.switching_tab.set(true);
+        let (id, created) = tabs.open_reference(path, resolved_key);
+        self.switching_tab.set(false);
+        if prev_active == Some(id) && self.shown.borrow().as_ref().is_some_and(|(_, p)| p == path) {
+            return;
+        }
+        let restore = if !created {
+            tabs.active().map(|tab| PendingRestore::from_tab(&tab))
+        } else {
+            references::history_get(&state, path)
+                .map(|place| PendingRestore::from_history(path, &place))
+        };
+        self.pending_restore.replace(restore);
+        self.open_path_now(path, None);
+    }
+
+    fn switch_tab(&self, id: u64) {
+        if self.switching_tab.get() {
+            return;
+        }
+        let Some(tabs) = self.tabs.get() else {
+            return;
+        };
+        if tabs.active_id() == Some(id) {
+            return;
+        }
+        self.save_active_tab_state();
+        self.switching_tab.set(true);
+        let tab = tabs.select(id);
+        self.switching_tab.set(false);
+        let Some(tab) = tab else {
+            return;
+        };
+        let (target_path, stamp) = if tab.is_build {
+            if let Some((latest, stamp)) = self.build_latest.borrow().clone() {
+                (latest, stamp)
+            } else {
+                (tab.path.clone(), None)
+            }
+        } else {
+            (tab.path.clone(), None)
+        };
+        let mut restore = PendingRestore::from_tab(&tab);
+        restore.path = target_path.clone();
+        self.pending_restore.replace(Some(restore));
+        self.open_path_now(&target_path, stamp);
+    }
+
+    fn close_tab(&self, id: u64) {
+        let Some(tabs) = self.tabs.get() else {
+            return;
+        };
+        let closing_active = tabs.active_id() == Some(id);
+        if closing_active {
+            self.save_active_tab_state();
+        }
+        self.switching_tab.set(true);
+        let next = tabs.close(id);
+        self.switching_tab.set(false);
+        if !closing_active {
+            return;
+        }
+        if let Some(next_id) = next
+            && let Some(tab) = tabs.active()
+            && tab.id == next_id
+        {
+            let (target_path, stamp) = if tab.is_build {
+                self.build_latest
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| (tab.path.clone(), None))
+            } else {
+                (tab.path.clone(), None)
+            };
+            let mut restore = PendingRestore::from_tab(&tab);
+            restore.path = target_path.clone();
+            self.pending_restore.replace(Some(restore));
+            self.open_path_now(&target_path, stamp);
+        } else {
+            self.shown.replace(None);
+            self.requested.replace(None);
+            self.requested_stamp.set(None);
+            self.annotations.replace(PdfAnnotations::default());
+            self.view.clear_highlights();
+            self.view.clear_selection();
+            if let Some(portal) = self.portal.get() {
+                portal.unpin_all();
+            }
+            self.stack.set_visible_child_name("empty");
+            self.enable_handoff();
+        }
+    }
+
+    fn set_trim_margins(&self, enabled: bool) {
+        self.view.set_trim_margins(enabled);
+        if let Some(action) = self.trim_margins_action.get() {
+            action.set_state(&enabled.into());
+        }
+        if enabled && self.shown.borrow().is_some() {
+            self.send(PdfCmd::ContentMargins);
+        }
+    }
+
+    fn sync_annotations_to_views(&self) {
+        let dark = self.view.is_dark();
+        let ann = self.annotations.borrow();
+        type PageHighlightVec = Vec<(Vec<PageRect>, (f32, f32, f32, f32))>;
+        let mut by_page: HashMap<u32, PageHighlightVec> = HashMap::new();
+        let mut notes = Vec::with_capacity(ann.highlights.len());
+        for hl in &ann.highlights {
+            let rgba = hl.color.rgba(dark);
+            by_page
+                .entry(hl.page)
+                .or_default()
+                .push((hl.rects.clone(), rgba));
+            let y_bp = hl.rects.first().map_or(0.0, |r| r.1);
+            notes.push(NoteRow {
+                id: hl.id,
+                page: hl.page,
+                y_bp,
+                color_rgba: rgba,
+                text: hl.text.clone(),
+                note: hl.note.clone(),
+            });
+        }
+        self.view.set_highlights(by_page);
+        if let Some(strip) = self.strip.get() {
+            strip.set_notes(notes);
+        }
+    }
+
+    fn add_highlight(
+        &self,
+        page: u32,
+        rects: Vec<PageRect>,
+        text: String,
+        color: HighlightColor,
+        note: String,
+    ) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Some((_, path)) = self.shown.borrow().clone() else {
+            return;
+        };
+        {
+            let mut ann = self.annotations.borrow_mut();
+            ann.add_highlight(page, rects, text, color, note);
+            references::annotations_save(&state, &path, &ann);
+        }
+        self.sync_annotations_to_views();
+    }
+
+    fn remove_highlight(&self, id: u64) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Some((_, path)) = self.shown.borrow().clone() else {
+            return;
+        };
+        let removed = {
+            let mut ann = self.annotations.borrow_mut();
+            let ok = ann.remove_highlight(id);
+            if ok {
+                references::annotations_save(&state, &path, &ann);
+            }
+            ok
+        };
+        if removed {
+            self.sync_annotations_to_views();
+        }
+    }
+
+    fn edit_highlight_dialog(self: &Rc<Self>, id: u64) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let existing = {
+            let ann = self.annotations.borrow();
+            ann.highlights
+                .iter()
+                .find(|h| h.id == id)
+                .map(|h| (h.color, h.note.clone(), h.text.clone()))
+        };
+        let Some((color, note, text)) = existing else {
+            return;
+        };
+        let entry = gtk::Entry::builder()
+            .text(&note)
+            .placeholder_text("Add a note about this highlight…")
+            .activates_default(true)
+            .build();
+        let preview = if text.chars().count() > 100 {
+            let short: String = text.chars().take(100).collect();
+            format!("“{short}…”")
+        } else {
+            format!("“{text}”")
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading("Edit Highlight Note")
+            .body(&preview)
+            .extra_child(&entry)
+            .close_response("cancel")
+            .default_response("save")
+            .build();
+        dialog.add_responses(&[
+            ("remove", "_Remove"),
+            ("cancel", "_Cancel"),
+            ("save", "_Save"),
+        ]);
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, resp| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if resp == "remove" {
+                inner.remove_highlight(id);
+            } else if resp == "save" {
+                let new_note = entry.text().to_string();
+                if let (Some(state), Some((_, path))) =
+                    (inner.state.upgrade(), inner.shown.borrow().clone())
+                {
+                    let mut ann = inner.annotations.borrow_mut();
+                    if ann.update_highlight(id, color, new_note) {
+                        references::annotations_save(&state, &path, &ann);
+                    }
+                }
+                inner.sync_annotations_to_views();
+            }
+        });
+        let parent: gtk::Widget = self
+            .view
+            .root()
+            .map_or_else(|| state.window.clone().upcast(), |r| r.upcast());
+        dialog.present(Some(&parent));
+    }
+
+    fn cite_label(&self, label: &str) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if let Some(key) = self.current_bib_key() {
+            references::cite_in_editor(&state, &key, Some(label));
+        } else {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(label);
+            }
+            state.toast(&format!("Copied “{label}”"));
+        }
+    }
+
+    fn wire_extras(self: &Rc<Self>) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        // Register open-PDF callback for References sidebar, Files panel, CLI, Open dialog.
+        let weak = Rc::downgrade(self);
+        references::set_open_pdf_handler(&state, move |path, bib_key| {
+            if let Some(inner) = weak.upgrade() {
+                inner.open_reference(path, bib_key);
+            }
+        });
+
+        // Build Selection controller with full callbacks.
+        let weak_req = Rc::downgrade(self);
+        let weak_hl = Rc::downgrade(self);
+        let weak_search = Rc::downgrade(self);
+        let weak_cite = Rc::downgrade(self);
+        let weak_jump = Rc::downgrade(self);
+        let weak_pin = Rc::downgrade(self);
+        let weak_hit_link = Rc::downgrade(self);
+        let weak_detect = Rc::downgrade(self);
+        let weak_hit_hl = Rc::downgrade(self);
+        let weak_edit_hl = Rc::downgrade(self);
+        let weak_rm_hl = Rc::downgrade(self);
+        let weak_import_id = Rc::downgrade(self);
+        let weak_run_import = Rc::downgrade(self);
+
+        let selection = Selection::new(
+            &state,
+            &self.view,
+            SelectionCallbacks {
+                on_request_text: Rc::new(move |page| {
+                    if let Some(inner) = weak_req.upgrade() {
+                        inner.send(PdfCmd::PageText { page });
+                    }
+                }),
+                on_highlight: Rc::new(move |page, rects, text, color, note| {
+                    if let Some(inner) = weak_hl.upgrade() {
+                        inner.add_highlight(page, rects, text, color, note);
+                    }
+                }),
+                on_search_selection: Rc::new(move |text| {
+                    if let Some(inner) = weak_search.upgrade()
+                        && let Some(state) = inner.state.upgrade()
+                    {
+                        search::search_now(&state, &text);
+                    }
+                }),
+                on_cite_selection: Rc::new(move |page, ref_label| {
+                    if let Some(inner) = weak_cite.upgrade()
+                        && let Some(state) = inner.state.upgrade()
+                    {
+                        let note = ref_label.unwrap_or_else(|| format!("p. {}", page + 1));
+                        if let Some(key) = inner.current_bib_key() {
+                            references::cite_in_editor(&state, &key, Some(&note));
+                        } else if let Some(display) = gdk::Display::default() {
+                            display.clipboard().set_text(&note);
+                            state.toast(&format!("Copied “{note}”"));
+                        }
+                    }
+                }),
+                on_jump_ref: Rc::new(move |detected| {
+                    if let Some(inner) = weak_jump.upgrade()
+                        && let Some(shown_gen) = inner.shown.borrow().as_ref().map(|(g, _)| *g)
+                        && let Some((_, index)) = inner
+                            .math_index
+                            .borrow()
+                            .as_ref()
+                            .filter(|(g, _)| *g == shown_gen)
+                        && let Some(item) = if detected.is_bib {
+                            index.resolve_bib(&detected.number)
+                        } else {
+                            index.resolve(detected.kind, &detected.number)
+                        }
+                    {
+                        let (page, y) = (item.page, item.y_start_bp);
+                        if let Some(links) = inner.links.get() {
+                            links.jump(page, Some(y));
+                        } else {
+                            inner.view.scroll_to_point(page, y, links::JUMP_MARGIN);
+                        }
+                    }
+                }),
+                on_pin_ref: Rc::new(move |detected| {
+                    if let Some(inner) = weak_pin.upgrade()
+                        && let Some(shown_gen) = inner.shown.borrow().as_ref().map(|(g, _)| *g)
+                        && let Some(spec) = inner
+                            .math_index
+                            .borrow()
+                            .as_ref()
+                            .filter(|(g, _)| *g == shown_gen)
+                            .and_then(|(_, index)| {
+                                let item = if detected.is_bib {
+                                    index.resolve_bib(&detected.number)
+                                } else {
+                                    index.resolve(detected.kind, &detected.number)
+                                }?;
+                                let page_label = inner
+                                    .strip
+                                    .get()
+                                    .map(|s| s.page_label(item.page))
+                                    .unwrap_or_else(|| (item.page + 1).to_string());
+                                Some(PinnedSpec {
+                                    page: item.page,
+                                    page_label,
+                                    label: item.title.clone(),
+                                    region_bp: item.bbox_bp,
+                                })
+                            })
+                        && let Some(portal) = inner.portal.get()
+                    {
+                        portal.pin(spec);
+                    }
+                }),
+                on_hit_link: Rc::new(move |x, y| {
+                    weak_hit_link
+                        .upgrade()
+                        .and_then(|i| i.links.get().map(|l| l.has_interactive_hit(x, y)))
+                        .unwrap_or(false)
+                }),
+                on_detect_ref: Rc::new(move |page, char_idx| {
+                    weak_detect
+                        .upgrade()
+                        .and_then(|i| {
+                            i.links
+                                .get()
+                                .and_then(|l| l.detected_ref_at(page, char_idx))
+                        })
+                        .map(|(d, _)| d)
+                }),
+                on_hit_highlight: Rc::new(move |page, x_bp, y_bp| {
+                    weak_hit_hl.upgrade().and_then(|i| {
+                        i.annotations
+                            .borrow()
+                            .hit_highlight(page, x_bp, y_bp)
+                            .map(|h| h.id)
+                    })
+                }),
+                on_edit_highlight: Rc::new(move |id| {
+                    if let Some(inner) = weak_edit_hl.upgrade() {
+                        inner.edit_highlight_dialog(id);
+                    }
+                }),
+                on_remove_highlight: Rc::new(move |id| {
+                    if let Some(inner) = weak_rm_hl.upgrade() {
+                        inner.remove_highlight(id);
+                    }
+                }),
+                on_import_citation: Rc::new(move || {
+                    weak_import_id.upgrade().and_then(|i| {
+                        let shown_gen = i.shown.borrow().as_ref().map(|(g, _)| *g)?;
+                        i.metadata
+                            .borrow()
+                            .as_ref()
+                            .filter(|(g, _)| *g == shown_gen)
+                            .and_then(|(_, m)| m.identifiers.first().cloned())
+                    })
+                }),
+                on_run_import_citation: Rc::new(move |raw_id| {
+                    if let Some(inner) = weak_run_import.upgrade()
+                        && let Some(state) = inner.state.upgrade()
+                        && let Some((_, path)) = inner.shown.borrow().clone()
+                    {
+                        references::import_from_pdf_identifier(&state, &raw_id, &path);
+                    }
+                }),
+            },
+        );
+        let _ = self.selection.set(selection.clone());
+
+        // Wire Links to share Selection's bounded PageText cache + Portal + Cite.
+        if let Some(links) = self.links.get() {
+            let sel_weak = Rc::downgrade(&selection);
+            links.set_page_text_provider(move |page| {
+                sel_weak.upgrade().and_then(|s| s.page_text(page))
+            });
+            let weak_pin = Rc::downgrade(self);
+            links.set_pin_handler(move |spec| {
+                if let Some(inner) = weak_pin.upgrade()
+                    && let Some(portal) = inner.portal.get()
+                {
+                    portal.pin(spec);
+                }
+            });
+            let weak_cite = Rc::downgrade(self);
+            links.set_cite_handler(move |label| {
+                if let Some(inner) = weak_cite.upgrade() {
+                    inner.cite_label(&label);
+                }
+            });
+        }
+
+        // Wire Strip Index/Notes Pin + Delete handlers.
+        if let Some(strip) = self.strip.get() {
+            let weak_pin = Rc::downgrade(self);
+            strip.set_pin_handler(move |spec| {
+                if let Some(inner) = weak_pin.upgrade()
+                    && let Some(portal) = inner.portal.get()
+                {
+                    portal.pin(spec);
+                }
+            });
+            let weak_del = Rc::downgrade(self);
+            strip.set_delete_note_handler(move |id| {
+                if let Some(inner) = weak_del.upgrade() {
+                    inner.remove_highlight(id);
+                }
+            });
+        }
+    }
+
     /// Takes the pending `Open` of `generation` (and drops older ones, which the PDF thread has
     /// answered already); returns its path.
     fn take_pending(&self, generation: u64) -> Option<PathBuf> {
@@ -471,6 +1151,14 @@ impl Inner {
     }
 
     fn forward(&self, file: &Path, line: u32, reveal: Option<Reveal>) {
+        // Explicit forward search while reading a reference PDF switches back to the build PDF.
+        if reveal.is_some()
+            && let Some(tabs) = self.tabs.get()
+            && let Some(build_id) = tabs.build_tab_id()
+            && tabs.active_id() != Some(build_id)
+        {
+            self.switch_tab(build_id);
+        }
         if self.shown.borrow().is_none() {
             if reveal.is_some()
                 && let Some(state) = self.state.upgrade()
@@ -770,6 +1458,50 @@ impl Inner {
                     s.page_labels(generation, labels);
                 }
             }
+            PdfEvent::PageText {
+                generation,
+                page,
+                text,
+            } => {
+                if let Some(sel) = self.selection.get() {
+                    sel.page_text_arrived(generation, page, Arc::new(text));
+                }
+            }
+            PdfEvent::RenderedCrop(crop) => {
+                let Some((req, texture)) = crop_texture(crop) else {
+                    return;
+                };
+                if portal::is_portal_crop_id(req.id) {
+                    if let Some(portal) = self.portal.get() {
+                        portal.crop_arrived(req, &texture);
+                    }
+                } else if let Some(links) = self.links.get() {
+                    links.crop_arrived(req, &texture);
+                }
+            }
+            PdfEvent::MathIndex { generation, index } => {
+                if self.shown.borrow().as_ref().map(|(g, _)| *g) != Some(generation) {
+                    return;
+                }
+                self.math_index
+                    .replace(Some((generation, Arc::clone(&index))));
+                if let Some(l) = self.links.get() {
+                    l.math_index_arrived(generation, Arc::clone(&index));
+                }
+                if let Some(s) = self.strip.get() {
+                    s.math_index(generation, index);
+                }
+            }
+            PdfEvent::ContentMargins { generation, crop } => {
+                if self.shown.borrow().as_ref().map(|(g, _)| *g) == Some(generation) {
+                    self.view.set_content_crop(crop);
+                }
+            }
+            PdfEvent::Metadata { generation, info } => {
+                if self.shown.borrow().as_ref().map(|(g, _)| *g) == Some(generation) {
+                    self.metadata.replace(Some((generation, info)));
+                }
+            }
         }
     }
 
@@ -805,7 +1537,10 @@ impl Inner {
         }
         if !rebuilt {
             self.page_labels.replace((0, Vec::new()));
+            self.math_index.replace(None);
+            self.metadata.replace(None);
         }
+        let opened_path = path.clone();
         self.shown.replace(Some((generation, path)));
         if rebuilt {
             self.view.set_document(generation, page_sizes);
@@ -813,17 +1548,79 @@ impl Inner {
             self.view.open_document(generation, page_sizes);
         }
         self.stack.set_visible_child_name("pdf");
+        let restore = self
+            .pending_restore
+            .borrow_mut()
+            .take()
+            .filter(|r| r.path == opened_path);
+        if let Some(restore) = &restore {
+            if let Some(dark) = restore.dark {
+                self.dark_overrides
+                    .borrow_mut()
+                    .insert(opened_path.clone(), dark);
+            }
+            self.view.set_trim_margins(restore.trim_margins);
+            if let Some(action) = self.trim_margins_action.get() {
+                action.set_state(&restore.trim_margins.into());
+            }
+            match restore.fit {
+                Fit::Width => self.view.set_fit_width(),
+                Fit::Page => self.view.set_fit_page(),
+                Fit::None => {
+                    if let Some(zoom) = restore.zoom {
+                        self.view.set_zoom(zoom, None);
+                    }
+                }
+            }
+            if let Some(anchor) = restore.anchor {
+                self.view.set_anchor(anchor);
+            }
+        }
         self.refresh_dark();
         self.enable_handoff();
+        // Hide SyncTeX pill only when viewing a non-build reference PDF that has no SyncTeX file.
+        let is_ref_tab = self
+            .tabs
+            .get()
+            .and_then(|t| t.active())
+            .is_some_and(|tab| !tab.is_build);
+        self.sync_buttons
+            .set_visible(!is_ref_tab || has_synctex(&opened_path));
         // M3: the modules follow the new document (after the view, which they read).
         if let Some(l) = self.links.get() {
             l.document_changed(generation, rebuilt);
+            if let Some(restore) = &restore {
+                l.restore_history(restore.back.clone(), restore.forward.clone());
+            }
         }
         if let Some(s) = self.strip.get() {
             s.document_changed(generation, rebuilt);
         }
         if let Some(s) = self.search.get() {
             s.document_changed(generation, rebuilt);
+        }
+        if let Some(sel) = self.selection.get() {
+            sel.document_changed(generation);
+        }
+        if let Some(portal) = self.portal.get() {
+            portal.set_document(generation, self.view.is_dark(), self.view.device_scale());
+            if let Some(restore) = restore {
+                portal.restore_specs(restore.pinned);
+            } else if !rebuilt {
+                portal.unpin_all();
+            }
+        }
+        // Load persistent non-destructive highlights/notes for this PDF.
+        if let Some(state) = self.state.upgrade() {
+            let ann = references::annotations_load(&state, &opened_path);
+            self.annotations.replace(ann);
+            self.sync_annotations_to_views();
+        }
+        // Kick off lazy background math theorem/def/eq/bib indexing, margin analysis & metadata.
+        self.send(PdfCmd::MathIndex);
+        self.send(PdfCmd::Metadata);
+        if self.view.is_trim_margins() {
+            self.send(PdfCmd::ContentMargins);
         }
     }
 
@@ -944,6 +1741,12 @@ impl Inner {
     fn refresh_dark(&self) {
         let dark = self.effective_dark();
         self.view.set_dark(dark);
+        if let Some(portal) = self.portal.get() {
+            portal.set_dark(dark);
+        }
+        if !self.annotations.borrow().highlights.is_empty() {
+            self.sync_annotations_to_views();
+        }
         if let Some(action) = self.state.upgrade().and_then(|s| {
             s.window
                 .lookup_action("pdf-invert")
@@ -1203,8 +2006,48 @@ impl Inner {
     }
 }
 
+impl PendingRestore {
+    fn from_tab(tab: &PdfTabState) -> Self {
+        Self {
+            path: tab.path.clone(),
+            anchor: tab.anchor,
+            zoom: Some(tab.zoom),
+            fit: tab.fit,
+            dark: tab.dark,
+            trim_margins: tab.trim_margins,
+            back: tab.back.clone(),
+            forward: tab.forward.clone(),
+            pinned: tab.pinned.clone(),
+        }
+    }
+
+    fn from_history(path: &Path, place: &PdfReadPlace) -> Self {
+        let fit = match place.fit.as_str() {
+            "page" => Fit::Page,
+            "none" => Fit::None,
+            _ => Fit::Width,
+        };
+        Self {
+            path: path.to_path_buf(),
+            anchor: Some(Anchor {
+                page: place.page,
+                frac: place.frac,
+                x: place.x,
+            }),
+            zoom: Some(place.zoom),
+            fit,
+            dark: place.dark,
+            trim_margins: place.trim_margins,
+            back: Vec::new(),
+            forward: Vec::new(),
+            pinned: Vec::new(),
+        }
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.save_active_tab_state();
         if let Some(timer) = self.build_pulse_timer.get_mut().take() {
             timer.remove();
         }
@@ -1301,16 +2144,29 @@ fn toolbar_menu() -> gio::Menu {
         Some("<Control>1"),
     ));
     let layout = gio::Menu::new();
+    layout.append_item(&item("Trim _Margins", "win.pdf-trim-margins", None));
     layout.append_item(&item("_Two-Page Spread", "win.pdf-two-page", None));
     layout.append_item(&item("First Page as _Cover", "win.pdf-cover-page", None));
     layout.append_item(&item("_Follow Cursor", "win.pdf-follow-cursor", None));
+    let math = gio::Menu::new();
+    math.append_item(&item(
+        "Jump to _Theorem / Definition…",
+        "win.pdf-goto-theorem",
+        None,
+    ));
     let file = gio::Menu::new();
+    file.append_item(&item(
+        "Open _Reference PDF…",
+        "win.pdf-open-reference",
+        None,
+    ));
     file.append_item(&item("Open in Separate _Window", "win.pdf-detach", None));
     file.append_item(&item("_Open in Another App", "win.pdf-open-external", None));
     file.append_item(&item("_Show in Files", "win.pdf-show-in-folder", None));
     let menu = gio::Menu::new();
     menu.append_section(None, &zoom);
     menu.append_section(None, &layout);
+    menu.append_section(None, &math);
     menu.append_section(None, &file);
     menu
 }
@@ -1562,17 +2418,83 @@ pub fn install(state: &Rc<WindowState>) -> PdfController {
         source_flash: RefCell::new(None),
         page_labels: RefCell::new((0, Vec::new())),
         content,
+        tabs: OnceCell::new(),
+        portal: OnceCell::new(),
+        selection: OnceCell::new(),
         zoom_in_action: OnceCell::new(),
         zoom_out_action: OnceCell::new(),
         follow_cursor_action: OnceCell::new(),
         two_page_action: OnceCell::new(),
         cover_page_action: OnceCell::new(),
+        trim_margins_action: OnceCell::new(),
         search: OnceCell::new(),
         links: OnceCell::new(),
         strip: OnceCell::new(),
         thumb_wants: RefCell::new((Vec::new(), Vec::new())),
         launch_hook: RefCell::new(None),
+        math_index: RefCell::new(None),
+        metadata: RefCell::new(None),
+        annotations: RefCell::new(PdfAnnotations::default()),
+        build_latest: RefCell::new(None),
+        pending_restore: RefCell::new(None),
+        switching_tab: Cell::new(false),
     });
+
+    // Multi-PDF tab bar (auto-hidden when only the build PDF is open) and Pinned References portal.
+    let weak_sel = Rc::downgrade(&inner);
+    let weak_close = Rc::downgrade(&inner);
+    let weak_open = Rc::downgrade(&inner);
+    let pdf_tabs = PdfTabs::new(TabCallbacks {
+        on_select: Rc::new(move |id| {
+            if let Some(inner) = weak_sel.upgrade() {
+                inner.switch_tab(id);
+            }
+        }),
+        on_close: Rc::new(move |id| {
+            if let Some(inner) = weak_close.upgrade() {
+                inner.close_tab(id);
+            }
+        }),
+        on_open_new: Rc::new(move || {
+            if let Some(inner) = weak_open.upgrade()
+                && let Some(state) = inner.state.upgrade()
+            {
+                open_pdf_dialog(&state);
+            }
+        }),
+    });
+    inner.content.prepend(pdf_tabs.widget());
+    let _ = inner.tabs.set(pdf_tabs);
+
+    let weak_crop = Rc::downgrade(&inner);
+    let weak_jump = Rc::downgrade(&inner);
+    let weak_cite = Rc::downgrade(&inner);
+    let pdf_portal = Portal::new(PortalCallbacks {
+        request_crop: Rc::new(move |req| {
+            if let Some(inner) = weak_crop.upgrade() {
+                inner.send(PdfCmd::RenderCrop(req));
+            }
+        }),
+        on_jump: Rc::new(move |page, y_bp| {
+            if let Some(inner) = weak_jump.upgrade() {
+                if let Some(links) = inner.links.get() {
+                    links.jump(page, Some(y_bp));
+                } else {
+                    inner.view.scroll_to_point(page, y_bp, links::JUMP_MARGIN);
+                }
+            }
+        }),
+        on_cite: Rc::new(move |label| {
+            if let Some(inner) = weak_cite.upgrade() {
+                inner.cite_label(&label);
+            }
+        }),
+    });
+    inner
+        .content
+        .insert_child_after(pdf_portal.widget(), Some(&inner.toolbar.bar));
+    let _ = inner.portal.set(pdf_portal);
+    inner.view.set_trim_margins(state.config.pdf.trim_margins);
 
     let weak = Rc::downgrade(&inner);
     glib::spawn_future_local(async move {
@@ -1872,7 +2794,182 @@ fn install_actions(state: &Rc<WindowState>, inner: &Rc<Inner>) {
         crate::app::ShortcutGroup::BuildPdf,
         None,
     );
+
+    let trim = gio::SimpleAction::new_stateful(
+        "pdf-trim-margins",
+        None,
+        &state.config.pdf.trim_margins.into(),
+    );
+    let weak = Rc::downgrade(inner);
+    trim.connect_activate(move |action, _| {
+        if let Some(inner) = weak.upgrade() {
+            let on = !action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            inner.set_trim_margins(on);
+        }
+    });
+    window.add_action(&trim);
+    let _ = inner.trim_margins_action.set(trim);
+    crate::app::describe_action(
+        "win.pdf-trim-margins",
+        "Trim PDF Margins",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+
+    let open_pdf = gio::SimpleAction::new("pdf-open-reference", None);
+    let weak_state = Rc::downgrade(state);
+    open_pdf.connect_activate(move |_, _| {
+        if let Some(state) = weak_state.upgrade() {
+            open_pdf_dialog(&state);
+        }
+    });
+    window.add_action(&open_pdf);
+    crate::app::describe_action(
+        "win.pdf-open-reference",
+        "Read Reference PDF…",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+
+    let goto_thm = gio::SimpleAction::new("pdf-goto-theorem", None);
+    let weak_state = Rc::downgrade(state);
+    goto_thm.connect_activate(move |_, _| {
+        if let Some(state) = weak_state.upgrade() {
+            goto_theorem_palette(&state);
+        }
+    });
+    window.add_action(&goto_thm);
+    crate::app::describe_action(
+        "win.pdf-goto-theorem",
+        "Jump to Theorem or Definition in PDF…",
+        crate::app::ShortcutGroup::BuildPdf,
+        None,
+    );
+
     set_default_accels(state, ACCELS);
+}
+
+/// Opens a file chooser for a local PDF and displays it in a reference PDF tab.
+pub fn open_pdf_dialog(state: &Rc<WindowState>) {
+    if state.scripted {
+        return;
+    }
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    let pdf = gtk::FileFilter::new();
+    pdf.set_name(Some("PDF Documents"));
+    pdf.add_pattern("*.pdf");
+    filters.append(&pdf);
+    let dialog = gtk::FileDialog::builder()
+        .title("Open Reference PDF")
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&pdf)
+        .initial_folder(&gio::File::for_path(state.workspace.root().path()))
+        .build();
+    let state_weak = Rc::downgrade(state);
+    glib::spawn_future_local(async move {
+        let Some(state) = state_weak.upgrade() else {
+            return;
+        };
+        let Ok(file) = dialog.open_future(Some(&state.window)).await else {
+            return;
+        };
+        match file.path() {
+            Some(path) => references::open_pdf(&state, &path, None),
+            None => state.toast("Only local PDF files can be opened"),
+        }
+    });
+}
+
+/// Opens the command-palette picker over all indexed theorems, definitions, lemmas, equations
+/// and bibliography entries in the currently open PDF.
+pub fn goto_theorem_palette(state: &Rc<WindowState>) {
+    let Some(pdf) = state.pdf.get() else {
+        return;
+    };
+    let Some(index) = pdf.math_index() else {
+        if pdf.pdf().is_none() {
+            state.toast("Open a PDF first to jump to theorems or definitions");
+        } else {
+            pdf.send(PdfCmd::MathIndex);
+            state.toast("Indexing theorems and definitions… try again in a moment");
+        }
+        return;
+    };
+    let items: Rc<Vec<lemma_pdf::MathItem>> = Rc::new(index.items().to_vec());
+    if items.is_empty() {
+        state.toast("No numbered theorems, definitions or equations found in this PDF");
+        return;
+    }
+    let strip = pdf.strip().cloned();
+    let items_filter = Rc::clone(&items);
+    let items_choose = Rc::clone(&items);
+    let strip_filter = strip.clone();
+    Picker::open(
+        state,
+        PickerSpec {
+            kind: "pdf-theorem",
+            placeholder: "Jump to theorem, definition, lemma, equation…",
+            empty_title: "No Matching Theorem or Definition",
+            accessible_label: "Jump to Theorem or Definition in PDF",
+            filter: Box::new(move |query| {
+                let tokens: Vec<String> = query
+                    .split_whitespace()
+                    .map(|t| t.to_ascii_lowercase())
+                    .collect();
+                items_filter
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        if tokens.is_empty() {
+                            return true;
+                        }
+                        let hay = format!(
+                            "{} {} {} {} {}",
+                            item.kind.display_name(),
+                            item.kind.short_name(),
+                            item.title,
+                            item.number,
+                            item.snippet
+                        )
+                        .to_ascii_lowercase();
+                        tokens.iter().all(|t| hay.contains(t.as_str()))
+                    })
+                    .take(200)
+                    .map(|(idx, item)| {
+                        let page_label = strip_filter
+                            .as_ref()
+                            .map(|s| s.page_label(item.page))
+                            .unwrap_or_else(|| (item.page + 1).to_string());
+                        PickerRow {
+                            key: idx.to_string(),
+                            title: item.title.clone(),
+                            subtitle: item.snippet.clone(),
+                            badge: Some(format!("p. {page_label}")),
+                            enabled: true,
+                            ..PickerRow::default()
+                        }
+                    })
+                    .collect()
+            }),
+            choose: Box::new(move |state, row| {
+                if let Ok(idx) = row.key.parse::<usize>()
+                    && let Some(item) = items_choose.get(idx)
+                    && let Some(pdf) = state.pdf.get()
+                {
+                    if let Some(links) = pdf.links() {
+                        links.jump(item.page, Some(item.y_start_bp));
+                    } else {
+                        pdf.view()
+                            .scroll_to_point(item.page, item.y_start_bp, links::JUMP_MARGIN);
+                    }
+                }
+            }),
+        },
+    );
 }
 
 /// Dark mode follows the system style unless the document has its own choice.

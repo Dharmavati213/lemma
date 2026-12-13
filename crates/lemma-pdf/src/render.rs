@@ -11,7 +11,7 @@
 //! them (33 MiB) and 31–34 ms, against 25 tiles of 512² (25 MiB) and 77–78 ms, and 16 bands up
 //! to 4096 px wide (63 MiB, more than the view's default texture cache of 48 MiB) and 52 ms.
 
-use crate::{PageKey, Rendered, ThumbReq, Thumbnail};
+use crate::{CropReq, PageKey, Rendered, RenderedCrop, ThumbReq, Thumbnail};
 
 /// Pages whose full bitmap would be larger than this many bytes are rendered in tiles (see
 /// [`tile_grid`]).
@@ -458,6 +458,59 @@ pub(crate) fn render_thumbnail(
     })
 }
 
+/// Maximum width or height (device pixels) for a single region crop bitmap.
+const MAX_CROP_DIM: i32 = 4096;
+
+/// Renders only the clipped region `req.region_bp` of `page` at `req.scale` device pixels per bp,
+/// on a white background like [`render`], coloured for dark mode when `req.dark`.
+pub(crate) fn render_crop(page: &poppler::Page, req: CropReq) -> Result<RenderedCrop, RenderError> {
+    let (page_w, page_h) = page.size();
+    let (x, y, w, h) = req.region_bp;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !req.scale.is_finite()
+        || req.scale <= 0.0
+        || page_w <= 0.0
+        || page_h <= 0.0
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return Err(RenderError::EmptyTile);
+    }
+    let rx = x.clamp(0.0, page_w);
+    let ry = y.clamp(0.0, page_h);
+    let rx2 = (x + w).clamp(rx, page_w);
+    let ry2 = (y + h).clamp(ry, page_h);
+    let rw_bp = rx2 - rx;
+    let rh_bp = ry2 - ry;
+    if rw_bp <= 0.0 || rh_bp <= 0.0 {
+        return Err(RenderError::EmptyTile);
+    }
+    // Preserve aspect ratio if the requested scale would exceed MAX_CROP_DIM on either side.
+    let max_dim = f64::from(MAX_CROP_DIM);
+    let s = req.scale.min(max_dim / rw_bp).min(max_dim / rh_bp);
+    let width = (rw_bp * s).ceil().clamp(1.0, max_dim) as i32;
+    let height = (rh_bp * s).ceil().clamp(1.0, max_dim) as i32;
+    let mut surface = page_image(page, (width, height), s, true, &|cr| {
+        cr.scale(s, s);
+        cr.translate(-rx, -ry);
+    })?;
+    let stride = surface.stride();
+    if req.dark {
+        crate::dark::darken_bgra(&mut surface.data()?);
+    }
+    let data = surface.take_data()?;
+    Ok(RenderedCrop {
+        req,
+        width,
+        height,
+        stride,
+        data,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +868,57 @@ mod tests {
             assert_eq!(tile_rect(LETTER, q, (cols, 0)).2, 0);
             assert_eq!(tile_rect(LETTER, q, (0, rows)).3, 0);
         }
+    }
+
+    #[test]
+    fn crop_renders_clipped_region_light_and_dark() {
+        let doc = pdf(LINES);
+        let page = doc.page(0).unwrap();
+        // LINES draws a 3 bp black line across y_pdf = 150 -> y_top_left = 200 - 150 = 50 bp.
+        let req = CropReq {
+            id: 42,
+            generation: 1,
+            page: 0,
+            region_bp: (40.0, 40.0, 80.0, 20.0),
+            scale: 2.0,
+            dark: false,
+        };
+        let crop = render_crop(&page, req).unwrap();
+        assert_eq!((crop.width, crop.height), (160, 40));
+        // Row y = 20 px corresponds to y_bp = 50 (the 3 bp black line); row y = 2 is white paper.
+        let green = |c: &RenderedCrop, x: usize, y: usize| -> u8 {
+            let at = y * c.stride as usize + x * 4;
+            let px: [u8; 4] = c.data[at..at + 4].try_into().unwrap();
+            (u32::from_ne_bytes(px) >> 8) as u8
+        };
+        assert_eq!(green(&crop, 80, 2), 255);
+        assert_eq!(green(&crop, 80, 20), 0);
+
+        // Dark mode inverts paper and ink.
+        let dark = render_crop(&page, CropReq { dark: true, ..req }).unwrap();
+        assert!(green(&dark, 80, 2) < 64);
+        assert!(green(&dark, 80, 20) > 190);
+
+        // Clamping past page bounds still succeeds; completely outside returns EmptyTile.
+        let clamped = render_crop(
+            &page,
+            CropReq {
+                region_bp: (-10.0, -10.0, 50.0, 50.0),
+                scale: 1.0,
+                ..req
+            },
+        )
+        .unwrap();
+        assert_eq!((clamped.width, clamped.height), (40, 40));
+        assert!(matches!(
+            render_crop(
+                &page,
+                CropReq {
+                    region_bp: (250.0, 0.0, 50.0, 50.0),
+                    ..req
+                }
+            ),
+            Err(RenderError::EmptyTile)
+        ));
     }
 }

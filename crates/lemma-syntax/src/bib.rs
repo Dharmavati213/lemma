@@ -39,6 +39,12 @@ pub struct BibEntry {
     pub primary_class: Option<String>,
     /// Digital Object Identifier (`doi`).
     pub doi: Option<String>,
+    /// Attached file(s) (`file`, else `local-url`, else `pdf`).
+    pub file: Option<String>,
+    /// Entry URL (`url`).
+    pub url: Option<String>,
+    /// Keywords / tags (`keywords`, else `tags`).
+    pub keywords: Option<String>,
     /// 0-based line of the `@`.
     pub line: u32,
 }
@@ -98,6 +104,12 @@ struct Fields {
     primary_class: Option<String>,
     eprintclass: Option<String>,
     doi: Option<String>,
+    file: Option<String>,
+    local_url: Option<String>,
+    pdf: Option<String>,
+    url: Option<String>,
+    keywords: Option<String>,
+    tags: Option<String>,
 }
 
 impl Fields {
@@ -124,6 +136,9 @@ impl Fields {
             archive_prefix: self.archive_prefix.or(self.eprinttype),
             primary_class: self.primary_class.or(self.eprintclass),
             doi: self.doi,
+            file: self.file.or(self.local_url).or(self.pdf),
+            url: self.url,
+            keywords: self.keywords.or(self.tags),
             line,
         }
     }
@@ -306,6 +321,18 @@ impl Parser<'_> {
                 Some(&mut fields.eprintclass)
             } else if name.eq_ignore_ascii_case("doi") {
                 Some(&mut fields.doi)
+            } else if name.eq_ignore_ascii_case("file") {
+                Some(&mut fields.file)
+            } else if name.eq_ignore_ascii_case("local-url") {
+                Some(&mut fields.local_url)
+            } else if name.eq_ignore_ascii_case("pdf") {
+                Some(&mut fields.pdf)
+            } else if name.eq_ignore_ascii_case("url") {
+                Some(&mut fields.url)
+            } else if name.eq_ignore_ascii_case("keywords") {
+                Some(&mut fields.keywords)
+            } else if name.eq_ignore_ascii_case("tags") {
+                Some(&mut fields.tags)
             } else {
                 None
             };
@@ -488,4 +515,210 @@ fn needs_author_braces(s: &str) -> bool {
     s.contains(',')
         || s.split_whitespace()
             .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("others"))
+}
+
+/// Parses a BibTeX `file` / `local-url` / `pdf` field value into individual file paths.
+///
+/// Handles the formats emitted by Zotero, Better BibTeX, JabRef, and Mendeley:
+/// - semicolon-separated records (`;`, with `\:`, `\;`, `\\` unescaped),
+/// - colon-delimited `Description:Path:MimeType` triplets (including empty description or type),
+/// - Windows drive letters (`C:/...`, `C:\...`, `C\:/...`, `C\:\...`) without mis-splitting,
+/// - Zotero `storage:KEY/file.pdf` paths (kept intact for resolution against `zotero_dir`),
+/// - URI schemes (`file://...`) and plain paths (`papers/hartshorne.pdf`, `/home/user/book.pdf`).
+pub fn parse_bib_file_field(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for record in split_unescaped_semicolons(raw) {
+        let trimmed = record.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(path) = extract_path_from_record(trimmed) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Like [`parse_bib_file_field`], keeping only paths with a `.pdf` extension (case-insensitive).
+pub fn pdf_paths_from_file_field(raw: &str) -> Vec<String> {
+    parse_bib_file_field(raw)
+        .into_iter()
+        .filter(|p| {
+            std::path::Path::new(p)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+        .collect()
+}
+
+fn split_unescaped_semicolons(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if matches!(bytes.get(i + 1), Some(b'\\' | b':' | b';')) => {
+                i += 2;
+            }
+            b';' => {
+                parts.push(&s[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn split_record_colons(record: &str) -> Vec<&str> {
+    let bytes = record.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if matches!(bytes.get(i + 1), Some(b'\\' | b':' | b';')) => {
+                i += 2;
+            }
+            b':' => {
+                let seg = record[start..i].trim_start();
+                let after = &record[i + 1..];
+                if is_windows_drive_colon(seg, after)
+                    || is_zotero_storage_colon(seg, after)
+                    || is_uri_scheme_colon(seg, after)
+                {
+                    i += 1;
+                } else {
+                    parts.push(&record[start..i]);
+                    i += 1;
+                    start = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&record[start..]);
+    parts
+}
+
+fn is_windows_drive_colon(seg: &str, after: &str) -> bool {
+    seg.len() == 1
+        && seg.as_bytes()[0].is_ascii_alphabetic()
+        && (after.starts_with('/') || after.starts_with('\\'))
+}
+
+fn is_zotero_storage_colon(seg: &str, after: &str) -> bool {
+    seg.eq_ignore_ascii_case("storage")
+        && !after.is_empty()
+        && !after.starts_with('/')
+        && !after.starts_with('\\')
+}
+
+fn is_uri_scheme_colon(seg: &str, after: &str) -> bool {
+    after.starts_with("//")
+        && !seg.is_empty()
+        && seg.as_bytes()[0].is_ascii_alphabetic()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn looks_like_mime_or_type(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.eq_ignore_ascii_case("pdf")
+        || t.eq_ignore_ascii_case("djvu")
+        || t.eq_ignore_ascii_case("ps")
+        || t.eq_ignore_ascii_case("html")
+        || t.eq_ignore_ascii_case("txt")
+    {
+        return true;
+    }
+    if let Some((top, sub)) = t.split_once('/') {
+        let known_top = matches!(
+            top.to_ascii_lowercase().as_str(),
+            "application" | "text" | "image" | "audio" | "video" | "font" | "model" | "multipart"
+        );
+        return known_top && !sub.is_empty() && !sub.contains('/') && !sub.contains('\\');
+    }
+    false
+}
+
+fn looks_like_path_start(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with('/')
+        || t.starts_with('\\')
+        || t.starts_with('~')
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || (t.len() >= 3
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && matches!(t.as_bytes()[2], b'/' | b'\\'))
+        || t.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("storage:"))
+        || t.contains("://")
+}
+
+fn unescape_bib_file(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(&next @ (b'\\' | b':' | b';')) = bytes.get(i + 1)
+        {
+            out.push_str(&s[last..i]);
+            out.push(next as char);
+            i += 2;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn extract_path_from_record(record: &str) -> Option<String> {
+    let parts = split_record_colons(record);
+    let raw_path = match parts.as_slice() {
+        [] => return None,
+        [only] => (*only).to_owned(),
+        [first, second] => {
+            if first.trim().is_empty() {
+                (*second).to_owned()
+            } else if looks_like_mime_or_type(second) {
+                (*first).to_owned()
+            } else {
+                (*second).to_owned()
+            }
+        }
+        [_, path, _] => (*path).to_owned(),
+        _ => {
+            // More than 3 colon-separated fields: either the description or the path
+            // contained an unescaped `:`. The last segment is the MIME/type.
+            let last_idx = parts.len() - 1;
+            let candidate = unescape_bib_file(parts[last_idx - 1]);
+            let first_mid = unescape_bib_file(parts[1]);
+            if !looks_like_path_start(&candidate) && looks_like_path_start(&first_mid) {
+                parts[1..last_idx].join(":")
+            } else {
+                parts[last_idx - 1].to_owned()
+            }
+        }
+    };
+    let unescaped = unescape_bib_file(&raw_path);
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }

@@ -9,21 +9,28 @@ pub mod dark;
 mod layout;
 mod links;
 mod lru;
+pub mod math_index;
 mod outline;
 mod render;
 mod rotation;
 mod search;
+pub mod text;
 mod worker;
 
 pub use layout::{Anchor, PageLayout, SpreadMode};
 pub use lemma_synctex::{SyncBox, SyncTarget};
 pub use lru::ByteLru;
+pub use math_index::{
+    DetectedRef, MathIndex, MathItem, MathItemKind, find_reference_at, scan_page_items,
+};
 pub use render::{
     SCALE_STEPS, page_pixels, scale_of, scale_q, tile_grid, tile_rect, tile_size, tiles_covering,
 };
+pub use text::{PageText, PdfMetadata, TextLine, compute_content_margins, detect_identifiers};
 pub use worker::{PdfHandle, spawn};
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Identifies one bitmap: a page (or a tile of it) of one document generation at one scale, light
 /// or dark.
@@ -139,6 +146,44 @@ impl std::fmt::Debug for Thumbnail {
     }
 }
 
+/// A request to render a clipped region of one page (e.g. a theorem or equation hover preview).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropReq {
+    pub id: u64,
+    pub generation: u64,
+    pub page: u32,
+    /// `(x, y, width, height)` in bp, top-left origin.
+    pub region_bp: (f64, f64, f64, f64),
+    /// Render scale in device pixels per bp (e.g. `zoom * device_scale`).
+    pub scale: f64,
+    pub dark: bool,
+}
+
+/// One cropped region rendered for a [`CropReq`].
+pub struct RenderedCrop {
+    pub req: CropReq,
+    /// Bitmap width in device pixels.
+    pub width: i32,
+    /// Bitmap height in device pixels.
+    pub height: i32,
+    /// Bytes per row; `data.len() == stride * height`.
+    pub stride: i32,
+    /// BGRA premultiplied, as in [`Rendered::data`].
+    pub data: cairo::ImageSurfaceDataOwned,
+}
+
+impl std::fmt::Debug for RenderedCrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedCrop")
+            .field("req", &self.req)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
 /// One rendered bitmap.
 pub struct Rendered {
     pub key: PageKey,
@@ -243,6 +288,34 @@ pub enum PdfEvent {
         generation: u64,
         labels: Vec<String>,
     },
+    /// Answer to [`PdfCmd::PageText`]; empty when the page does not exist or no document is open
+    /// (`generation` 0).
+    PageText {
+        generation: u64,
+        page: u32,
+        text: PageText,
+    },
+    /// Answer to [`PdfCmd::RenderCrop`].
+    RenderedCrop(RenderedCrop),
+    /// Answer to [`PdfCmd::MathIndex`]: the indexed theorems, definitions, equations and
+    /// bibliography entries of the document of `generation` (empty when none is open:
+    /// `generation` 0).
+    MathIndex {
+        generation: u64,
+        index: Arc<MathIndex>,
+    },
+    /// Answer to [`PdfCmd::ContentMargins`]: robust content bounds as normalized fractions
+    /// `(left, top, right, bottom)` in `0.0..=1.0`, or `None` when no text content was found.
+    ContentMargins {
+        generation: u64,
+        crop: Option<(f64, f64, f64, f64)>,
+    },
+    /// Answer to [`PdfCmd::Metadata`]: PDF metadata and detected academic identifiers (arXiv IDs,
+    /// DOIs) of the current document (`generation` 0 when none is open).
+    Metadata {
+        generation: u64,
+        info: PdfMetadata,
+    },
 }
 
 /// Commands to the PDF thread, processed in order.
@@ -302,6 +375,22 @@ pub enum PdfCmd {
     Outline,
     /// The page labels of the current document; answered with [`PdfEvent::PageLabels`].
     PageLabels,
+    /// Extracts the character layout and lines of the 0-based `page`; answered with
+    /// [`PdfEvent::PageText`].
+    PageText { page: u32 },
+    /// Renders a cropped region of a page (e.g. hover preview of a theorem or equation);
+    /// answered with [`PdfEvent::RenderedCrop`]. High-priority; stale or invalid requests are
+    /// skipped.
+    RenderCrop(CropReq),
+    /// Builds the [`MathIndex`] of the current document in background chunks; answered with
+    /// [`PdfEvent::MathIndex`]. Cancelled if a newer document is opened or reloaded.
+    MathIndex,
+    /// Samples pages across the current document to compute robust content margins for margin
+    /// cropping; answered with [`PdfEvent::ContentMargins`].
+    ContentMargins,
+    /// Extracts document metadata (title, author, subject, arXiv/DOI identifiers); answered with
+    /// [`PdfEvent::Metadata`].
+    Metadata,
     /// Frees the SyncTeX scanner (about 85 KiB per page; the next sync parses the file again),
     /// gives the heap's free pages back to the system, and forgets that SyncTeX was used, so the
     /// next Open parses nothing ahead. For a window in the background or a hidden PDF pane.

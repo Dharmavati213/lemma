@@ -93,14 +93,58 @@ pub enum Fit {
 }
 
 /// The zoom that fits `layout` to a view of `size` as `fit` says; `None` for [`Fit::None`] and
-/// before the view has the size it needs.
-fn fit_zoom(fit: Fit, layout: &PageLayout, (width, height): (f64, f64)) -> Option<f64> {
+/// before the view has the size it needs. When `fit == Fit::Width` and `trim_margins` is enabled
+/// with valid `content_crop`, zooms so the horizontal content band fills the view width.
+fn fit_zoom_trimmed(
+    fit: Fit,
+    layout: &PageLayout,
+    (width, height): (f64, f64),
+    trim_margins: bool,
+    content_crop: Option<(f64, f64, f64, f64)>,
+) -> Option<f64> {
     let zoom = match fit {
-        Fit::Width if width > 0.0 => layout.fit_width_zoom(width),
+        Fit::Width if width > 0.0 => {
+            let base = layout.fit_width_zoom(width);
+            if trim_margins
+                && let Some((left, _, right, _)) = content_crop
+                && left.is_finite()
+                && right.is_finite()
+                && right > left
+            {
+                let frac = (right - left).clamp(0.35, 1.0);
+                base / frac
+            } else {
+                base
+            }
+        }
         Fit::Page if width > 0.0 && height > 0.0 => layout.fit_page_zoom(width, height),
         _ => return None,
     };
     Some(geometry::clamp_zoom(zoom))
+}
+
+/// Horizontal scroll offset centering the content band when smart margin cropping is active
+/// and the scaled content is wider than `view_width`.
+fn trimmed_center_x(
+    layout: &PageLayout,
+    zoom: f64,
+    view_width: f64,
+    trim_margins: bool,
+    content_crop: Option<(f64, f64, f64, f64)>,
+) -> Option<f64> {
+    if !trim_margins {
+        return None;
+    }
+    let (left, _, right, _) = content_crop?;
+    if !left.is_finite() || !right.is_finite() || right <= left {
+        return None;
+    }
+    let content_w = layout.content_size(zoom).0;
+    if content_w <= view_width {
+        return None;
+    }
+    let center = ((left + right) * 0.5).clamp(0.0, 1.0);
+    Some((content_w * center - view_width * 0.5).clamp(0.0, (content_w - view_width).max(0.0)))
 }
 
 /// When [`PdfView::flash_boxes`] scrolls.
@@ -184,6 +228,18 @@ struct Model {
     search: HashMap<u32, Vec<SearchMatch>>,
     /// The emphasised match: page and index in its page's list.
     current_match: Option<(u32, usize)>,
+    /// Persistent highlights per 0-based page: list of `(rects_bp, (r, g, b, a))`.
+    #[allow(clippy::type_complexity)]
+    highlights: HashMap<u32, Vec<(Vec<PageRect>, (f32, f32, f32, f32))>>,
+    /// Active text selection: 0-based page and selection rectangles in bp.
+    selection: Option<(u32, Vec<PageRect>)>,
+    /// Hovered math reference / citation: 0-based page and rectangles in bp.
+    hovered_ref: Option<(u32, Vec<PageRect>)>,
+    /// Whether smart margin cropping is enabled in [`Fit::Width`] mode.
+    trim_margins: bool,
+    /// Normalized content bounds `(left, top, right, bottom)` in `0.0..=1.0` from
+    /// `PdfEvent::ContentMargins`.
+    content_crop: Option<(f64, f64, f64, f64)>,
     /// An anchor kept through relayouts until the instant given (see [`PdfView::hold_anchor`]).
     held: Option<(Anchor, Instant)>,
     /// A forward-search box waiting to be scrolled into view once the view has a non-zero
@@ -217,6 +273,11 @@ impl Default for Model {
             resized: 0,
             search: HashMap::new(),
             current_match: None,
+            highlights: HashMap::new(),
+            selection: None,
+            hovered_ref: None,
+            trim_margins: false,
+            content_crop: None,
             held: None,
             pending_reveal: None,
             has_stale_textures: false,
@@ -947,13 +1008,31 @@ mod imp {
                 };
                 if let Some(doc) = &model.doc
                     && resized
-                    && let Some(zoom) = fit_zoom(model.fit, &doc.layout, (width, height))
+                    && let Some(zoom) = fit_zoom_trimmed(
+                        model.fit,
+                        &doc.layout,
+                        (width, height),
+                        model.trim_margins,
+                        model.content_crop,
+                    )
                 {
                     let anchor = held.unwrap_or_else(|| doc.layout.anchor_at(y, x, model.zoom));
                     refit = zoom != model.zoom;
                     model.zoom = zoom;
                     model.fitted = (width, height);
-                    target = (anchor.x, doc.layout.y_for_anchor(anchor, zoom));
+                    let target_x = if model.fit == Fit::Width {
+                        trimmed_center_x(
+                            &doc.layout,
+                            zoom,
+                            width,
+                            model.trim_margins,
+                            model.content_crop,
+                        )
+                        .unwrap_or(anchor.x)
+                    } else {
+                        anchor.x
+                    };
+                    target = (target_x, doc.layout.y_for_anchor(anchor, zoom));
                 } else if let (Some(doc), Some(anchor)) = (&model.doc, held) {
                     target = (anchor.x, doc.layout.y_for_anchor(anchor, model.zoom));
                 }
@@ -1010,6 +1089,9 @@ mod imp {
             let pending = self.rerender_timer.borrow().is_some();
             if !first_render && (refit || (stale && !pending)) {
                 self.schedule_rerender();
+            }
+            if refit {
+                self.obj().queue_draw();
             }
             if width > 0.0 && height > 0.0 {
                 self.schedule_update();
@@ -1220,6 +1302,32 @@ mod imp {
                 }
             }
 
+            // Persistent highlights, over the pages (and not inverted in dark mode).
+            if !model.highlights.is_empty() {
+                let z = model.zoom;
+                for &(page, rect) in &pages {
+                    let Some(page_highlights) = model.highlights.get(&page) else {
+                        continue;
+                    };
+                    for (rects, color) in page_highlights {
+                        let (r_col, g_col, b_col, a_col) = *color;
+                        let fill = gdk::RGBA::new(r_col, g_col, b_col, a_col);
+                        for &(x, y, w, h) in rects {
+                            let r = Rect::new(
+                                rect.x + x * z - 1.0,
+                                rect.y + y * z - 0.5,
+                                w * z + 2.0,
+                                h * z + 1.0,
+                            );
+                            let rounded = gsk::RoundedRect::from_rect(graphene_rect(r), 2.0);
+                            snapshot.push_rounded_clip(&rounded);
+                            snapshot.append_color(&fill, &graphene_rect(r));
+                            snapshot.pop();
+                        }
+                    }
+                }
+            }
+
             // Search matches, over the pages (and not inverted in dark mode).
             if !model.search.is_empty() {
                 let z = model.zoom;
@@ -1249,6 +1357,53 @@ mod imp {
                             }
                         }
                     }
+                }
+            }
+
+            // Active text selection overlay.
+            if let Some((sel_page, sel_rects)) = &model.selection
+                && !sel_rects.is_empty()
+                && let Some(&(_, rect)) = pages.iter().find(|(p, _)| p == sel_page)
+            {
+                let accent = adw::StyleManager::default().accent_color_rgba();
+                let alpha = if model.dark { 0.38 } else { 0.30 };
+                let fill = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), alpha);
+                let z = model.zoom;
+                for &(x, y, w, h) in sel_rects {
+                    let r = Rect::new(
+                        rect.x + x * z - 0.5,
+                        rect.y + y * z - 0.5,
+                        w * z + 1.0,
+                        h * z + 1.0,
+                    );
+                    let rounded = gsk::RoundedRect::from_rect(graphene_rect(r), 2.0);
+                    snapshot.push_rounded_clip(&rounded);
+                    snapshot.append_color(&fill, &graphene_rect(r));
+                    snapshot.pop();
+                }
+            }
+
+            // Hovered math reference / citation underline and subtle tint.
+            if let Some((ref_page, ref_rects)) = &model.hovered_ref
+                && !ref_rects.is_empty()
+                && let Some(&(_, rect)) = pages.iter().find(|(p, _)| p == ref_page)
+            {
+                let accent = adw::StyleManager::default().accent_color_rgba();
+                let tint = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.09);
+                let underline = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.78);
+                let z = model.zoom;
+                for &(x, y, w, h) in ref_rects {
+                    let rx = rect.x + x * z;
+                    let ry = rect.y + y * z;
+                    let rw = (w * z).max(1.0);
+                    let rh = (h * z).max(1.0);
+                    let bg = Rect::new(rx - 1.0, ry - 0.5, rw + 2.0, rh + 1.0);
+                    let rounded = gsk::RoundedRect::from_rect(graphene_rect(bg), 2.0);
+                    snapshot.push_rounded_clip(&rounded);
+                    snapshot.append_color(&tint, &graphene_rect(bg));
+                    snapshot.pop();
+                    let line = Rect::new(rx, ry + rh, rw, 1.5);
+                    snapshot.append_color(&underline, &graphene_rect(line));
                 }
             }
 
@@ -1365,6 +1520,10 @@ impl PdfView {
             let mut model = self.imp().model.borrow_mut();
             model.doc = None;
             model.pending_reveal = None;
+            model.selection = None;
+            model.hovered_ref = None;
+            model.highlights.clear();
+            model.content_crop = None;
             model.cache.retain(|_| false);
             model.has_stale_textures = false;
         }
@@ -1421,7 +1580,13 @@ impl PdfView {
                 model.target_q = 0;
             }
             if model.fit != Fit::None {
-                match fit_zoom(model.fit, &layout, size) {
+                match fit_zoom_trimmed(
+                    model.fit,
+                    &layout,
+                    size,
+                    model.trim_margins,
+                    model.content_crop,
+                ) {
                     Some(zoom) => {
                         model.zoom = zoom;
                         model.fitted = size;
@@ -1433,7 +1598,21 @@ impl PdfView {
             if size.0 > 0.0 {
                 model.target_q = scale_q(model.zoom, model.device_scale);
             }
-            let position = anchor.map_or((0.0, 0.0), |a| (a.x, layout.y_for_anchor(a, model.zoom)));
+            let trim_x = if model.fit == Fit::Width {
+                trimmed_center_x(
+                    &layout,
+                    model.zoom,
+                    size.0,
+                    model.trim_margins,
+                    model.content_crop,
+                )
+            } else {
+                None
+            };
+            let position = match anchor {
+                Some(a) => (trim_x.unwrap_or(a.x), layout.y_for_anchor(a, model.zoom)),
+                None => (trim_x.unwrap_or(0.0), 0.0),
+            };
             model.doc = Some(Doc { generation, layout });
             if new_generation {
                 // The PDF thread drops requests of older generations.
@@ -1657,7 +1836,13 @@ impl PdfView {
                 let anchor = doc.layout.anchor_at(sy, sx, model.zoom);
                 doc.layout.set_spread(spread);
                 if model.fit != Fit::None {
-                    match fit_zoom(model.fit, &doc.layout, size) {
+                    match fit_zoom_trimmed(
+                        model.fit,
+                        &doc.layout,
+                        size,
+                        model.trim_margins,
+                        model.content_crop,
+                    ) {
                         Some(zoom) => {
                             zoom_changed = (zoom - model.zoom).abs() > 1e-9;
                             model.zoom = zoom;
@@ -1666,7 +1851,16 @@ impl PdfView {
                         None => model.fitted = (0.0, 0.0),
                     }
                 }
-                let x = if model.fit != Fit::None {
+                let x = if model.fit == Fit::Width {
+                    trimmed_center_x(
+                        &doc.layout,
+                        model.zoom,
+                        size.0,
+                        model.trim_margins,
+                        model.content_crop,
+                    )
+                    .unwrap_or(0.0)
+                } else if model.fit != Fit::None {
                     0.0
                 } else {
                     anchor.x
@@ -2121,6 +2315,128 @@ impl PdfView {
         self.imp().model.borrow().current_match
     }
 
+    /// Replaces the persistent highlights drawn over pages (0-based page to list of
+    /// `(rects_bp, (r, g, b, a))`).
+    #[allow(clippy::type_complexity)]
+    pub fn set_highlights(
+        &self,
+        highlights: HashMap<u32, Vec<(Vec<PageRect>, (f32, f32, f32, f32))>>,
+    ) {
+        self.imp().model.borrow_mut().highlights = highlights;
+        self.queue_draw();
+    }
+
+    /// Removes every persistent highlight overlay.
+    pub fn clear_highlights(&self) {
+        let had = {
+            let mut model = self.imp().model.borrow_mut();
+            let had = !model.highlights.is_empty();
+            model.highlights.clear();
+            had
+        };
+        if had {
+            self.queue_draw();
+        }
+    }
+
+    /// Sets the active text selection overlay on the 0-based `page`.
+    pub fn set_selection_rects(&self, page: u32, rects: Vec<PageRect>) {
+        {
+            let mut model = self.imp().model.borrow_mut();
+            if rects.is_empty() {
+                model.selection = None;
+            } else {
+                model.selection = Some((page, rects));
+            }
+        }
+        self.queue_draw();
+    }
+
+    /// Clears the active text selection overlay.
+    pub fn clear_selection(&self) {
+        let had = self.imp().model.borrow_mut().selection.take().is_some();
+        if had {
+            self.queue_draw();
+        }
+    }
+
+    /// True while a non-empty text selection is displayed.
+    pub fn has_selection(&self) -> bool {
+        self.imp()
+            .model
+            .borrow()
+            .selection
+            .as_ref()
+            .is_some_and(|(_, rects)| !rects.is_empty())
+    }
+
+    /// Sets or clears the hovered math reference / citation underline overlay.
+    pub fn set_hovered_ref(&self, hovered: Option<(u32, Vec<PageRect>)>) {
+        let hovered = hovered.filter(|(_, rects)| !rects.is_empty());
+        let changed = {
+            let mut model = self.imp().model.borrow_mut();
+            if model.hovered_ref == hovered {
+                false
+            } else {
+                model.hovered_ref = hovered;
+                true
+            }
+        };
+        if changed {
+            self.queue_draw();
+        }
+    }
+
+    /// Enables or disables smart margin cropping ("Trim Margins") in [`Fit::Width`] mode.
+    pub fn set_trim_margins(&self, enabled: bool) {
+        let imp = self.imp();
+        let changed = {
+            let mut model = imp.model.borrow_mut();
+            if model.trim_margins == enabled {
+                false
+            } else {
+                model.trim_margins = enabled;
+                if model.fit == Fit::Width {
+                    model.fitted = (0.0, 0.0);
+                }
+                true
+            }
+        };
+        if changed {
+            let (width, height) = imp.view_size();
+            imp.relayout(width, height);
+            imp.emit_changed();
+        }
+    }
+
+    /// True while smart margin cropping is enabled.
+    pub fn is_trim_margins(&self) -> bool {
+        self.imp().model.borrow().trim_margins
+    }
+
+    /// Sets the normalized content bounds `(left, top, right, bottom)` in `0.0..=1.0`
+    /// used by smart margin cropping.
+    pub fn set_content_crop(&self, crop: Option<(f64, f64, f64, f64)>) {
+        let imp = self.imp();
+        let refit = {
+            let mut model = imp.model.borrow_mut();
+            if model.content_crop == crop {
+                return;
+            }
+            model.content_crop = crop;
+            if model.trim_margins && model.fit == Fit::Width {
+                model.fitted = (0.0, 0.0);
+                true
+            } else {
+                false
+            }
+        };
+        if refit {
+            let (width, height) = imp.view_size();
+            imp.relayout(width, height);
+        }
+    }
+
     /// Scrolls so that `rect` (bp) of the 0-based `page` is on screen, at a third of the view
     /// height, unless it is entirely visible already. Returns whether it scrolled.
     pub fn reveal(&self, page: u32, rect: PageRect) -> bool {
@@ -2451,4 +2767,68 @@ pub fn anchor_of(view: &PdfView) -> Option<Anchor> {
     let layout = view.layout()?;
     let (sx, sy) = view.scroll_position();
     Some(layout.anchor_at(sy, sx, view.zoom()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_zoom_trimmed_expands_and_clamps() {
+        let layout = PageLayout::new(vec![(612.0, 792.0)], PAGE_GAP);
+        let base = fit_zoom_trimmed(Fit::Width, &layout, (800.0, 600.0), false, None).unwrap();
+        let trimmed = fit_zoom_trimmed(
+            Fit::Width,
+            &layout,
+            (800.0, 600.0),
+            true,
+            Some((0.15, 0.1, 0.85, 0.9)),
+        )
+        .unwrap();
+        assert!((trimmed - base / 0.70).abs() < 1e-6);
+
+        // Narrow crop fraction is clamped to 0.35 so tiny text snippets never zoom to infinity.
+        let extreme = fit_zoom_trimmed(
+            Fit::Width,
+            &layout,
+            (800.0, 600.0),
+            true,
+            Some((0.45, 0.1, 0.55, 0.9)),
+        )
+        .unwrap();
+        assert!((extreme - geometry::clamp_zoom(base / 0.35)).abs() < 1e-6);
+
+        // Fit::Page ignores trim_margins.
+        let page_normal =
+            fit_zoom_trimmed(Fit::Page, &layout, (800.0, 600.0), false, None).unwrap();
+        let page_trimmed = fit_zoom_trimmed(
+            Fit::Page,
+            &layout,
+            (800.0, 600.0),
+            true,
+            Some((0.15, 0.1, 0.85, 0.9)),
+        )
+        .unwrap();
+        assert_eq!(page_normal, page_trimmed);
+    }
+
+    #[test]
+    fn trimmed_center_x_centers_content_band() {
+        let layout = PageLayout::new(vec![(612.0, 792.0)], PAGE_GAP);
+        let view_w = 800.0;
+        let crop = Some((0.15, 0.1, 0.85, 0.9));
+        let zoom = fit_zoom_trimmed(Fit::Width, &layout, (view_w, 600.0), true, crop).unwrap();
+        let x = trimmed_center_x(&layout, zoom, view_w, true, crop).unwrap();
+        let content_w = layout.content_size(zoom).0;
+        assert!(content_w > view_w);
+        assert!((x - (content_w * 0.5 - view_w * 0.5)).abs() < 1e-6);
+
+        // Asymmetric crop shifts center accordingly.
+        let asym = Some((0.20, 0.1, 0.90, 0.9));
+        let x_asym = trimmed_center_x(&layout, zoom, view_w, true, asym).unwrap();
+        assert!(x_asym > x);
+
+        // Disabled trim_margins returns None.
+        assert_eq!(trimmed_center_x(&layout, zoom, view_w, false, crop), None);
+    }
 }

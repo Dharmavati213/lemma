@@ -1,7 +1,7 @@
 //! WP1.9 acceptance: the tolerant `.bib` scanner on the fixture, on TeX Live's font.bib and
 //! tugboat.bib (found with `kpsewhich`; skipped if TeX Live is missing) and on malformed input.
 
-use lemma_syntax::{BibEntry, scan_bib};
+use lemma_syntax::{BibEntry, parse_bib_file_field, pdf_paths_from_file_field, scan_bib};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -200,7 +200,10 @@ fn comment_lines_between_fields() {
     let entries = scan_bib(text);
     assert_eq!(
         entries,
-        vec![entry("k", "article", None, None, Some("T"), 0)]
+        vec![BibEntry {
+            url: Some("a%20b".into()),
+            ..entry("k", "article", None, None, Some("T"), 0)
+        }]
     );
 }
 
@@ -316,4 +319,167 @@ fn preserves_protecting_braces_on_corporate_authors_with_and() {
         Some("{Society for Math and Others}")
     );
     assert_eq!(entries[3].author.as_deref(), Some("{Bourbaki, Inc.}"));
+}
+
+#[test]
+fn captures_file_url_and_keywords_with_fallbacks() {
+    let text = r#"
+@article{zotero_full,
+  author = {Hartshorne, Robin},
+  title = {Algebraic Geometry},
+  file = {Full Text:/home/user/papers/hartshorne.pdf:application/pdf},
+  local-url = {fallback.pdf},
+  pdf = {other.pdf},
+  url = {https://example.org/hartshorne},
+  keywords = {algebraic geometry, schemes},
+  tags = {ignored-tag}
+}
+@article{local_url_fallback,
+  title = {Local URL Entry},
+  pdf = {ignored.pdf},
+  local-url = {papers/local.pdf},
+  tags = {topology, homotopy}
+}
+@article{pdf_fallback,
+  title = {PDF Field Entry},
+  PDF = {papers/direct.pdf},
+  URL = {https://arxiv.org/abs/1234.5678}
+}
+"#;
+    let entries = scan_bib(text);
+    assert_eq!(entries.len(), 3);
+
+    // `file` wins over `local-url` and `pdf`; `keywords` wins over `tags`.
+    assert_eq!(
+        entries[0].file.as_deref(),
+        Some("Full Text:/home/user/papers/hartshorne.pdf:application/pdf")
+    );
+    assert_eq!(
+        entries[0].url.as_deref(),
+        Some("https://example.org/hartshorne")
+    );
+    assert_eq!(
+        entries[0].keywords.as_deref(),
+        Some("algebraic geometry, schemes")
+    );
+
+    // `local-url` wins over `pdf` regardless of field order; `tags` fills `keywords`.
+    assert_eq!(entries[1].file.as_deref(), Some("papers/local.pdf"));
+    assert_eq!(entries[1].url, None);
+    assert_eq!(entries[1].keywords.as_deref(), Some("topology, homotopy"));
+
+    // `pdf` fallback and case-insensitive field names.
+    assert_eq!(entries[2].file.as_deref(), Some("papers/direct.pdf"));
+    assert_eq!(
+        entries[2].url.as_deref(),
+        Some("https://arxiv.org/abs/1234.5678")
+    );
+    assert_eq!(entries[2].keywords, None);
+}
+
+#[test]
+fn parse_bib_file_field_handles_zotero_jabref_mendeley_windows_and_plain() {
+    // Zotero / JabRef triplets with escaped colons and semicolons.
+    assert_eq!(
+        parse_bib_file_field(
+            r"Description:/path/to/file.pdf:application/pdf;Other:C\:/Users/a/b.pdf:application/pdf"
+        ),
+        vec!["/path/to/file.pdf", "C:/Users/a/b.pdf"]
+    );
+
+    // Escaped semicolons, colons, and backslashes in filenames.
+    assert_eq!(
+        parse_bib_file_field(
+            r"Note:papers/a\;b\:c.pdf:application/pdf;Win:C\:\\Users\\alice\\paper.pdf:PDF"
+        ),
+        vec!["papers/a;b:c.pdf", r"C:\Users\alice\paper.pdf"]
+    );
+
+    // Unescaped Windows drive letters (slash and backslash), standalone or in triplets.
+    assert_eq!(
+        parse_bib_file_field(r"C:/Users/a/b.pdf;C:\Users\a\c.pdf"),
+        vec!["C:/Users/a/b.pdf", r"C:\Users\a\c.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field(r"Desc:C:/Users/a/b.pdf:application/pdf;:D:\Refs\d.pdf:PDF"),
+        vec!["C:/Users/a/b.pdf", r"D:\Refs\d.pdf"]
+    );
+
+    // Zotero `storage:` attachments (standalone, escaped colon, and unescaped in triplet).
+    assert_eq!(
+        parse_bib_file_field("storage:ABCD1234/paper.pdf"),
+        vec!["storage:ABCD1234/paper.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field(r"Full Text:storage\:ABCD1234/paper.pdf:application/pdf"),
+        vec!["storage:ABCD1234/paper.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field("Full Text:storage:ABCD1234/paper.pdf:application/pdf"),
+        vec!["storage:ABCD1234/paper.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field(":storage:WXYZ9876/notes.pdf:PDF"),
+        vec!["storage:WXYZ9876/notes.pdf"]
+    );
+    // Literal description named "storage" with an absolute path still splits cleanly.
+    assert_eq!(
+        parse_bib_file_field("storage:/home/user/paper.pdf:application/pdf"),
+        vec!["/home/user/paper.pdf"]
+    );
+
+    // Plain paths and Mendeley empty-description triplets.
+    assert_eq!(
+        parse_bib_file_field("papers/hartshorne.pdf"),
+        vec!["papers/hartshorne.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field("/home/user/book.pdf"),
+        vec!["/home/user/book.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field(":/Users/alice/paper.pdf:pdf;:/Users/alice/suppl.zip:zip"),
+        vec!["/Users/alice/paper.pdf", "/Users/alice/suppl.zip"]
+    );
+
+    // Two-part edge cases (missing description or missing mime type) and URIs.
+    assert_eq!(
+        parse_bib_file_field("/home/user/paper.pdf:application/pdf"),
+        vec!["/home/user/paper.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field("Full Text:/home/user/paper.pdf"),
+        vec!["/home/user/paper.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field("file:///home/user/paper.pdf"),
+        vec!["file:///home/user/paper.pdf"]
+    );
+
+    // Unescaped colons inside a paper title description or filename.
+    assert_eq!(
+        parse_bib_file_field("Paper: A Survey:/home/user/survey.pdf:application/pdf"),
+        vec!["/home/user/survey.pdf"]
+    );
+    assert_eq!(
+        parse_bib_file_field("Full Text:/home/user/Author: 2024.pdf:application/pdf"),
+        vec!["/home/user/Author: 2024.pdf"]
+    );
+
+    // Empty / degenerate inputs.
+    assert!(parse_bib_file_field("").is_empty());
+    assert!(parse_bib_file_field("  ; ; :: ").is_empty());
+}
+
+#[test]
+fn pdf_paths_from_file_field_filters_case_insensitively() {
+    let raw = "Full Text:storage:ABCD1234/Paper.PDF:application/pdf;\
+               Snapshot:/home/u/snap.html:text/html;\
+               Supplement:/home/u/suppl.pdf:application/pdf;\
+               Code:/home/u/code.tar.gz:application/gzip";
+    assert_eq!(
+        pdf_paths_from_file_field(raw),
+        vec!["storage:ABCD1234/Paper.PDF", "/home/u/suppl.pdf"]
+    );
+    assert!(pdf_paths_from_file_field("Notes:/home/u/readme.txt:text/plain").is_empty());
 }

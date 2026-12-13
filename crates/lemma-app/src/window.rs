@@ -58,6 +58,8 @@ use std::time::{Duration, Instant};
 pub const PAGE_FILES: &str = "files";
 /// Name of the Outline page of [`Sidebar::stack`].
 pub const PAGE_OUTLINE: &str = "outline";
+/// Name of the References / Library page of [`Sidebar::stack`].
+pub const PAGE_REFERENCES: &str = "references";
 /// Name of the Changes page of [`Sidebar::stack`].
 pub const PAGE_CHANGES: &str = "changes";
 /// Name of the Problems page of [`Sidebar::stack`].
@@ -100,6 +102,7 @@ pub struct Sidebar {
     pub stack: adw::ViewStack,
     pub files: adw::Bin,
     pub outline: adw::Bin,
+    pub references: adw::Bin,
     pub changes: adw::Bin,
     pub problems: adw::Bin,
     /// Project search and replace (WP3.6).
@@ -499,6 +502,10 @@ impl WindowState {
         pdf::search::install(self);
         pdf::sidebar::install(self);
         pdf::detach::install(self);
+        crate::references::install(self, &self.sidebar.references);
+        if let Some(pdf) = self.pdf.get() {
+            pdf.wire_extras();
+        }
         search_panel::install(self);
         find_bar::install(self);
         lint::install(self);
@@ -620,6 +627,13 @@ impl WindowState {
         self: &Rc<Self>,
         path: &Path,
     ) -> Result<Option<Rc<Editor>>, String> {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            crate::references::open_pdf(self, path, None);
+            return Ok(None);
+        }
         let normalized = normalize(path);
         let current_root = self.workspace.root().path().to_path_buf();
         if normalized.starts_with(&current_root) {

@@ -11,8 +11,11 @@ pub mod links;
 pub mod page_picture;
 pub mod pdf_controller;
 pub mod pdf_view;
+pub mod portal;
 pub mod search;
+pub mod selection;
 pub mod sidebar;
+pub mod tabs;
 mod texture_cache;
 
 use gtk::gdk;

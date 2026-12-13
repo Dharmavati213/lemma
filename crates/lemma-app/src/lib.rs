@@ -22,6 +22,7 @@ pub mod hooks;
 pub mod macos;
 pub mod memreport;
 pub mod pdf;
+pub mod references;
 pub mod review_persist;
 pub mod review_ui;
 pub mod saver;

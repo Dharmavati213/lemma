@@ -58,6 +58,7 @@ pub struct Config {
     pub status: StatusCfg,
     pub git: GitCfg,
     pub session: SessionCfg,
+    pub references: ReferencesCfg,
 }
 
 /// The default editor font: Pango's `Monospace`, except on Windows, where that alias names
@@ -301,6 +302,8 @@ pub struct PdfCfg {
     /// Show the strip of page thumbnails and bookmarks at the left of the PDF preview (M3; the
     /// button in the preview's toolbar toggles it for the session).
     pub thumbnails: bool,
+    /// Trim empty page margins in the PDF preview.
+    pub trim_margins: bool,
 }
 
 impl Default for PdfCfg {
@@ -310,6 +313,7 @@ impl Default for PdfCfg {
             dark_invert: true,
             follow_cursor: false,
             thumbnails: false,
+            trim_margins: false,
         }
     }
 }
@@ -801,6 +805,33 @@ impl Default for SessionCfg {
     }
 }
 
+/// `[references]`: local paper library and Zotero integration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReferencesCfg {
+    /// Extra `.bib` library files (e.g. a Better BibTeX export from Zotero) shown in the
+    /// References sidebar alongside the project's own `.bib` files.
+    pub library_bibs: Vec<PathBuf>,
+    /// Local directories of reference PDFs scanned by the References library.
+    pub pdf_dirs: Vec<PathBuf>,
+    /// Zotero data directory (used to resolve `storage:` attachments and detect local PDFs).
+    pub zotero_dir: PathBuf,
+    /// Query the local Zotero 7 / Better BibTeX HTTP endpoint on `127.0.0.1:23119` when
+    /// the user triggers a Zotero sync.
+    pub zotero_api: bool,
+}
+
+impl Default for ReferencesCfg {
+    fn default() -> Self {
+        Self {
+            library_bibs: Vec::new(),
+            pdf_dirs: Vec::new(),
+            zotero_dir: PathBuf::from("~/Zotero"),
+            zotero_api: true,
+        }
+    }
+}
+
 /// `[keys]`: accelerator overrides, written directly in the section:
 ///
 /// ```toml
@@ -1236,7 +1267,61 @@ mod tests {
         c.preview.envs.push("tikzpicture".into());
         c.lint.disabled = vec![1, 44];
         c.session.restore = false;
+        c.pdf.trim_margins = true;
+        c.references.library_bibs = vec![PathBuf::from("~/Papers/library.bib")];
+        c.references.pdf_dirs = vec![PathBuf::from("~/Papers")];
+        c.references.zotero_dir = PathBuf::from("/opt/Zotero");
+        c.references.zotero_api = false;
         let text = toml::to_string(&c).unwrap();
         assert_eq!(parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn references_and_pdf_trim_margins_defaults_and_parsing() {
+        let d = Config::default();
+        assert!(!d.pdf.trim_margins);
+        assert!(d.references.library_bibs.is_empty());
+        assert!(d.references.pdf_dirs.is_empty());
+        assert_eq!(d.references.zotero_dir, PathBuf::from("~/Zotero"));
+        assert!(d.references.zotero_api);
+
+        // Partial parsing keeps defaults for unset fields.
+        let c = parse(
+            "[pdf]\ntrim_margins = true\n\
+             [references]\nlibrary_bibs = [\"~/bib/main.bib\"]\nzotero_api = false\n",
+        )
+        .unwrap();
+        assert!(c.pdf.trim_margins);
+        assert_eq!(c.pdf.cache_mib, 48);
+        assert!(!c.pdf.thumbnails);
+        assert_eq!(c.references.library_bibs, [PathBuf::from("~/bib/main.bib")]);
+        assert!(c.references.pdf_dirs.is_empty());
+        assert_eq!(c.references.zotero_dir, PathBuf::from("~/Zotero"));
+        assert!(!c.references.zotero_api);
+
+        let full = parse(
+            "[references]\n\
+             library_bibs = [\"~/a.bib\", \"/tmp/b.bib\"]\n\
+             pdf_dirs = [\"~/Papers\", \"/mnt/refs\"]\n\
+             zotero_dir = \"/srv/zotero\"\n\
+             zotero_api = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            full.references.library_bibs,
+            [PathBuf::from("~/a.bib"), PathBuf::from("/tmp/b.bib")]
+        );
+        assert_eq!(
+            full.references.pdf_dirs,
+            [PathBuf::from("~/Papers"), PathBuf::from("/mnt/refs")]
+        );
+        assert_eq!(full.references.zotero_dir, PathBuf::from("/srv/zotero"));
+        assert!(full.references.zotero_api);
+
+        // Unknown fields and wrong types are rejected.
+        assert!(parse("[references]\nzotero_url = \"http://localhost\"\n").is_err());
+        assert!(parse("[references]\nzotero_api = \"yes\"\n").is_err());
+        assert!(parse("[pdf]\ntrim_margin = true\n").is_err());
+        assert!(parse("[pdf]\ntrim_margins = 1\n").is_err());
     }
 }

@@ -25,8 +25,8 @@ Options:
                           pairs or templates
   --apply-as-agent JSON   apply the edits in JSON as if an agent made them
   --build                 build the document (as F5 does) and wait for the result
-  --sidebar PAGE          show a sidebar page at the end: files, outline, changes,
-                          problems or search
+  --sidebar PAGE          show a sidebar page at the end: files, outline, references,
+                          changes, problems or search
   --restore-session       restore the project's session (without FILE, reopen the last
                           one) in a scripted run too
   --agent-scenario JSON   run lemma-fake-agent with this scenario instead of Claude
@@ -102,6 +102,7 @@ impl Demo {
 pub enum SidebarPage {
     Files,
     Outline,
+    References,
     Changes,
     Problems,
     Search,
@@ -112,6 +113,7 @@ impl SidebarPage {
         Some(match name {
             "files" => Self::Files,
             "outline" => Self::Outline,
+            "references" => Self::References,
             "changes" => Self::Changes,
             "problems" => Self::Problems,
             "search" => Self::Search,
@@ -124,6 +126,7 @@ impl SidebarPage {
         match self {
             Self::Files => "files",
             Self::Outline => "outline",
+            Self::References => "references",
             Self::Changes => "changes",
             Self::Problems => "problems",
             Self::Search => "search",

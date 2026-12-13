@@ -725,6 +725,13 @@ impl Panel {
             return;
         };
         state.sidebar.dismiss_overlay();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            crate::references::open_pdf(&state, &path, None);
+            return;
+        }
         glib::spawn_future_local(async move {
             if let Err(e) = state.open_file(&path).await {
                 state.toast(&e);

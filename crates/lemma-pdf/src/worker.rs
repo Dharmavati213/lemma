@@ -33,10 +33,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lemma_synctex::{Scanner, SyncBox};
 
+use crate::math_index::{self, MathIndex, MathItem};
 use crate::render::{self, RenderError, tile_grid};
 use crate::rotation::{self, Rotation};
+use crate::text::{self, PageText, PdfMetadata};
 use crate::{
-    PageKey, PdfCmd, PdfEvent, RenderReq, SearchOptions, ThumbReq, links, outline, search,
+    CropReq, PageKey, PdfCmd, PdfEvent, RenderReq, SearchOptions, ThumbReq, links, outline, search,
 };
 
 /// An untiled request for a page that must be tiled is split into its tiles only when the grid has at
@@ -50,6 +52,19 @@ const RECENT_SYNC: Duration = Duration::from_secs(5 * 60);
 /// How many of the pages a Reload has not read yet one unit of work reads: about 0.03–0.1 ms
 /// each (more under load), so a new command waits a few milliseconds for them at most.
 const SIZES_PER_UNIT: usize = 32;
+
+/// How many pages one background [`Unit::MathIndex`] chunk scans before yielding to new commands.
+const MATH_INDEX_PAGES_PER_UNIT: usize = 16;
+
+/// Maximum pending high-priority [`CropReq`]s kept in the queue (older superseded hover crops are
+/// dropped so rapid hovering stays instant).
+const MAX_PENDING_CROPS: usize = 4;
+
+/// Maximum number of evenly spaced pages sampled by [`PdfCmd::ContentMargins`].
+const CONTENT_MARGIN_SAMPLES: usize = 12;
+
+/// Padding (bp) added around each sampled page's content bounding box for margin cropping.
+const CONTENT_MARGIN_PAD_BP: f64 = 8.0;
 
 /// In unit tests, rendering at this scale panics, to exercise the restart path.
 #[cfg(test)]
@@ -185,6 +200,8 @@ struct Persistent {
     last_open: Option<OpenedBytes>,
     /// Pending render requests, most urgent first.
     queue: VecDeque<RenderReq>,
+    /// Pending high-priority region crop requests (bounded to [`MAX_PENDING_CROPS`]).
+    crops: VecDeque<CropReq>,
     /// Pending thumbnail requests, most urgent first.
     thumbs: VecDeque<ThumbReq>,
     /// The search in progress. Its next page is advanced before the page is searched, so a
@@ -192,6 +209,8 @@ struct Persistent {
     search: Option<SearchJob>,
     /// The page-label scan in progress, run in chunks once no page waits to be rendered.
     page_labels: Option<PageLabelsJob>,
+    /// The math-index scan in progress, run in chunks once no page waits to be rendered.
+    math_index: Option<MathIndexJob>,
     /// The kind of work unit done last (see [`Unit`]).
     last_unit: Option<Unit>,
     /// Forward and Inverse queries waiting for the SyncTeX file to be parsed, oldest first.
@@ -216,7 +235,7 @@ impl Persistent {
     }
 }
 
-/// The kinds of work done one page (or a few pages' sizes/labels) at a time, in turn.
+/// The kinds of work done one page (or a few pages' sizes/labels/index) at a time, in turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit {
     Render,
@@ -226,20 +245,24 @@ enum Unit {
     Sizes,
     /// The page labels of the current document, when no page waits to be rendered.
     PageLabels,
+    /// The math theorem/equation/citation index of the current document, when no page waits to be
+    /// rendered.
+    MathIndex,
 }
 
 impl Unit {
     /// Every kind, in the order they take turns.
-    const ALL: [Unit; 5] = [
+    const ALL: [Unit; 6] = [
         Unit::Render,
         Unit::Search,
         Unit::Thumbnail,
         Unit::Sizes,
         Unit::PageLabels,
+        Unit::MathIndex,
     ];
 
     /// The kinds in the order they take turns, starting after `last`.
-    fn order_after(last: Option<Unit>) -> [Unit; 5] {
+    fn order_after(last: Option<Unit>) -> [Unit; 6] {
         let start = last
             .and_then(|last| Self::ALL.iter().position(|&unit| unit == last))
             .map_or(0, |i| i + 1);
@@ -264,6 +287,15 @@ struct PageLabelsJob {
     generation: u64,
     pages: u32,
     labels: Vec<String>,
+}
+
+/// A chunked math-index scan in progress over the document of `generation`.
+struct MathIndexJob {
+    generation: u64,
+    next_page: u32,
+    pages: u32,
+    in_bib: bool,
+    items: Vec<MathItem>,
 }
 
 struct OpenedBytes {
@@ -771,10 +803,12 @@ impl<'a> Worker<'a> {
 
     /// True while a unit of work is pending (see the module docs).
     fn busy(&self) -> bool {
-        !self.state.queue.is_empty()
+        !self.state.crops.is_empty()
+            || !self.state.queue.is_empty()
             || !self.state.thumbs.is_empty()
             || self.state.search.is_some()
             || self.state.page_labels.is_some()
+            || self.state.math_index.is_some()
             || self.doc.as_ref().is_some_and(Doc::has_unread)
     }
 
@@ -815,6 +849,10 @@ impl<'a> Worker<'a> {
 
     /// Does one unit of the next kind of pending work, in turn (see [`Unit`]).
     fn work_next(&mut self) -> ControlFlow<()> {
+        // High-priority region crops (hover previews) always run ahead of background units.
+        if !self.state.crops.is_empty() {
+            return self.crop_next();
+        }
         for unit in Unit::order_after(self.state.last_unit) {
             let pending = match unit {
                 Unit::Render => !self.state.queue.is_empty(),
@@ -826,6 +864,8 @@ impl<'a> Worker<'a> {
                 }
                 // After the pages asked for, so reading labels never delays renders or Reload.
                 Unit::PageLabels => self.state.queue.is_empty() && self.state.page_labels.is_some(),
+                // After the pages asked for, so indexing never delays visible page renders.
+                Unit::MathIndex => self.state.queue.is_empty() && self.state.math_index.is_some(),
             };
             if !pending {
                 continue;
@@ -837,6 +877,7 @@ impl<'a> Worker<'a> {
                 Unit::Thumbnail => self.thumbnail_next(),
                 Unit::Sizes => self.read_sizes_next(),
                 Unit::PageLabels => self.page_labels_next(),
+                Unit::MathIndex => self.math_index_next(),
             };
         }
         ControlFlow::Continue(())
@@ -895,6 +936,37 @@ impl<'a> Worker<'a> {
                 self.emit(PdfEvent::Outline { generation, items })
             }
             PdfCmd::PageLabels => self.start_page_labels(),
+            PdfCmd::PageText { page } => {
+                let (generation, text) = self.doc.as_ref().map_or((0, PageText::default()), |d| {
+                    let text = d
+                        .page(page)
+                        .map(|p| text::extract_page_text(&p))
+                        .unwrap_or_default();
+                    (d.generation, text)
+                });
+                self.emit(PdfEvent::PageText {
+                    generation,
+                    page,
+                    text,
+                })
+            }
+            PdfCmd::RenderCrop(req) => {
+                self.state.crops.retain(|existing| existing.id != req.id);
+                while self.state.crops.len() >= MAX_PENDING_CROPS {
+                    self.state.crops.pop_front();
+                }
+                self.state.crops.push_back(req);
+                ControlFlow::Continue(())
+            }
+            PdfCmd::MathIndex => self.start_math_index(),
+            PdfCmd::ContentMargins => self.content_margins(),
+            PdfCmd::Metadata => {
+                let (generation, info) =
+                    self.doc.as_ref().map_or((0, PdfMetadata::default()), |d| {
+                        (d.generation, text::extract_metadata(&d.doc))
+                    });
+                self.emit(PdfEvent::Metadata { generation, info })
+            }
             PdfCmd::Trim => self.trim(),
             PdfCmd::Shutdown => ControlFlow::Break(()),
         }
@@ -1045,6 +1117,147 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Starts (or replaces) a chunked math-index scan for the current document.
+    fn start_math_index(&mut self) -> ControlFlow<()> {
+        let Some(doc) = &self.doc else {
+            self.state.math_index = None;
+            return self.emit(PdfEvent::MathIndex {
+                generation: 0,
+                index: Arc::new(MathIndex::default()),
+            });
+        };
+        let pages = doc.sizes.len() as u32;
+        if pages == 0 {
+            self.state.math_index = None;
+            return self.emit(PdfEvent::MathIndex {
+                generation: doc.generation,
+                index: Arc::new(MathIndex::default()),
+            });
+        }
+        self.state.math_index = Some(MathIndexJob {
+            generation: doc.generation,
+            next_page: 0,
+            pages,
+            in_bib: false,
+            items: Vec::new(),
+        });
+        ControlFlow::Continue(())
+    }
+
+    /// Scans the next chunk of pages for the math index and emits [`PdfEvent::MathIndex`] once
+    /// every page has been scanned.
+    fn math_index_next(&mut self) -> ControlFlow<()> {
+        let Some(job) = &mut self.state.math_index else {
+            return ControlFlow::Continue(());
+        };
+        let Some(doc) = &self.doc else {
+            self.state.math_index = None;
+            return ControlFlow::Continue(());
+        };
+        if doc.generation != job.generation {
+            self.state.math_index = None;
+            return ControlFlow::Continue(());
+        }
+        let end = (job.next_page as usize + MATH_INDEX_PAGES_PER_UNIT).min(job.pages as usize);
+        while (job.next_page as usize) < end {
+            let p = job.next_page;
+            // Advance before calling poppler so a page that panics is skipped after restart.
+            job.next_page += 1;
+            if let Some(page) = doc.page(p) {
+                let page_text = text::extract_page_text(&page);
+                let (mut found, in_bib) =
+                    math_index::scan_page_items(p, page.size(), &page_text, job.in_bib);
+                job.items.append(&mut found);
+                job.in_bib = in_bib;
+            }
+        }
+        if job.next_page < job.pages {
+            return ControlFlow::Continue(());
+        }
+        let Some(job) = self.state.math_index.take() else {
+            return ControlFlow::Continue(());
+        };
+        self.emit(PdfEvent::MathIndex {
+            generation: job.generation,
+            index: Arc::new(MathIndex::build(job.items)),
+        })
+    }
+
+    /// Samples up to [`CONTENT_MARGIN_SAMPLES`] evenly spaced pages across the current document
+    /// and emits [`PdfEvent::ContentMargins`] with robust normalized content bounds.
+    fn content_margins(&mut self) -> ControlFlow<()> {
+        let Some(doc) = &self.doc else {
+            return self.emit(PdfEvent::ContentMargins {
+                generation: 0,
+                crop: None,
+            });
+        };
+        let generation = doc.generation;
+        let n_pages = doc.sizes.len();
+        if n_pages == 0 {
+            return self.emit(PdfEvent::ContentMargins {
+                generation,
+                crop: None,
+            });
+        }
+        let sample_pages: Vec<u32> = if n_pages <= CONTENT_MARGIN_SAMPLES {
+            (0..n_pages as u32).collect()
+        } else {
+            (0..CONTENT_MARGIN_SAMPLES)
+                .map(|k| ((k * (n_pages - 1)) / (CONTENT_MARGIN_SAMPLES - 1)) as u32)
+                .collect()
+        };
+        let mut normalized_boxes = Vec::with_capacity(sample_pages.len());
+        for p in sample_pages {
+            let Some(page) = doc.page(p) else {
+                continue;
+            };
+            let (pw, ph) = page.size();
+            if pw <= 0.0 || ph <= 0.0 {
+                continue;
+            }
+            let page_text = text::extract_page_text(&page);
+            if let Some((x1, y1, x2, y2)) = page_text.content_bbox((pw, ph)) {
+                let l = ((x1 - CONTENT_MARGIN_PAD_BP) / pw).clamp(0.0, 1.0);
+                let t = ((y1 - CONTENT_MARGIN_PAD_BP) / ph).clamp(0.0, 1.0);
+                let r = ((x2 + CONTENT_MARGIN_PAD_BP) / pw).clamp(0.0, 1.0);
+                let b = ((y2 + CONTENT_MARGIN_PAD_BP) / ph).clamp(0.0, 1.0);
+                if r > l && b > t {
+                    normalized_boxes.push((l, t, r, b));
+                }
+            }
+        }
+        let crop = text::compute_content_margins(&normalized_boxes);
+        self.emit(PdfEvent::ContentMargins { generation, crop })
+    }
+
+    /// Renders the first valid queued region crop request and emits it; stale or invalid requests
+    /// are skipped.
+    fn crop_next(&mut self) -> ControlFlow<()> {
+        let Some(doc) = &mut self.doc else {
+            self.state.crops.clear();
+            return ControlFlow::Continue(());
+        };
+        while let Some(req) = self.state.crops.pop_front() {
+            if req.generation != doc.generation {
+                continue;
+            }
+            let Some(page) = doc.page(req.page) else {
+                continue;
+            };
+            doc.read(req.page);
+            match render::render_crop(&page, req) {
+                Ok(crop) => {
+                    self.report_sizes()?;
+                    return self.emit(PdfEvent::RenderedCrop(crop));
+                }
+                Err(RenderError::EmptyTile) => {}
+                Err(e) => tracing::warn!("rendering the crop {req:?} failed: {e}"),
+            }
+        }
+        self.report_sizes()
+    }
+
     /// Renders the first valid queued thumbnail request and emits it; stale or invalid requests
     /// are skipped.
     fn thumbnail_next(&mut self) -> ControlFlow<()> {
@@ -1096,8 +1309,10 @@ impl<'a> Worker<'a> {
                 let page_sizes = doc.sizes.clone();
                 let reused_sizes = doc.has_unread();
                 self.doc = Some(doc);
-                // Cancel any page-label scan from the previous generation.
+                // Cancel any background scans from the previous generation.
                 self.state.page_labels = None;
+                self.state.math_index = None;
+                self.state.crops.clear();
                 self.state.last_open = Some(OpenedBytes {
                     generation,
                     pdf,
@@ -1544,12 +1759,13 @@ mod tests {
             [
                 Unit::Sizes,
                 Unit::PageLabels,
+                Unit::MathIndex,
                 Unit::Render,
                 Unit::Search,
                 Unit::Thumbnail,
             ]
         );
-        assert_eq!(Unit::order_after(Some(Unit::PageLabels)), Unit::ALL);
+        assert_eq!(Unit::order_after(Some(Unit::MathIndex)), Unit::ALL);
     }
 
     /// A directory of one test, removed when the test ends (passed or failed). Unit tests have
@@ -2187,5 +2403,292 @@ mod tests {
             drain(&received)[..],
             [PdfEvent::Opened { generation: 2, .. }]
         ));
+    }
+
+    #[test]
+    fn math_index_runs_chunked_after_renders_and_cancels_on_reload() {
+        let dir = temp_dir("math-index-chunked");
+        let pdf = dir.join("doc.pdf");
+        let pages = MATH_INDEX_PAGES_PER_UNIT + 5;
+        write_pages(&pdf, &vec![LETTER; pages]);
+        let (events, received) = async_channel::unbounded();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+        open(&mut worker, 1, &pdf);
+        let _ = drain(&received);
+
+        // Request both MathIndex and a page render; the render runs first.
+        assert!(worker.handle(PdfCmd::MathIndex).is_continue());
+        assert!(
+            worker
+                .handle(PdfCmd::Want(vec![req(1, 0, SCALE_STEPS)]))
+                .is_continue()
+        );
+        assert!(worker.work_next().is_continue());
+        assert!(matches!(drain(&received)[..], [PdfEvent::Rendered(_)]));
+        assert_eq!(
+            worker.state.math_index.as_ref().map(|j| j.next_page),
+            Some(0),
+            "math index did not block the render"
+        );
+
+        // First chunk scans MATH_INDEX_PAGES_PER_UNIT pages without emitting yet.
+        assert!(worker.work_next().is_continue());
+        assert!(drain(&received).is_empty());
+        assert_eq!(
+            worker.state.math_index.as_ref().map(|j| j.next_page),
+            Some(MATH_INDEX_PAGES_PER_UNIT as u32)
+        );
+
+        // Second chunk finishes and emits MathIndex.
+        assert!(worker.work_next().is_continue());
+        assert!(matches!(
+            drain(&received)[..],
+            [PdfEvent::MathIndex { generation: 1, .. }]
+        ));
+        assert!(worker.state.math_index.is_none());
+
+        // Reload cancels an in-progress MathIndex cleanly.
+        assert!(worker.handle(PdfCmd::MathIndex).is_continue());
+        assert!(worker.work_next().is_continue());
+        assert!(worker.state.math_index.is_some());
+        reload(&mut worker, 2, &pdf);
+        assert!(worker.state.math_index.is_none());
+        assert!(matches!(
+            drain(&received)[..],
+            [PdfEvent::Opened { generation: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn crop_runs_ahead_of_renders_and_caps_queue() {
+        let (events, received) = async_channel::unbounded();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+        open(&mut worker, 1, &fixture("proj/main.pdf"));
+        let _ = drain(&received);
+
+        // Enqueue a page render AND a crop: the crop must run before the page render.
+        let _ = worker.handle(PdfCmd::Want(vec![req(1, 0, SCALE_STEPS)]));
+        let crop_req = CropReq {
+            id: 7,
+            generation: 1,
+            page: 0,
+            region_bp: (50.0, 50.0, 200.0, 100.0),
+            scale: 1.5,
+            dark: false,
+        };
+        let _ = worker.handle(PdfCmd::RenderCrop(crop_req));
+        assert!(worker.work_next().is_continue());
+        match &drain(&received)[..] {
+            [PdfEvent::RenderedCrop(c)] => {
+                assert_eq!(c.req, crop_req);
+                assert_eq!((c.width, c.height), (300, 150));
+            }
+            other => panic!("expected RenderedCrop first, got {other:?}"),
+        }
+
+        // Next unit runs the queued page render.
+        assert!(worker.work_next().is_continue());
+        assert!(matches!(drain(&received)[..], [PdfEvent::Rendered(_)]));
+
+        // Sending more than MAX_PENDING_CROPS drops oldest entries.
+        for id in 0..10u64 {
+            let _ = worker.handle(PdfCmd::RenderCrop(CropReq { id, ..crop_req }));
+        }
+        assert_eq!(worker.state.crops.len(), MAX_PENDING_CROPS);
+        assert_eq!(worker.state.crops.front().map(|c| c.id), Some(6));
+        assert_eq!(worker.state.crops.back().map(|c| c.id), Some(9));
+    }
+
+    #[test]
+    fn intelligence_pipeline_works_on_real_math_pdf() {
+        let (events, received) = async_channel::unbounded();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+        open(&mut worker, 1, &fixture("proj/main.pdf"));
+        let _ = drain(&received);
+
+        // 1. PageText on page 0.
+        assert!(worker.handle(PdfCmd::PageText { page: 0 }).is_continue());
+        let page0 = match drain(&received).pop() {
+            Some(PdfEvent::PageText {
+                generation: 1,
+                page: 0,
+                text,
+            }) => text,
+            other => panic!("expected PageText, got {other:?}"),
+        };
+        assert!(!page0.chars.is_empty());
+        assert!(page0.has_boxes());
+        assert!(!page0.lines.is_empty());
+
+        // 2. ContentMargins returns sensible non-trivial crop bounds.
+        assert!(worker.handle(PdfCmd::ContentMargins).is_continue());
+        match drain(&received).pop() {
+            Some(PdfEvent::ContentMargins {
+                generation: 1,
+                crop: Some((l, t, r, b)),
+            }) => {
+                assert!(l > 0.05 && l < 0.35, "left={l}");
+                assert!(r > 0.65 && r < 0.98, "right={r}");
+                assert!(t > 0.02 && t < 0.35, "top={t}");
+                assert!(b > 0.65 && b < 0.99, "bottom={b}");
+            }
+            other => panic!("expected ContentMargins, got {other:?}"),
+        }
+
+        // 3. MathIndex indexes the real amsart theorems, lemmas, definitions, equations & bib.
+        assert!(worker.handle(PdfCmd::MathIndex).is_continue());
+        while worker.state.math_index.is_some() {
+            assert!(worker.work_next().is_continue());
+        }
+        let index = match drain(&received).pop() {
+            Some(PdfEvent::MathIndex {
+                generation: 1,
+                index,
+            }) => index,
+            other => panic!("expected MathIndex, got {other:?}"),
+        };
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::Theorem
+                    && i.name.as_deref() == Some("fpqc descent")),
+            "expected fpqc descent theorem in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::Lemma),
+            "expected Yoneda lemma in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::Definition),
+            "expected Definition in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::Proposition),
+            "expected Proposition in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::Equation),
+            "expected Equations in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        assert!(
+            index
+                .items()
+                .iter()
+                .any(|i| i.kind == math_index::MathItemKind::BibEntry),
+            "expected BibEntry in {:?}",
+            index.items().iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn metadata_and_no_doc_queries_work_cleanly() {
+        let (events, received) = async_channel::unbounded();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = Persistent::default();
+        let mut worker = Worker::restore(&events, &tx, &mut state);
+
+        // Queries without an open document return empty generation-0 answers cleanly.
+        assert!(worker.handle(PdfCmd::PageText { page: 0 }).is_continue());
+        assert!(worker.handle(PdfCmd::MathIndex).is_continue());
+        assert!(worker.handle(PdfCmd::ContentMargins).is_continue());
+        assert!(worker.handle(PdfCmd::Metadata).is_continue());
+        match &drain(&received)[..] {
+            [
+                PdfEvent::PageText {
+                    generation: 0,
+                    page: 0,
+                    text,
+                },
+                PdfEvent::MathIndex {
+                    generation: 0,
+                    index,
+                },
+                PdfEvent::ContentMargins {
+                    generation: 0,
+                    crop: None,
+                },
+                PdfEvent::Metadata {
+                    generation: 0,
+                    info,
+                },
+            ] => {
+                assert!(text.chars.is_empty());
+                assert!(index.items().is_empty());
+                assert_eq!(*info, PdfMetadata::default());
+            }
+            other => panic!("unexpected no-doc events: {other:?}"),
+        }
+
+        // Write a minimal PDF with /Info metadata including an arXiv ID and DOI in /Subject.
+        let dir = temp_dir("metadata");
+        let pdf = dir.join("meta.pdf");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
+            "<< /Title (Sheaves and Descent) /Author (A. Mathematician) \
+             /Subject (arXiv:2301.01234v2 doi:10.1007/BF02684778) >>",
+        ];
+        let mut bytes = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let xref = bytes.len();
+        bytes.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            bytes.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        bytes.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        std::fs::write(&pdf, bytes).unwrap();
+
+        open(&mut worker, 1, &pdf);
+        let _ = drain(&received);
+        assert!(worker.handle(PdfCmd::Metadata).is_continue());
+        match drain(&received).pop() {
+            Some(PdfEvent::Metadata {
+                generation: 1,
+                info,
+            }) => {
+                assert_eq!(info.title.as_deref(), Some("Sheaves and Descent"));
+                assert_eq!(info.author.as_deref(), Some("A. Mathematician"));
+                assert_eq!(
+                    info.identifiers,
+                    vec!["arXiv:2301.01234v2", "10.1007/BF02684778"]
+                );
+            }
+            other => panic!("expected Metadata, got {other:?}"),
+        }
     }
 }

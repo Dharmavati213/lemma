@@ -1,4 +1,4 @@
-//! The PDF pane's strip of thumbnails and bookmarks.
+//! The PDF pane's strip of thumbnails, bookmarks, math index, and notes.
 //!
 //! The shell gives the PDF pane a collapsible left strip: `state.pdf_sidebar.split` (an
 //! `adw::OverlaySplitView` whose content is the PDF view's scrolled window) and its slot
@@ -6,7 +6,7 @@
 //! sidebar button) shows and hides it; it starts as `[pdf] thumbnails` says, and follows that
 //! key when config.toml changes.
 //!
-//! An inline switcher at the top picks one of two pages:
+//! An inline switcher at the top picks one of four pages:
 //!
 //! - **Thumbnails:** a `gtk::ListView` of every page with its label (the PDF's page labels, so
 //!   front matter reads `iv`). A thumbnail is rendered only while its row is bound (on screen or
@@ -28,6 +28,10 @@
 //!   rebuild; the entries that were expanded stay expanded (otherwise the PDF's own `/Count`
 //!   decides). A rebuild whose outline has the same titles keeps the rows, and its entries take
 //!   their new destinations in place.
+//! - **Index:** searchable list of indexed theorems, lemmas, definitions, equations, and
+//!   bibliography entries (`Arc<lemma_pdf::MathIndex>`), with jump and pin actions.
+//! - **Notes:** non-destructive highlights and notes on the current PDF, with jump and delete
+//!   actions.
 //!
 //! The row of the page shown (or of the section the top of the view is in) is selected and kept
 //! in view while the PDF scrolls. Selecting a row (click or arrow keys) goes there; a bookmark
@@ -44,10 +48,11 @@ use crate::build_ui::install_css_once;
 use crate::window::WindowState;
 use adw::prelude::*;
 use gtk::gdk;
-use lemma_pdf::{ByteLru, LinkDest, OutlineItem, PdfCmd, ThumbReq};
+use lemma_pdf::{ByteLru, LinkDest, MathIndex, MathItem, OutlineItem, PdfCmd, ThumbReq};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 /// Thumbnails are rendered at widths rounded up to this many device pixels, so resizing the
 /// strip re-renders them only every few pixels.
@@ -55,9 +60,11 @@ pub const WIDTH_STEP: i32 = 32;
 
 /// The strip's width per page: minimum (logical pixels) and fraction of the PDF pane (titles
 /// need more room than thumbnails).
-const STRIP_WIDTHS: [(Page, f64, f64); 2] = [
+const STRIP_WIDTHS: [(Page, f64, f64); 4] = [
     (Page::Thumbnails, 120.0, 0.25),
     (Page::Bookmarks, 180.0, 0.34),
+    (Page::Index, 200.0, 0.36),
+    (Page::Notes, 200.0, 0.36),
 ];
 
 /// The thumbnails' share of a texture budget of `total` bytes (`[pdf] cache_mib`).
@@ -68,6 +75,7 @@ pub fn thumbnail_budget(total: usize) -> usize {
 const CSS: &str = "
 .lemma-pdf-strip { background-color: var(--sidebar-bg-color); }
 .lemma-pdf-strip .lemma-pdf-strip-switcher { margin: 6px 8px; }
+.lemma-pdf-strip .lemma-pdf-strip-switcher button { min-width: 24px; padding-left: 4px; padding-right: 4px; }
 .lemma-pdf-strip listview { background: none; }
 .lemma-pdf-thumbs > row { padding: 6px 12px 4px 12px; border-radius: 6px; margin: 0 4px; }
 .lemma-pdf-thumbs > row:selected { background: none; }
@@ -86,6 +94,31 @@ const CSS: &str = "
 }
 .lemma-pdf-bookmarks.navigation-sidebar > row { margin: 0 4px; padding: 0 6px; min-height: 30px; }
 .lemma-pdf-bookmarks .lemma-bookmark-page { margin-left: 6px; }
+.lemma-pdf-index-search { margin: 0 8px 6px 8px; }
+.lemma-pdf-index.navigation-sidebar > row { margin: 0 4px 2px 4px; padding: 5px 6px; border-radius: 6px; }
+.lemma-index-kind {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.78em;
+  font-weight: 700;
+  background-color: color-mix(in srgb, var(--accent-color) 16%, transparent);
+  color: var(--accent-color);
+}
+.lemma-index-title { font-weight: 500; }
+.lemma-index-page { margin-left: 4px; }
+.lemma-index-pin { min-height: 22px; min-width: 22px; padding: 2px; opacity: 0.65; }
+.lemma-pdf-index > row:hover .lemma-index-pin,
+.lemma-index-pin:hover,
+.lemma-index-pin:focus { opacity: 1.0; }
+.lemma-index-snippet { font-size: 0.85em; }
+.lemma-pdf-notes.navigation-sidebar > row { margin: 0 4px 4px 4px; padding: 6px 8px; border-radius: 6px; }
+.lemma-note-swatch { margin: 2px 0; }
+.lemma-note-quote { font-size: 0.9em; }
+.lemma-note-body { font-weight: 600; font-style: italic; }
+.lemma-note-delete { min-height: 22px; min-width: 22px; padding: 2px; opacity: 0.65; }
+.lemma-pdf-notes > row:hover .lemma-note-delete,
+.lemma-note-delete:hover,
+.lemma-note-delete:focus { opacity: 1.0; }
 ";
 
 /// The strip's pages.
@@ -93,6 +126,8 @@ const CSS: &str = "
 pub enum Page {
     Thumbnails,
     Bookmarks,
+    Index,
+    Notes,
 }
 
 impl Page {
@@ -100,8 +135,21 @@ impl Page {
         match self {
             Page::Thumbnails => "thumbnails",
             Page::Bookmarks => "bookmarks",
+            Page::Index => "index",
+            Page::Notes => "notes",
         }
     }
+}
+
+/// One highlight or note row shown on the Notes page of the PDF sidebar.
+#[derive(Clone, Debug)]
+pub struct NoteRow {
+    pub id: u64,
+    pub page: u32,
+    pub y_bp: f64,
+    pub color_rgba: (f32, f32, f32, f32),
+    pub text: String,
+    pub note: String,
 }
 
 /// One cached thumbnail of a page.
@@ -193,6 +241,8 @@ pub struct Strip {
     /// `selected-notify` and `activate` in the same event.
     just_selected_thumb: Cell<Option<u32>>,
     just_selected_bookmark: Cell<Option<u32>>,
+    just_selected_index: Cell<Option<u32>>,
+    just_selected_note: Cell<Option<u32>>,
     // bookmarks
     bookmarks: gtk::ListView,
     bookmarks_stack: gtk::Stack,
@@ -218,7 +268,31 @@ pub struct Strip {
     /// Reading every row from the tree at each scroll step took about 1 ms for 5000 entries
     /// (`gtk_pdf_m3`'s `perf_bookmark_followed_per_scroll_step`).
     row_dests: RefCell<Option<Vec<RowDest>>>,
+    // math index
+    index_list: gtk::ListView,
+    index_stack: gtk::Stack,
+    index_search: gtk::SearchEntry,
+    index_store: gio::ListStore,
+    index_selection: gtk::SingleSelection,
+    math_index_generation: Cell<u64>,
+    index_requested: Cell<u64>,
+    index_seen: Cell<bool>,
+    math_index_items: RefCell<Arc<MathIndex>>,
+    index_pages: RefCell<Vec<(glib::WeakRef<gtk::Label>, u32)>>,
+    on_pin: RefCell<Option<PinFn>>,
+    // notes
+    notes_list: gtk::ListView,
+    notes_stack: gtk::Stack,
+    notes_store: gio::ListStore,
+    notes_selection: gtk::SingleSelection,
+    note_pages: RefCell<Vec<(glib::WeakRef<gtk::Label>, u32)>>,
+    on_delete_note: RefCell<Option<DeleteNoteFn>>,
 }
+
+/// Callback invoked when the user pins a theorem/definition from the Index tab.
+type PinFn = Rc<dyn Fn(super::portal::PinnedSpec)>;
+/// Callback invoked when the user deletes a highlight from the Notes tab.
+type DeleteNoteFn = Rc<dyn Fn(u64)>;
 
 /// Where a bookmark row points: the 0-based page and the height on it (bp), `None` for a link
 /// elsewhere.
@@ -240,6 +314,8 @@ impl Strip {
     fn page(&self) -> Page {
         match self.stack.visible_child_name().as_deref() {
             Some("bookmarks") => Page::Bookmarks,
+            Some("index") => Page::Index,
+            Some("notes") => Page::Notes,
             _ => Page::Thumbnails,
         }
     }
@@ -325,6 +401,22 @@ impl Strip {
                     self.send(PdfCmd::Outline);
                 }
             }
+            Page::Index => {
+                self.set_wants(Vec::new());
+                if generation != 0
+                    && self.math_index_generation.get() != generation
+                    && self.index_requested.get() != generation
+                {
+                    self.index_requested.set(generation);
+                    if !self.index_seen.get() {
+                        self.index_stack.set_visible_child_name("loading");
+                    }
+                    self.send(PdfCmd::MathIndex);
+                }
+            }
+            Page::Notes => {
+                self.set_wants(Vec::new());
+            }
         }
         self.follow_view();
     }
@@ -339,6 +431,16 @@ impl Strip {
             self.expanded.borrow_mut().clear();
             self.outline_seen.set(false);
             self.labels.borrow_mut().clear();
+            self.math_index_generation.set(0);
+            self.index_seen.set(false);
+            self.math_index_items
+                .replace(Arc::new(MathIndex::default()));
+            self.index_search.set_text("");
+            self.syncing.set(true);
+            self.index_store.remove_all();
+            self.syncing.set(false);
+            self.index_stack.set_visible_child_name("loading");
+            self.set_notes(Vec::new());
         }
         let n = self.take_sizes();
         self.cache.borrow_mut().retain(|page| (*page as usize) < n);
@@ -347,6 +449,7 @@ impl Strip {
         self.set_labels(labels);
         self.labels_generation.set(0);
         self.outline_requested.set(0);
+        self.index_requested.set(0);
         if self.active.get() {
             self.refresh_page();
         }
@@ -407,8 +510,10 @@ impl Strip {
             return;
         }
         self.set_labels(labels);
-        // The bookmark rows show page labels too.
+        // The bookmark, index, and note rows show page labels too.
         self.refresh_bookmark_rows();
+        self.refresh_index_rows();
+        self.refresh_note_rows();
     }
 
     // ----- thumbnails -----
@@ -697,6 +802,154 @@ impl Strip {
             .collect()
     }
 
+    // ----- math index -----
+
+    /// The indexed theorems, definitions, equations and bibliography entries of `generation`
+    /// (`PdfEvent::MathIndex`).
+    pub(super) fn math_index(&self, generation: u64, index: Arc<MathIndex>) {
+        if generation != self.generation.get() {
+            return;
+        }
+        self.math_index_generation.set(generation);
+        self.index_seen.set(true);
+        self.math_index_items.replace(index);
+        self.rebuild_index_list();
+    }
+
+    /// Registers the handler called when the user pins an item from the Index page.
+    pub(super) fn set_pin_handler(&self, f: impl Fn(super::portal::PinnedSpec) + 'static) {
+        *self.on_pin.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn rebuild_index_list(&self) {
+        let index = self.math_index_items.borrow();
+        let query = self.index_search.text();
+        let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let rows: Vec<glib::BoxedAnyObject> = index
+            .items()
+            .iter()
+            .filter(|item| matches_index_query(item, &tokens))
+            .map(|item| glib::BoxedAnyObject::new(Rc::new(item.clone())))
+            .collect();
+        let total = index.items().len();
+        drop(index);
+        self.syncing.set(true);
+        self.index_store
+            .splice(0, self.index_store.n_items(), &rows);
+        self.syncing.set(false);
+        let page = if total == 0 {
+            if self.index_seen.get() {
+                "empty"
+            } else {
+                "loading"
+            }
+        } else if rows.is_empty() {
+            "no-matches"
+        } else {
+            "list"
+        };
+        self.index_stack.set_visible_child_name(page);
+    }
+
+    fn refresh_index_rows(&self) {
+        let mut rows = self.index_pages.borrow_mut();
+        rows.retain(|(label, _)| label.upgrade().is_some());
+        for (label, page) in rows.iter() {
+            if let Some(label) = label.upgrade() {
+                label.set_text(&self.page_label(*page));
+            }
+        }
+    }
+
+    fn index_item_at(&self, pos: u32) -> Option<Rc<MathItem>> {
+        let item = self
+            .index_store
+            .item(pos)?
+            .downcast::<glib::BoxedAnyObject>()
+            .ok()?;
+        let math_item = item.try_borrow::<Rc<MathItem>>().ok()?.clone();
+        Some(math_item)
+    }
+
+    fn index_selected(&self, pos: u32) {
+        if self.syncing.get() {
+            return;
+        }
+        let Some(item) = self.index_item_at(pos) else {
+            return;
+        };
+        self.jump_to(item.page, Some(item.y_start_bp));
+    }
+
+    fn pin_math_item(&self, item: &MathItem) {
+        if let Some(handler) = self.on_pin.borrow().as_ref().cloned() {
+            handler(super::portal::PinnedSpec {
+                page: item.page,
+                page_label: self.page_label(item.page),
+                label: item.title.clone(),
+                region_bp: item.bbox_bp,
+            });
+        }
+    }
+
+    // ----- notes -----
+
+    /// Replaces the highlights and notes shown on the Notes page.
+    pub(super) fn set_notes(&self, notes: Vec<NoteRow>) {
+        let rows: Vec<glib::BoxedAnyObject> = notes
+            .into_iter()
+            .map(|row| glib::BoxedAnyObject::new(Rc::new(row)))
+            .collect();
+        let empty = rows.is_empty();
+        self.syncing.set(true);
+        self.notes_store
+            .splice(0, self.notes_store.n_items(), &rows);
+        self.syncing.set(false);
+        self.notes_stack
+            .set_visible_child_name(if empty { "empty" } else { "list" });
+    }
+
+    /// Registers the handler called when the user deletes a highlight/note row by ID.
+    pub(super) fn set_delete_note_handler(&self, f: impl Fn(u64) + 'static) {
+        *self.on_delete_note.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn refresh_note_rows(&self) {
+        let mut rows = self.note_pages.borrow_mut();
+        rows.retain(|(label, _)| label.upgrade().is_some());
+        for (label, page) in rows.iter() {
+            if let Some(label) = label.upgrade() {
+                label.set_text(&format!("p. {}", self.page_label(*page)));
+            }
+        }
+    }
+
+    fn note_at(&self, pos: u32) -> Option<Rc<NoteRow>> {
+        let item = self
+            .notes_store
+            .item(pos)?
+            .downcast::<glib::BoxedAnyObject>()
+            .ok()?;
+        let row = item.try_borrow::<Rc<NoteRow>>().ok()?.clone();
+        Some(row)
+    }
+
+    fn note_selected(&self, pos: u32) {
+        if self.syncing.get() {
+            return;
+        }
+        let Some(row) = self.note_at(pos) else {
+            return;
+        };
+        self.jump_to(row.page, Some(row.y_bp));
+    }
+
+    fn delete_note(&self, id: u64) {
+        if let Some(handler) = self.on_delete_note.borrow().as_ref().cloned() {
+            handler(id);
+        }
+    }
+
     // ----- following the view -----
 
     /// Selects the row of the page shown (and of the section the view is in) and keeps it in
@@ -778,6 +1031,18 @@ impl Strip {
         self.follow_view();
     }
 
+    /// Jumps the PDF view to `(page, y_bp)` via the link controller (recording Back history),
+    /// falling back to `view.goto_page` if unavailable.
+    fn jump_to(&self, page: u32, y_bp: Option<f64>) {
+        if let Some(state) = self.state.upgrade()
+            && let Some(links) = state.pdf.get().and_then(|p| p.links().cloned())
+        {
+            links.jump(page, y_bp);
+        } else {
+            self.view.goto_page(page);
+        }
+    }
+
     /// The user selected bookmark row `row`.
     fn bookmark_selected(&self, row: u32) {
         if self.syncing.get() {
@@ -789,13 +1054,7 @@ impl Strip {
         let LinkDest::Page { page, y_bp } = *node.dest.borrow() else {
             return;
         };
-        if let Some(state) = self.state.upgrade()
-            && let Some(links) = state.pdf.get().and_then(|p| p.links().cloned())
-        {
-            links.jump(page, y_bp);
-        } else {
-            self.view.goto_page(page);
-        }
+        self.jump_to(page, y_bp);
     }
 }
 
@@ -1076,6 +1335,397 @@ fn bookmarks_list(
     (list, root, tree, selection)
 }
 
+fn matches_index_query(item: &MathItem, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let title = item.title.to_lowercase();
+    let number = item.number.to_lowercase();
+    let name = item.name.as_deref().unwrap_or("").to_lowercase();
+    let kind_display = item.kind.display_name().to_lowercase();
+    let kind_short = item.kind.short_name().to_lowercase();
+    let snippet = item.snippet.to_lowercase();
+    tokens.iter().all(|tok| {
+        title.contains(tok)
+            || number.contains(tok)
+            || name.contains(tok)
+            || kind_display.contains(tok)
+            || kind_short.contains(tok)
+            || snippet.contains(tok)
+    })
+}
+
+fn index_list(strip: &Weak<Strip>) -> (gtk::ListView, gio::ListStore, gtk::SingleSelection) {
+    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let selection = gtk::SingleSelection::builder()
+        .model(&store)
+        .autoselect(false)
+        .can_unselect(true)
+        .build();
+    let factory = gtk::SignalListItemFactory::new();
+    let weak = strip.clone();
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let kind = gtk::Label::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["caption", "lemma-index-kind"])
+            .build();
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["lemma-index-title"])
+            .build();
+        let page = gtk::Label::builder()
+            .xalign(1.0)
+            .valign(gtk::Align::Center)
+            .css_classes(["dim-label", "caption", "numeric", "lemma-index-page"])
+            .build();
+        let pin = gtk::Button::builder()
+            .icon_name("view-pin-symbolic")
+            .has_frame(false)
+            .focus_on_click(false)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Pin to Pinned References")
+            .css_classes(["flat", "lemma-index-pin"])
+            .build();
+        pin.update_property(&[gtk::accessible::Property::Label("Pin Reference")]);
+        let weak_pin = weak.clone();
+        let item_weak = item.downgrade();
+        pin.connect_clicked(move |_| {
+            if let Some(strip) = weak_pin.upgrade()
+                && let Some(math_item) = item_weak
+                    .upgrade()
+                    .and_then(|li| li.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                    .and_then(|b| b.try_borrow::<Rc<MathItem>>().ok().map(|r| Rc::clone(&r)))
+            {
+                strip.pin_math_item(&math_item);
+            }
+        });
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        top.append(&kind);
+        top.append(&title);
+        top.append(&page);
+        top.append(&pin);
+
+        let snippet = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .css_classes(["dim-label", "caption", "lemma-index-snippet"])
+            .visible(false)
+            .build();
+
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .css_classes(["lemma-index-row"])
+            .build();
+        root.append(&top);
+        root.append(&snippet);
+        item.set_child(Some(&root));
+    });
+    let weak = strip.clone();
+    factory.connect_bind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some((kind, title, page, snippet)) = index_row_widgets(item) else {
+            return;
+        };
+        let Some(math_item) = item
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()
+            .and_then(|b| b.try_borrow::<Rc<MathItem>>().ok().map(|r| r.clone()))
+        else {
+            return;
+        };
+        kind.set_text(math_item.kind.short_name());
+        kind.set_tooltip_text(Some(math_item.kind.display_name()));
+        title.set_text(&math_item.title);
+        title.set_tooltip_text(Some(&math_item.title));
+        let page_text = match weak.upgrade() {
+            Some(strip) => {
+                let mut rows = strip.index_pages.borrow_mut();
+                rows.retain(|(l, _)| l.upgrade().is_some_and(|l| l != page));
+                rows.push((page.downgrade(), math_item.page));
+                strip.page_label(math_item.page)
+            }
+            None => (math_item.page + 1).to_string(),
+        };
+        page.set_text(&page_text);
+        let excerpt = math_item.snippet.trim();
+        if excerpt.is_empty() {
+            snippet.set_visible(false);
+            snippet.set_text("");
+        } else {
+            snippet.set_text(excerpt);
+            snippet.set_tooltip_text(Some(excerpt));
+            snippet.set_visible(true);
+        }
+    });
+    let weak = strip.clone();
+    factory.connect_unbind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(strip) = weak.upgrade()
+            && let Some((_, _, page, _)) = index_row_widgets(item)
+        {
+            strip
+                .index_pages
+                .borrow_mut()
+                .retain(|(l, _)| l.upgrade().is_some_and(|l| l != page));
+        }
+    });
+    let list = gtk::ListView::builder()
+        .model(&selection)
+        .factory(&factory)
+        .single_click_activate(true)
+        .css_classes(["navigation-sidebar", "lemma-pdf-index"])
+        .build();
+    list.update_property(&[gtk::accessible::Property::Label("Theorems & Definitions")]);
+    (list, store, selection)
+}
+
+fn index_row_widgets(
+    item: &gtk::ListItem,
+) -> Option<(gtk::Label, gtk::Label, gtk::Label, gtk::Label)> {
+    let root = item.child()?;
+    let top = root.first_child()?;
+    let kind = top.first_child()?.downcast::<gtk::Label>().ok()?;
+    let title = kind.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    let page = title.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    let snippet = top.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    Some((kind, title, page, snippet))
+}
+
+fn notes_list(strip: &Weak<Strip>) -> (gtk::ListView, gio::ListStore, gtk::SingleSelection) {
+    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let selection = gtk::SingleSelection::builder()
+        .model(&store)
+        .autoselect(false)
+        .can_unselect(true)
+        .build();
+    let factory = gtk::SignalListItemFactory::new();
+    let weak = strip.clone();
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let swatch = gtk::DrawingArea::builder()
+            .content_width(4)
+            .vexpand(true)
+            .valign(gtk::Align::Fill)
+            .css_classes(["lemma-note-swatch"])
+            .build();
+        let swatch_item_weak = item.downgrade();
+        swatch.set_draw_func(move |_area, cr, w, h| {
+            let Some((r, g, b, a)) = swatch_item_weak
+                .upgrade()
+                .and_then(|li| li.item())
+                .and_downcast::<glib::BoxedAnyObject>()
+                .and_then(|boxed| boxed.try_borrow::<Rc<NoteRow>>().ok().map(|n| n.color_rgba))
+            else {
+                return;
+            };
+            let w = f64::from(w);
+            let h = f64::from(h);
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let radius = (w / 2.0).min(h / 2.0);
+            let alpha = if a > 0.0 { f64::from(a).max(0.85) } else { 0.0 };
+            cr.new_sub_path();
+            cr.arc(
+                w - radius,
+                radius,
+                radius,
+                -std::f64::consts::FRAC_PI_2,
+                0.0,
+            );
+            cr.arc(
+                w - radius,
+                h - radius,
+                radius,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                radius,
+                h - radius,
+                radius,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                radius,
+                radius,
+                radius,
+                std::f64::consts::PI,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
+            cr.close_path();
+            cr.set_source_rgba(f64::from(r), f64::from(g), f64::from(b), alpha);
+            let _ = cr.fill();
+        });
+
+        let page = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .css_classes(["dim-label", "caption", "numeric", "lemma-note-page"])
+            .build();
+        let delete = gtk::Button::builder()
+            .icon_name("edit-delete-symbolic")
+            .has_frame(false)
+            .focus_on_click(false)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Remove Highlight")
+            .css_classes(["flat", "lemma-note-delete"])
+            .build();
+        delete.update_property(&[gtk::accessible::Property::Label("Remove Highlight")]);
+        let weak_del = weak.clone();
+        let del_item_weak = item.downgrade();
+        delete.connect_clicked(move |_| {
+            if let Some(strip) = weak_del.upgrade()
+                && let Some(id) = del_item_weak
+                    .upgrade()
+                    .and_then(|li| li.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                    .and_then(|b| b.try_borrow::<Rc<NoteRow>>().ok().map(|r| r.id))
+            {
+                strip.delete_note(id);
+            }
+        });
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        header.append(&page);
+        header.append(&delete);
+
+        let quote = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .lines(2)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["lemma-note-quote"])
+            .build();
+        let note = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .lines(2)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["caption", "lemma-note-body"])
+            .visible(false)
+            .build();
+
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        body.append(&header);
+        body.append(&quote);
+        body.append(&note);
+
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .css_classes(["lemma-note-row"])
+            .build();
+        root.append(&swatch);
+        root.append(&body);
+        item.set_child(Some(&root));
+    });
+    let weak = strip.clone();
+    factory.connect_bind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some((swatch, page, quote, note)) = note_row_widgets(item) else {
+            return;
+        };
+        let Some(note_row) = item
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()
+            .and_then(|b| b.try_borrow::<Rc<NoteRow>>().ok().map(|r| r.clone()))
+        else {
+            return;
+        };
+        swatch.queue_draw();
+        let page_text = match weak.upgrade() {
+            Some(strip) => {
+                let mut rows = strip.note_pages.borrow_mut();
+                rows.retain(|(l, _)| l.upgrade().is_some_and(|l| l != page));
+                rows.push((page.downgrade(), note_row.page));
+                strip.page_label(note_row.page)
+            }
+            None => (note_row.page + 1).to_string(),
+        };
+        page.set_text(&format!("p. {page_text}"));
+        let text = note_row.text.trim();
+        if text.is_empty() {
+            quote.set_visible(false);
+            quote.set_text("");
+        } else {
+            quote.set_text(text);
+            quote.set_tooltip_text(Some(text));
+            quote.set_visible(true);
+        }
+        let body_text = note_row.note.trim();
+        if body_text.is_empty() {
+            note.set_visible(false);
+            note.set_text("");
+        } else {
+            note.set_text(body_text);
+            note.set_tooltip_text(Some(body_text));
+            note.set_visible(true);
+        }
+    });
+    let weak = strip.clone();
+    factory.connect_unbind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(strip) = weak.upgrade()
+            && let Some((_, page, _, _)) = note_row_widgets(item)
+        {
+            strip
+                .note_pages
+                .borrow_mut()
+                .retain(|(l, _)| l.upgrade().is_some_and(|l| l != page));
+        }
+    });
+    let list = gtk::ListView::builder()
+        .model(&selection)
+        .factory(&factory)
+        .single_click_activate(true)
+        .css_classes(["navigation-sidebar", "lemma-pdf-notes"])
+        .build();
+    list.update_property(&[gtk::accessible::Property::Label("Highlights & Notes")]);
+    (list, store, selection)
+}
+
+fn note_row_widgets(
+    item: &gtk::ListItem,
+) -> Option<(gtk::DrawingArea, gtk::Label, gtk::Label, gtk::Label)> {
+    let root = item.child()?;
+    let swatch = root.first_child()?.downcast::<gtk::DrawingArea>().ok()?;
+    let body = swatch.next_sibling()?;
+    let header = body.first_child()?;
+    let page = header.first_child()?.downcast::<gtk::Label>().ok()?;
+    let quote = header.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    let note = quote.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    Some((swatch, page, quote, note))
+}
+
 /// Called once per window after the M2 install hooks: hooks the split view so the strip
 /// widgets are built lazily on first show (or immediately if `[pdf] thumbnails = true`).
 pub fn install(state: &Rc<WindowState>) {
@@ -1116,6 +1766,9 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
     let strip = Rc::new_cyclic(|weak: &Weak<Strip>| {
         let (thumbs, thumbs_model, thumbs_selection) = thumbnails_list(weak);
         let (bookmarks, outline_root, tree, bookmarks_selection) = bookmarks_list(weak);
+        let (index_list, index_store, index_selection) = index_list(weak);
+        let (notes_list, notes_store, notes_selection) = notes_list(weak);
+
         let bookmarks_stack = gtk::Stack::new();
         bookmarks_stack.add_named(
             &gtk::ScrolledWindow::builder()
@@ -1143,6 +1796,83 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
             Some("loading"),
         );
         bookmarks_stack.set_visible_child_name("loading");
+
+        let index_search = gtk::SearchEntry::builder()
+            .placeholder_text("Filter theorems, defs…")
+            .hexpand(true)
+            .css_classes(["lemma-pdf-index-search"])
+            .build();
+        let index_stack = gtk::Stack::builder().vexpand(true).build();
+        index_stack.add_named(
+            &gtk::ScrolledWindow::builder()
+                .child(&index_list)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .build(),
+            Some("list"),
+        );
+        index_stack.add_named(
+            &adw::StatusPage::builder()
+                .icon_name("applications-science-symbolic")
+                .title("No Indexed Items")
+                .description("Theorems, definitions, equations and references appear here.")
+                .css_classes(["compact"])
+                .vexpand(true)
+                .build(),
+            Some("empty"),
+        );
+        index_stack.add_named(
+            &adw::StatusPage::builder()
+                .icon_name("edit-find-symbolic")
+                .title("No Matches")
+                .description("Try a different filter.")
+                .css_classes(["compact"])
+                .vexpand(true)
+                .build(),
+            Some("no-matches"),
+        );
+        index_stack.add_named(
+            &adw::StatusPage::builder()
+                .title("Indexing Document…")
+                .child(
+                    &adw::Spinner::builder()
+                        .width_request(24)
+                        .height_request(24)
+                        .halign(gtk::Align::Center)
+                        .valign(gtk::Align::Center)
+                        .build(),
+                )
+                .css_classes(["compact"])
+                .vexpand(true)
+                .build(),
+            Some("loading"),
+        );
+        index_stack.set_visible_child_name("loading");
+        let index_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        index_page.append(&index_search);
+        index_page.append(&index_stack);
+
+        let notes_stack = gtk::Stack::builder().vexpand(true).build();
+        notes_stack.add_named(
+            &gtk::ScrolledWindow::builder()
+                .child(&notes_list)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .build(),
+            Some("list"),
+        );
+        notes_stack.add_named(
+            &adw::StatusPage::builder()
+                .icon_name("document-edit-symbolic")
+                .title("No Highlights Yet")
+                .description("Select text in the PDF to highlight or add a note.")
+                .css_classes(["compact"])
+                .vexpand(true)
+                .build(),
+            Some("empty"),
+        );
+        notes_stack.set_visible_child_name("empty");
+
         let stack = adw::ViewStack::new();
         let page = stack.add_titled_with_icon(
             &gtk::ScrolledWindow::builder()
@@ -1155,12 +1885,27 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
             "view-grid-symbolic",
         );
         page.set_use_underline(false);
-        stack.add_titled_with_icon(
+        let page = stack.add_titled_with_icon(
             &bookmarks_stack,
             Some(Page::Bookmarks.name()),
             "Bookmarks",
             "user-bookmarks-symbolic",
         );
+        page.set_use_underline(false);
+        let page = stack.add_titled_with_icon(
+            &index_page,
+            Some(Page::Index.name()),
+            "Theorems & Definitions",
+            "applications-science-symbolic",
+        );
+        page.set_use_underline(false);
+        let page = stack.add_titled_with_icon(
+            &notes_stack,
+            Some(Page::Notes.name()),
+            "Highlights & Notes",
+            "document-edit-symbolic",
+        );
+        page.set_use_underline(false);
         Strip {
             state: Rc::downgrade(state),
             view: view.clone(),
@@ -1184,6 +1929,8 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
             chosen: Cell::new(None),
             just_selected_thumb: Cell::new(None),
             just_selected_bookmark: Cell::new(None),
+            just_selected_index: Cell::new(None),
+            just_selected_note: Cell::new(None),
             bookmarks,
             bookmarks_stack,
             outline_root,
@@ -1198,6 +1945,23 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
             outline_seen: Cell::new(false),
             nested: Cell::new(false),
             row_dests: RefCell::new(None),
+            index_list,
+            index_stack,
+            index_search,
+            index_store,
+            index_selection,
+            math_index_generation: Cell::new(0),
+            index_requested: Cell::new(0),
+            index_seen: Cell::new(false),
+            math_index_items: RefCell::new(Arc::new(MathIndex::default())),
+            index_pages: RefCell::new(Vec::new()),
+            on_pin: RefCell::new(None),
+            notes_list,
+            notes_stack,
+            notes_store,
+            notes_selection,
+            note_pages: RefCell::new(Vec::new()),
+            on_delete_note: RefCell::new(None),
         }
     });
     let switcher = adw::InlineViewSwitcher::builder()
@@ -1272,6 +2036,83 @@ fn ensure(state: &Rc<WindowState>) -> Option<Rc<Strip>> {
         if let Some(strip) = weak.upgrade() {
             if strip.just_selected_bookmark.take() != Some(pos) {
                 strip.bookmark_selected(pos);
+            }
+            strip.view.grab_focus();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip
+        .index_selection
+        .connect_selected_notify(move |selection| {
+            if let Some(strip) = weak.upgrade()
+                && !strip.syncing.get()
+            {
+                let pos = selection.selected();
+                strip.just_selected_index.set(Some(pos));
+                let weak_clear = Rc::downgrade(&strip);
+                glib::idle_add_local_once(move || {
+                    if let Some(strip) = weak_clear.upgrade() {
+                        strip.just_selected_index.set(None);
+                    }
+                });
+                strip.index_selected(pos);
+            }
+        });
+    let weak = Rc::downgrade(&strip);
+    strip.index_list.connect_activate(move |_, pos| {
+        if let Some(strip) = weak.upgrade() {
+            if strip.just_selected_index.take() != Some(pos) {
+                strip.index_selected(pos);
+            }
+            strip.view.grab_focus();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip.index_search.connect_search_changed(move |_| {
+        if let Some(strip) = weak.upgrade() {
+            strip.rebuild_index_list();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip.index_search.connect_activate(move |_| {
+        if let Some(strip) = weak.upgrade()
+            && strip.index_store.n_items() > 0
+        {
+            strip.index_selected(0);
+            strip.view.grab_focus();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip.index_search.connect_stop_search(move |entry| {
+        if !entry.text().is_empty() {
+            entry.set_text("");
+        } else if let Some(strip) = weak.upgrade() {
+            strip.view.grab_focus();
+        }
+    });
+    let weak = Rc::downgrade(&strip);
+    strip
+        .notes_selection
+        .connect_selected_notify(move |selection| {
+            if let Some(strip) = weak.upgrade()
+                && !strip.syncing.get()
+            {
+                let pos = selection.selected();
+                strip.just_selected_note.set(Some(pos));
+                let weak_clear = Rc::downgrade(&strip);
+                glib::idle_add_local_once(move || {
+                    if let Some(strip) = weak_clear.upgrade() {
+                        strip.just_selected_note.set(None);
+                    }
+                });
+                strip.note_selected(pos);
+            }
+        });
+    let weak = Rc::downgrade(&strip);
+    strip.notes_list.connect_activate(move |_, pos| {
+        if let Some(strip) = weak.upgrade() {
+            if strip.just_selected_note.take() != Some(pos) {
+                strip.note_selected(pos);
             }
             strip.view.grab_focus();
         }
@@ -1461,8 +2302,15 @@ pub fn bookmarks_loaded(state: &WindowState) -> bool {
     })
 }
 
+/// True when the math index of the shown generation has been loaded.
+pub fn index_loaded(state: &WindowState) -> bool {
+    strip_of(state).is_some_and(|s| {
+        s.math_index_generation.get() == s.generation.get() && s.generation.get() != 0
+    })
+}
+
 /// True when the strip's visible page is complete: every bound thumbnail is drawn from a
-/// current thumbnail, or the bookmarks are loaded.
+/// current thumbnail, or the bookmarks / index are loaded.
 pub fn is_ready(state: &WindowState) -> bool {
     match visible_page(state) {
         Some(Page::Thumbnails) => {
@@ -1470,6 +2318,8 @@ pub fn is_ready(state: &WindowState) -> bool {
             !rows.is_empty() && rows.iter().all(|(_, ready)| *ready)
         }
         Some(Page::Bookmarks) => bookmarks_loaded(state),
+        Some(Page::Index) => index_loaded(state),
+        Some(Page::Notes) => true,
         None => false,
     }
 }
@@ -1489,6 +2339,14 @@ pub fn describe(state: &WindowState) -> String {
             )
         }
         Some(Page::Bookmarks) => format!("{} bookmark rows", bookmark_rows(state).0.len()),
+        Some(Page::Index) => format!(
+            "{} index items",
+            strip_of(state).map_or(0, |s| s.index_store.n_items())
+        ),
+        Some(Page::Notes) => format!(
+            "{} notes",
+            strip_of(state).map_or(0, |s| s.notes_store.n_items())
+        ),
         None => "none".into(),
     }
 }
@@ -1496,6 +2354,7 @@ pub fn describe(state: &WindowState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lemma_pdf::MathItemKind;
 
     #[test]
     fn render_widths_round_up_to_the_step() {
@@ -1511,5 +2370,30 @@ mod tests {
     #[test]
     fn the_budget_is_an_eighth() {
         assert_eq!(thumbnail_budget(48 << 20), 6 << 20);
+    }
+
+    #[test]
+    fn index_query_matches_multi_token_fields() {
+        let item = MathItem {
+            kind: MathItemKind::Theorem,
+            number: "8.3".into(),
+            name: Some("Yoneda Lemma".into()),
+            title: "Theorem 8.3 (Yoneda Lemma)".into(),
+            page: 12,
+            y_start_bp: 120.0,
+            y_end_bp: 190.0,
+            bbox_bp: (72.0, 120.0, 468.0, 70.0),
+            snippet: "Every representable functor is determined by its universal element.".into(),
+        };
+        assert!(matches_index_query(&item, &[]));
+        assert!(matches_index_query(&item, &["thm".into(), "yoneda".into()]));
+        assert!(matches_index_query(
+            &item,
+            &["theorem".into(), "8.3".into(), "universal".into()]
+        ));
+        assert!(!matches_index_query(
+            &item,
+            &["definition".into(), "8.3".into()]
+        ));
     }
 }

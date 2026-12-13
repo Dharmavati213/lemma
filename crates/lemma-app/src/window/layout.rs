@@ -2,8 +2,8 @@
 //! actions and signals.
 
 use super::{
-    AgentPane, Header, PAGE_CHANGES, PAGE_FILES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_SEARCH,
-    PdfSidebar, Sidebar, StatusBar, WelcomeRecent,
+    AgentPane, Header, PAGE_CHANGES, PAGE_FILES, PAGE_OUTLINE, PAGE_PROBLEMS, PAGE_REFERENCES,
+    PAGE_SEARCH, PdfSidebar, Sidebar, StatusBar, WelcomeRecent,
 };
 use adw::prelude::*;
 use std::cell::Cell;
@@ -298,6 +298,7 @@ fn build_header() -> (Header, gtk::Separator) {
     let open_actions = gio::Menu::new();
     open_actions.append(Some("_New File…"), Some("win.new-file"));
     open_actions.append(Some("Open _Folder…"), Some("win.open-folder"));
+    open_actions.append(Some("Open Reference _PDF…"), Some("win.pdf-open-reference"));
     open_actions.append(Some("New from _Template…"), Some("win.new-from-template"));
     open_menu.append_section(None, &open_actions);
     let open_button = adw::SplitButton::builder()
@@ -459,6 +460,7 @@ fn build_sidebar() -> Sidebar {
     };
     let files = page(PAGE_FILES, "Files", "folder-symbolic");
     let outline = page(PAGE_OUTLINE, "Outline", "view-list-bullet-symbolic");
+    let references = page(PAGE_REFERENCES, "References", "user-bookmarks-symbolic");
     let changes = page(PAGE_CHANGES, "Changes", "document-edit-symbolic");
     let problems = page(PAGE_PROBLEMS, "Problems", "dialog-warning-symbolic");
     let search = page(PAGE_SEARCH, "Search", "edit-find-symbolic");
@@ -487,6 +489,7 @@ fn build_sidebar() -> Sidebar {
         stack,
         files,
         outline,
+        references,
         changes,
         problems,
         search,

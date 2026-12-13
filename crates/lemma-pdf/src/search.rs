@@ -23,15 +23,12 @@
 //! sets.
 
 use std::ffi::CString;
-use std::{ptr, slice};
 
 use glib::translate::{IntoGlib, ToGlibPtr};
 use poppler::ffi;
 
+use crate::text::{CharBox, text_layout};
 use crate::{SearchMatch, SearchOptions};
-
-/// A character box `(x1, y1, x2, y2)` in bp, top-left origin.
-type CharBox = (f64, f64, f64, f64);
 
 /// A prepared search query with its folding configuration and folded needle precomputed once
 /// per search job rather than per page.
@@ -480,26 +477,6 @@ fn poppler_find(page: &poppler::Page, query: &str, options: SearchOptions) -> Ve
         matches.push(current);
     }
     matches
-}
-
-/// The box `(x1, y1, x2, y2)` (bp, top-left origin) of every character of `page.text()`.
-fn text_layout(page: &poppler::Page) -> Vec<CharBox> {
-    let mut rects: *mut ffi::PopplerRectangle = ptr::null_mut();
-    let mut n = 0;
-    // SAFETY: `page` is a live PopplerPage; the out-parameters are valid to write to.
-    let ok =
-        unsafe { ffi::poppler_page_get_text_layout(page.to_glib_none().0, &mut rects, &mut n) };
-    if ok == glib::ffi::GFALSE || rects.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: on success poppler returns an array of `n` rectangles, which we own.
-    let boxes = unsafe { slice::from_raw_parts(rects, n as usize) }
-        .iter()
-        .map(|r| (r.x1, r.y1, r.x2, r.y2))
-        .collect();
-    // SAFETY: `rects` was allocated by poppler with g_malloc and is not used afterwards.
-    unsafe { glib::ffi::g_free(rects.cast()) };
-    boxes
 }
 
 #[cfg(test)]

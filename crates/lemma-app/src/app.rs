@@ -1056,6 +1056,15 @@ async fn start(state: Rc<WindowState>, shared: Rc<Shared>, documents: Vec<FileAr
 pub async fn open_documents(state: &Rc<WindowState>, documents: &[FileArg]) -> Vec<String> {
     let mut errors = Vec::new();
     for (i, file) in documents.iter().enumerate() {
+        if file
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            && file.path.is_file()
+        {
+            crate::references::open_pdf(state, &file.path, None);
+            continue;
+        }
         let opened = if i == 0 {
             state.open_file(&file.path).await
         } else {
@@ -1200,14 +1209,20 @@ fn active_window(app: &adw::Application, shared: &Shared) -> Option<Rc<WindowSta
 async fn open_with_dialog(state: Rc<WindowState>) {
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     let tex = gtk::FileFilter::new();
-    tex.set_name(Some("LaTeX Documents"));
-    for pattern in ["*.tex", "*.sty", "*.cls", "*.bib", "*.ltx", "*.dtx"] {
+    tex.set_name(Some("LaTeX & PDF Documents"));
+    for pattern in [
+        "*.tex", "*.sty", "*.cls", "*.bib", "*.ltx", "*.dtx", "*.pdf",
+    ] {
         tex.add_pattern(pattern);
     }
+    let pdf = gtk::FileFilter::new();
+    pdf.set_name(Some("PDF Documents"));
+    pdf.add_pattern("*.pdf");
     let all = gtk::FileFilter::new();
     all.set_name(Some("All Files"));
     all.add_pattern("*");
     filters.append(&tex);
+    filters.append(&pdf);
     filters.append(&all);
     let dialog = gtk::FileDialog::builder()
         .title("Open Document")

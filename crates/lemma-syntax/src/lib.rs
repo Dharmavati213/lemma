@@ -15,7 +15,7 @@ mod structure;
 mod tokens;
 
 pub use aux::{AuxInfo, aux_inputs, parse_aux};
-pub use bib::{BibEntry, scan_bib};
+pub use bib::{BibEntry, parse_bib_file_field, pdf_paths_from_file_field, scan_bib};
 pub use context::{ArgKind, Context};
 pub use lex::{Lines, ScanConfig, StrLines};
 pub use magic::{Magic, parse_magic};

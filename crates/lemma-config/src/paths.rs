@@ -149,6 +149,26 @@ impl Paths {
         self.cache_dir.join("preview")
     }
 
+    /// `state_dir/library.json` (local reference library index and metadata).
+    pub fn library_file(&self) -> PathBuf {
+        self.state_dir.join("library.json")
+    }
+
+    /// `state_dir/pdf-notes/` (notes and annotations associated with reference PDFs).
+    pub fn pdf_notes_dir(&self) -> PathBuf {
+        self.state_dir.join("pdf-notes")
+    }
+
+    /// `state_dir/pdf-history.json` (recently opened reference PDFs and reading positions).
+    pub fn pdf_history_file(&self) -> PathBuf {
+        self.state_dir.join("pdf-history.json")
+    }
+
+    /// `data_dir/papers/` (locally stored reference PDFs).
+    pub fn papers_dir(&self) -> PathBuf {
+        self.data_dir.join("papers")
+    }
+
     /// Expands a leading `~` in `path` with this user's home directory.
     pub fn expand(&self, path: &Path) -> PathBuf {
         expand_tilde(path, &self.home)
@@ -223,6 +243,22 @@ mod tests {
             p.preview_cache_dir(),
             PathBuf::from("/home/u/.cache/lemma/preview")
         );
+        assert_eq!(
+            p.library_file(),
+            PathBuf::from("/home/u/.local/state/lemma/library.json")
+        );
+        assert_eq!(
+            p.pdf_notes_dir(),
+            PathBuf::from("/home/u/.local/state/lemma/pdf-notes")
+        );
+        assert_eq!(
+            p.pdf_history_file(),
+            PathBuf::from("/home/u/.local/state/lemma/pdf-history.json")
+        );
+        assert_eq!(
+            p.papers_dir(),
+            PathBuf::from("/home/u/.local/share/lemma/papers")
+        );
     }
 
     #[cfg(not(windows))]
@@ -242,6 +278,13 @@ mod tests {
         assert_eq!(p.data_dir, PathBuf::from("/data/lemma"));
         assert_eq!(p.cache_dir, PathBuf::from("/cache/lemma"));
         assert_eq!(p.runtime_dir, PathBuf::from("/run/user/1000/lemma"));
+        assert_eq!(p.library_file(), PathBuf::from("/st/lemma/library.json"));
+        assert_eq!(p.pdf_notes_dir(), PathBuf::from("/st/lemma/pdf-notes"));
+        assert_eq!(
+            p.pdf_history_file(),
+            PathBuf::from("/st/lemma/pdf-history.json")
+        );
+        assert_eq!(p.papers_dir(), PathBuf::from("/data/lemma/papers"));
     }
 
     #[cfg(not(windows))]
