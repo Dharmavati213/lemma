@@ -91,7 +91,7 @@
 //! [`detach`] removes everything from an editor when its tab closes (the buffer may live on as a
 //! closed document's text); the window's `destroy` does the same for all of its editors.
 //! Tests use [`adapter`], [`misspelled`], [`is_checking`], [`language`],
-//! [`prepare_context_menu`], [`menu_key_pressed`], [`edge_words_pending`] and [`set_edge_wait`].
+//! [`prepare_context_menu`], [`menu_key_pressed`] and [`set_edge_wait`].
 
 use super::highlight::{self, NO_SPELL_TAG};
 use super::{Editor, TexView};
@@ -708,11 +708,6 @@ impl EdgeWords {
         self.dictionary
             .replace(Some((language, dictionary.clone())));
         dictionary
-    }
-
-    /// Whether a pass or answers of one are still to come (tests).
-    fn pending(&self) -> bool {
-        self.idle.borrow().is_some() || !self.late.borrow().is_empty()
     }
 
     /// The word around `at` (touching it on either side): letters, digits and `’`, without
@@ -1633,12 +1628,6 @@ pub fn adapter(editor: &Editor) -> Option<libspelling::TextBufferAdapter> {
 /// Whether `editor`'s adapter exists and is checking (its word lists are loaded).
 pub fn is_checking(editor: &Editor) -> bool {
     adapter(editor).is_some_and(|a| a.is_enabled())
-}
-
-/// Whether the words libspelling skips still wait in `editor` for a pass or for the
-/// dictionary's answers (tests).
-pub fn edge_words_pending(editor: &Editor) -> bool {
-    checking_of(editor, |c| c.edges.as_ref().is_some_and(|e| e.pending())).unwrap_or(false)
 }
 
 /// Jumps to the next (`forward == true`) or previous (`forward == false`) misspelled word in

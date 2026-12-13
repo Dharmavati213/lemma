@@ -223,13 +223,7 @@ pub fn tilde_path(path: &Path) -> String {
 /// Reads up to `max_bytes` from the start of the regular file at `path` as lossy UTF-8.
 /// Opens non-blocking so named pipes never stall the caller.
 pub fn read_regular_prefix(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = open_nonblocking(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    lemma_core::read_regular_prefix(path, max_bytes)
 }
 
 /// Reads the regular file at `path` as lossy UTF-8 when its size is at most `max_bytes`.
@@ -253,62 +247,14 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Option<String> {
 /// Whether `path` is a file the user may run: one with an execute bit on Unix; on Windows one
 /// whose extension is in `PATHEXT` (npm puts a `sh` script without one next to each `.cmd`).
 pub fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(windows)]
-    {
-        has_program_extension(path) && path.is_file()
-    }
-}
-
-/// Whether the extension of `path` is one of `PATHEXT`'s.
-#[cfg(windows)]
-fn has_program_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        program_extensions()
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(e))
-    })
+    lemma_core::process::is_executable(path)
 }
 
 /// The program `path` names, if there is one: `path` itself when it is executable, or on Windows
 /// (where `node` means `node.exe` and `npm` means `npm.cmd`) `path` with the first extension of
 /// `PATHEXT` that names a file, when `path` has none of them.
 pub fn program_file(path: &Path) -> Option<PathBuf> {
-    if is_executable(path) {
-        return Some(path.to_path_buf());
-    }
-    #[cfg(windows)]
-    {
-        if !has_program_extension(path) {
-            for extension in program_extensions() {
-                let mut name = path.as_os_str().to_owned();
-                name.push(".");
-                name.push(&extension);
-                let candidate = PathBuf::from(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// The extensions of programs, from `PATHEXT` (`.COM;.EXE;.BAT;.CMD` when it is unset), without
-/// their dots.
-#[cfg(windows)]
-fn program_extensions() -> Vec<String> {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    pathext
-        .split(';')
-        .map(|e| e.trim().trim_start_matches('.').to_owned())
-        .filter(|e| !e.is_empty())
-        .collect()
+    lemma_core::process::program_file(path)
 }
 
 #[cfg(test)]

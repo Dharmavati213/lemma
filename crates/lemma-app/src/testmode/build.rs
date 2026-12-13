@@ -55,11 +55,10 @@ pub async fn run_build(state: Rc<WindowState>) -> Result<(), String> {
         BuildStatus::Success | BuildStatus::Errors => {}
         BuildStatus::Cancelled => return Err("the build was stopped".into()),
         BuildStatus::TimedOut => return Err("the build timed out".into()),
-        BuildStatus::SpawnFailed(e) => return Err(format!("could not run latexmk: {e}")),
+        BuildStatus::SpawnFailed(e) => return Err(format!("could not run compiler: {e}")),
     }
 
-    let has_output = outcome.status == BuildStatus::Success || outcome.exit_code == Some(12);
-    if let (true, Some(new_pdf), Some(controller)) = (has_output, &outcome.pdf, pdf) {
+    if let (true, Some(new_pdf), Some(controller)) = (outcome.has_output(), &outcome.pdf, pdf) {
         let view = controller.view();
         wait_until(SHOW_TIMEOUT, "the new PDF to render", || {
             let visible = view.visible_pages();

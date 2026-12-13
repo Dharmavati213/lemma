@@ -37,30 +37,6 @@ const MAX_FILTER_DIRS: usize = 1_000;
 /// Common build/auxiliary directory names hidden unless "Show Hidden & Build Files" is on.
 const HIDDEN_DIRS: &[&str] = &["build", "out", "target", "node_modules", "auto"];
 
-/// Common TeX auxiliary/build artifact extensions hidden unless "Show Hidden & Build Files" is on.
-const BUILD_EXTENSIONS: &[&str] = &[
-    "aux",
-    "bbl",
-    "bcf",
-    "blg",
-    "dvi",
-    "fdb_latexmk",
-    "fls",
-    "idx",
-    "ilg",
-    "ind",
-    "lof",
-    "log",
-    "lot",
-    "nav",
-    "out",
-    "ps",
-    "snm",
-    "toc",
-    "vrb",
-    "xdv",
-];
-
 /// Data backing a single row in the tree or flat filter list.
 struct FileNode {
     path: PathBuf,
@@ -1303,7 +1279,10 @@ fn is_hidden_entry(path: &Path, name: &str, is_dir: bool, root: &Path, outdir: &
         return true;
     }
     if is_dir {
-        if !outdir.is_empty() && path == root.join(outdir) {
+        if !outdir.trim().is_empty()
+            && crate::fsutil::clean_path(path)
+                == crate::fsutil::clean_path(&root.join(outdir.trim()))
+        {
             return true;
         }
         if HIDDEN_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) || name.starts_with("_minted-")
@@ -1312,13 +1291,7 @@ fn is_hidden_entry(path: &Path, name: &str, is_dir: bool, root: &Path, outdir: &
         }
         return false;
     }
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".synctex.gz") || lower.ends_with(".run.xml") {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| BUILD_EXTENSIONS.iter().any(|b| b.eq_ignore_ascii_case(ext)))
+    lemma_core::path::is_tex_artifact_name(name)
 }
 
 /// Reads and sorts immediate children of `dir` (directories first, then files, case-insensitive).
@@ -1427,10 +1400,11 @@ fn tex_input_command(root: &Path, path: &Path) -> Option<String> {
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let stem = rel_str
-        .strip_suffix(".tex")
-        .or_else(|| rel_str.strip_suffix(".TEX"))
-        .unwrap_or(&rel_str);
+    let stem = if rel_str.len() >= 4 && rel_str[rel_str.len() - 4..].eq_ignore_ascii_case(".tex") {
+        &rel_str[..rel_str.len() - 4]
+    } else {
+        &rel_str
+    };
     Some(format!("\\input{{{stem}}}"))
 }
 

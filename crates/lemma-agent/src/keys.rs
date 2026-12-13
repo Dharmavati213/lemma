@@ -35,13 +35,13 @@
 //! Every call here blocks until `secret-tool` (or `security`) ends (the keyring may first ask the
 //! user to unlock it), at most 120 s: call it off the GTK main thread.
 
+use lemma_core::process::{command, find_in_path, is_executable, run_with_timeout};
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::time::Duration;
 
 /// The environment variable checked first.
 pub const ENV_VAR: &str = "ANTHROPIC_API_KEY";
@@ -204,12 +204,7 @@ impl Keyring {
         if self.protocol == Protocol::WindowsCredentials {
             return true;
         }
-        if self.program.components().count() > 1 {
-            return is_executable(&self.program);
-        }
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| is_executable(&dir.join(&self.program)))
-        })
+        find_in_path(self.program.as_os_str()).is_some()
     }
 
     /// The stored key: `Ok(None)` when there is none (or the keyring has none for us).
@@ -346,41 +341,31 @@ impl Keyring {
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> io::Result<Output> {
-        let mut child = lemma_core::process::command(&self.program)
-            .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("cannot run {}: {e}", self.program.display()),
-                )
-            })?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A failed write shows up as the program's own failure.
-            let _ = pipe.write_all(input.as_bytes());
-        }
-        let stdout = child.stdout.take().map(reader_thread);
-        let stderr = child.stderr.take().map(reader_thread);
-        let status = wait_with_timeout(&mut child, &self.program, SECRET_TOOL_TIMEOUT);
-        let collect = |h: Option<thread::JoinHandle<Vec<u8>>>| {
-            h.and_then(|h| h.join().ok())
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
+        let mut cmd = command(&self.program);
+        cmd.args(args);
+        let out = run_with_timeout(
+            &mut cmd,
+            stdin.map(str::as_bytes),
+            SECRET_TOOL_TIMEOUT,
+            None,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot run {}: {e}", self.program.display()),
+            )
+        })?;
+        let Some(status) = out.status else {
+            let name = self.program.file_name().unwrap_or(self.program.as_os_str());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} did not answer in time", name.to_string_lossy()),
+            ));
         };
-        let stdout = collect(stdout);
-        let stderr = collect(stderr);
-        let status = status?;
         Ok(Output {
             status,
-            stdout,
-            stderr,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 }
@@ -389,56 +374,6 @@ struct Output {
     status: ExitStatus,
     stdout: String,
     stderr: String,
-}
-
-fn reader_thread(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
-        buf
-    })
-}
-
-fn wait_with_timeout(
-    child: &mut Child,
-    program: &Path,
-    timeout: Duration,
-) -> io::Result<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let name = program.file_name().unwrap_or(program.as_os_str());
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{} did not answer in time", name.to_string_lossy()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-/// Windows has no execute bit: any file counts.
-#[cfg(windows)]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
 }
 
 /// Without the Windows Credential Manager (any other system), the protocol never reaches it.

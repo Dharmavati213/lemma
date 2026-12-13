@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -250,8 +251,9 @@ fn read_capped_and_drain(mut pipe: impl Read, cap: usize) -> Vec<u8> {
     out
 }
 
+/// Sends `SIGKILL` to the process group `pgid` leads.
 #[cfg(unix)]
-fn kill_process_group(pgid: u32) {
+pub fn kill_process_group(pgid: u32) {
     if let Ok(pgid) = libc::pid_t::try_from(pgid)
         && pgid > 1
     {
@@ -262,8 +264,10 @@ fn kill_process_group(pgid: u32) {
     }
 }
 
+/// Blocks until `pid` exits without reaping it, leaving the zombie to reserve its PID/PGID until
+/// it is unregistered from a watchdog or process registry.
 #[cfg(unix)]
-fn wait_pid_no_reap(pid: u32) {
+pub fn wait_pid_no_reap(pid: u32) {
     let id = pid as libc::id_t;
     // SAFETY: a zeroed siginfo_t is valid for waitid to populate; WNOWAIT leaves the child
     // unreaped so its PID/PGID cannot be recycled before the watchdog observes `exited = true`.
@@ -281,6 +285,80 @@ fn wait_pid_no_reap(pid: u32) {
             }
         }
     }
+}
+
+/// Whether `path` is a file the user may run: one with an execute bit on Unix; on Windows one
+/// whose extension is in `PATHEXT`.
+pub fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        has_program_extension(path) && path.is_file()
+    }
+}
+
+/// Whether the extension of `path` is one of `PATHEXT`'s.
+#[cfg(windows)]
+fn has_program_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        program_extensions()
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(e))
+    })
+}
+
+/// The program `path` names, if there is one: `path` itself when it is executable, or on Windows
+/// (where `node` means `node.exe` and `npm` means `npm.cmd`) `path` with the first extension of
+/// `PATHEXT` that names a file, when `path` has none of them.
+pub fn program_file(path: &Path) -> Option<PathBuf> {
+    if is_executable(path) {
+        return Some(path.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if !has_program_extension(path) {
+            for extension in program_extensions() {
+                let mut name = path.as_os_str().to_owned();
+                name.push(".");
+                name.push(&extension);
+                let candidate = PathBuf::from(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds an executable named `program` directly (when it contains a path separator) or in `PATH`.
+pub fn find_in_path(program: &OsStr) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return program_file(path);
+    }
+    let dirs = std::env::var_os("PATH")?;
+    std::env::split_paths(&dirs).find_map(|dir| program_file(&dir.join(path)))
+}
+
+/// The extensions of programs, from `PATHEXT` (`.COM;.EXE;.BAT;.CMD` when it is unset), without
+/// their dots.
+#[cfg(windows)]
+fn program_extensions() -> Vec<String> {
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    pathext
+        .split(';')
+        .map(|e| e.trim().trim_start_matches('.').to_owned())
+        .filter(|e| !e.is_empty())
+        .collect()
 }
 
 #[cfg(windows)]

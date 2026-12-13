@@ -105,6 +105,13 @@ pub struct Page {
     pub groups: &'static [Group],
 }
 
+/// Choices for `[build] compiler`.
+const BUILD_COMPILERS: &[(&str, &str)] = &[
+    ("auto", "Automatic (rsT if installed)"),
+    ("rstex", "rsT (rstex)"),
+    ("latexmk", "latexmk"),
+];
+
 const fn switch(
     section: &'static str,
     key: &'static str,
@@ -351,6 +358,16 @@ pub const PAGES: &[Page] = &[
             Group {
                 title: "Build",
                 settings: &[
+                    Setting {
+                        section: "build",
+                        key: "compiler",
+                        title: "Compiler",
+                        subtitle: "pdfLaTeX compiler driver (LuaLaTeX, XeLaTeX and latexmkrc always use latexmk)",
+                        kind: Kind::Choice {
+                            get: |c| c.build.compiler.as_str(),
+                            options: BUILD_COMPILERS,
+                        },
+                    },
                     switch(
                         "build",
                         "on_save",

@@ -550,11 +550,6 @@ fn is_ephemeral_root(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with("lemma-") && n.ends_with("-no-project"))
 }
 
-/// Reads the recent project list from `paths.recent_projects_file()`.
-pub fn load_recent(paths: &Paths) -> Vec<PathBuf> {
-    read_recent_file(&paths.recent_projects_file())
-}
-
 fn read_recent_file(file: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();

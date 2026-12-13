@@ -301,6 +301,9 @@ pub struct Previewer {
     pub format_timeout: Duration,
     /// The programs run (names looked up in `PATH`, or paths).
     pub pdflatex: OsString,
+    /// When set, rsT (`rstex`) is used for pdfLaTeX renders and format dumps (invoked with
+    /// `-progname=pdflatex`) instead of [`Self::pdflatex`].
+    pub rstex: Option<PathBuf>,
     pub lualatex: OsString,
     pub xelatex: OsString,
     counter: AtomicU64,
@@ -319,12 +322,27 @@ impl Previewer {
             full_timeout: FULL_TIMEOUT,
             format_timeout: FORMAT_TIMEOUT,
             pdflatex: "pdflatex".into(),
+            rstex: None,
             lualatex: "lualatex".into(),
             xelatex: "xelatex".into(),
             counter: AtomicU64::new(0),
             format_builds: AtomicU64::new(0),
             tex_runs: AtomicU64::new(0),
             engine_id: OnceLock::new(),
+        }
+    }
+
+    /// Configures rsT (`rstex`) as the pdfLaTeX backend for formula renders and format dumps.
+    pub fn with_rstex(mut self, rstex: Option<PathBuf>) -> Self {
+        self.rstex = rstex;
+        self
+    }
+
+    /// The program and any leading arguments used for pdfLaTeX renders.
+    fn pdflatex_program(&self) -> (&OsStr, Option<&'static str>) {
+        match &self.rstex {
+            Some(path) => (path.as_os_str(), Some("-progname=pdflatex")),
+            None => (&self.pdflatex, None),
         }
     }
 
@@ -367,7 +385,7 @@ impl Previewer {
         }
         let (preamble, definitions) = self.preamble_of(job);
         let hash = preamble_hash(&preamble);
-        let engine = engine_for(&preamble, job.project_dir());
+        let engine = lemma_build::detect_engine_from_source(&preamble);
         let mut outcome = Outcome {
             result: Err(PreviewError::Failed("not rendered".into())),
             preamble_hash: hash,
@@ -420,16 +438,24 @@ impl Previewer {
                 Route::Full
             };
             outcome.route = Some(route);
-            let program = match (route, outcome.engine) {
+            let (program, leading_arg): (&OsStr, Option<&str>) = match (route, outcome.engine) {
                 (Route::Format, _) | (Route::Full, Engine::PdfLatex | Engine::Latexmkrc) => {
-                    &self.pdflatex
+                    self.pdflatex_program()
                 }
-                (Route::Full, Engine::LuaLatex) => &self.lualatex,
-                (Route::Full, Engine::XeLatex) => &self.xelatex,
+                (Route::Full, Engine::LuaLatex) => (&self.lualatex, None),
+                (Route::Full, Engine::XeLatex) => (&self.xelatex, None),
             };
             let source = body(route, preamble, definitions, &job.kind, &job.formula);
             let t = Instant::now();
-            let run = self.run_tex(project, program, format.as_deref(), &source, job, route);
+            let run = self.run_tex(
+                project,
+                program,
+                leading_arg,
+                format.as_deref(),
+                &source,
+                job,
+                route,
+            );
             outcome.tex_time += t.elapsed();
             match run {
                 // An old format pdfTeX no longer reads (an update): build it again, once.
@@ -473,10 +499,12 @@ impl Previewer {
     }
 
     /// Compiles `source` in a fresh directory of `project` and returns the PDF.
+    #[allow(clippy::too_many_arguments)]
     fn run_tex(
         &self,
         project: &Path,
         program: &OsStr,
+        leading_arg: Option<&str>,
         format: Option<&Path>,
         source: &Body,
         job: &Job,
@@ -487,15 +515,17 @@ impl Previewer {
             std::process::id(),
             self.counter.fetch_add(1, Ordering::Relaxed)
         ));
-        let result = self.run_tex_in(&dir, program, format, source, job, route);
+        let result = self.run_tex_in(&dir, program, leading_arg, format, source, job, route);
         let _ = fs::remove_dir_all(&dir);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_tex_in(
         &self,
         dir: &Path,
         program: &OsStr,
+        leading_arg: Option<&str>,
         format: Option<&Path>,
         source: &Body,
         job: &Job,
@@ -508,6 +538,9 @@ impl Previewer {
         let tex = dir.join(format!("{JOB}.tex"));
         fs::write(&tex, &source.text).map_err(|e| failed("write the preview file", e))?;
         let mut args: Vec<OsString> = Vec::new();
+        if let Some(arg) = leading_arg {
+            args.push(arg.into());
+        }
         if let Some(format) = format {
             let mut arg = OsString::from("-fmt=");
             arg.push(format);
@@ -619,22 +652,28 @@ impl Previewer {
         let result = (|| {
             fs::create_dir_all(&dir).ok()?;
             fs::write(dir.join(FORMAT_SOURCE), format_source(preamble)).ok()?;
-            let args: Vec<OsString> = [
-                "-ini",
-                "-interaction=nonstopmode",
-                "-no-shell-escape",
-                "-recorder",
-                "-jobname=lemma-fmt",
-                "&pdflatex",
-                "mylatexformat.ltx",
-                FORMAT_SOURCE,
-            ]
-            .map(OsString::from)
-            .to_vec();
+            let (program, leading_arg) = self.pdflatex_program();
+            let mut args: Vec<OsString> = Vec::new();
+            if let Some(arg) = leading_arg {
+                args.push(arg.into());
+            }
+            args.extend(
+                [
+                    "-ini",
+                    "-interaction=nonstopmode",
+                    "-no-shell-escape",
+                    "-recorder",
+                    "-jobname=lemma-fmt",
+                    "&pdflatex",
+                    "mylatexformat.ltx",
+                    FORMAT_SOURCE,
+                ]
+                .map(OsString::from),
+            );
             let texinputs =
                 run::texinputs(Some(project_dir), std::env::var_os("TEXINPUTS").as_deref());
             let started = SystemTime::now();
-            let status = run::run(&self.pdflatex, &args, &dir, &texinputs, self.format_timeout);
+            let status = run::run(program, &args, &dir, &texinputs, self.format_timeout);
             if let Err(e) = &status {
                 tracing::warn!("math preview: building the format failed: {e:?}");
             }
@@ -666,11 +705,12 @@ impl Previewer {
         result
     }
 
-    /// Identifies the pdfTeX binary (its path, size and modification time): a format only works
-    /// with the binary that dumped it.
+    /// Identifies the pdfTeX / rsT binary (its path, size and modification time): a format only
+    /// works with the binary that dumped it.
     fn engine_id(&self) -> u64 {
         *self.engine_id.get_or_init(|| {
-            let Some(path) = find_program(&self.pdflatex) else {
+            let (program, _) = self.pdflatex_program();
+            let Some(path) = lemma_core::process::find_in_path(program) else {
                 return 0;
             };
             let real = lemma_core::canonicalize(&path).unwrap_or(path);
@@ -692,22 +732,9 @@ enum Retry {
     Error(PreviewError),
 }
 
-/// The engine for a preamble: `% !TEX program`, then fontspec / unicode-math / polyglossia
-/// (LuaTeX), else pdfTeX. A latexmkrc does not decide here (the preview runs the engine itself).
-fn engine_for(preamble: &str, dir: &Path) -> Engine {
-    match lemma_build::detect_engine(preamble, dir) {
-        Engine::Latexmkrc => lemma_build::detect_engine(preamble, Path::new("/nonexistent")),
-        engine => engine,
-    }
-}
-
-/// The root document's text (lossy UTF-8, its first [`MAX_ROOT_BYTES`]).
+/// The root document's text (lossy UTF-8, its first [`MAX_ROOT_BYTES`], regular files only).
 fn read_root(root: &Path) -> Option<String> {
-    use std::io::Read;
-    let file = fs::File::open(root).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ROOT_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    lemma_core::read_regular_prefix(root, MAX_ROOT_BYTES)
 }
 
 /// The first error of the log at or after line `formula_line` of the preview file.
@@ -969,17 +996,6 @@ pub(crate) fn test_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-/// `program` as a path: itself when it has a slash, else the first match in `PATH`.
-fn find_program(program: &OsStr) -> Option<PathBuf> {
-    let p = Path::new(program);
-    if p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,26 +1130,21 @@ INPUT {0}\nINPUT {0}\nINPUT /home/u/.texlive2026/texmf-var/web2c/x\nOUTPUT lemma
 
     #[test]
     fn engines_follow_the_preamble() {
-        let dir = crate::test_dir();
         assert_eq!(
-            engine_for("\\documentclass{article}", dir.path()),
+            lemma_build::detect_engine_from_source("\\documentclass{article}"),
             Engine::PdfLatex
         );
         assert_eq!(
-            engine_for("\\documentclass{article}\\usepackage{fontspec}", dir.path()),
+            lemma_build::detect_engine_from_source(
+                "\\documentclass{article}\\usepackage{fontspec}"
+            ),
             Engine::LuaLatex
         );
         assert_eq!(
-            engine_for(
+            lemma_build::detect_engine_from_source(
                 "% !TEX program = xelatex\n\\documentclass{article}",
-                dir.path()
             ),
             Engine::XeLatex
-        );
-        fs::write(dir.path().join("latexmkrc"), "$pdf_mode = 1;").unwrap();
-        assert_eq!(
-            engine_for("\\documentclass{article}", dir.path()),
-            Engine::PdfLatex
         );
     }
 

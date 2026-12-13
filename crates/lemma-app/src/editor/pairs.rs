@@ -1259,13 +1259,6 @@ pub(crate) enum MathKind {
     Env(String),
 }
 
-impl MathKind {
-    #[allow(dead_code)]
-    pub(crate) fn is_display(&self) -> bool {
-        !matches!(self, Self::Dollar | Self::Paren)
-    }
-}
-
 /// The innermost enclosing math region around an offset (document byte ranges).
 /// Its inner content is `open.end..close.start`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1306,7 +1299,6 @@ pub(crate) struct MathDelimSpan {
 /// The innermost enclosing math region (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, or a math
 /// environment) containing document byte `offset`. `None` outside math or while the document
 /// has no scanner states.
-#[allow(dead_code)]
 pub(crate) fn enclosing_math(editor: &Editor, offset: usize) -> Option<MathSpan> {
     let doc = editor.document();
     let (whole, own_cache) = match lookup(editor.view()) {
@@ -1533,7 +1525,6 @@ fn make_math_delim_span(
 /// The innermost matched resizable math delimiter pair (`(…)`, `[…]`, `\{…\}`, `\langle…\rangle`,
 /// `\left…\right`, `\bigl…\bigr`, …) at or enclosing document byte `offset`. `None` outside math
 /// or when no matched resizable delimiter encloses `offset`.
-#[allow(dead_code)]
 pub(crate) fn enclosing_math_delim(editor: &Editor, offset: usize) -> Option<MathDelimSpan> {
     let doc = editor.document();
     let (whole, own_cache) = match lookup(editor.view()) {
@@ -1726,14 +1717,6 @@ fn cursor_offset(editor: &Editor, whole: Option<&str>) -> usize {
         whole,
         &buffer.iter_at_mark(&buffer.get_insert()),
     )
-}
-
-/// The text of the off-screen opener peek pill while it is shown (tests).
-pub fn peek_text(view: &TexView) -> Option<String> {
-    let vp = lookup(view)?;
-    let peek = vp.peek.borrow();
-    let label = peek.as_ref()?;
-    label.is_visible().then(|| label.text().to_string())
 }
 
 /// Recomputes the highlight at the cursor and applies it if it changed.

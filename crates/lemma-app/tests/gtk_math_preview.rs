@@ -1012,19 +1012,18 @@ fn quitting_stops_tex() {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let pid_file = dir.join("tex.pid");
-    let script = bin.join("pdflatex");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body = format!(
+        "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+        pid_file.display()
+    );
+    for name in ["pdflatex", "rstex"] {
+        let script = bin.join(name);
+        std::fs::write(&script, &body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let main = dir.join("main.tex");
     std::fs::write(

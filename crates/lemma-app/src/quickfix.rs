@@ -27,9 +27,11 @@ use crate::window::WindowState;
 use lemma_build::explain::{self, Explanation, FixHint};
 use lemma_complete::{CompletionDb, Mode};
 use lemma_core::{DiagSource, Origin, TextEdit};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 /// The explanation of a build problem, when the table knows its error (TeX's errors and the
 /// common warnings; not biber's or BibTeX's messages).
@@ -231,17 +233,83 @@ const PREFERRED_PACKAGES: &[&str] = &[
     "siunitx",
 ];
 
-/// Every table, the preferred packages first.
-fn all_tables() -> CompletionDb {
+/// Cached tables for [`PREFERRED_PACKAGES`], checked before decompressing the full package archive.
+static PREFERRED_TABLES: LazyLock<CompletionDb> = LazyLock::new(|| {
     let mut db = CompletionDb::empty();
     let preferred: Vec<String> = PREFERRED_PACKAGES.iter().map(|p| (*p).to_owned()).collect();
     db.load_packages(&preferred);
+    db
+});
+
+/// Cached command/environment → loadable package maps over all cwl tables and fallback lists.
+struct PackageLookup {
+    commands: HashMap<&'static str, &'static str>,
+    environments: HashMap<&'static str, &'static str>,
+}
+
+static ALL_PACKAGE_LOOKUP: LazyLock<PackageLookup> = LazyLock::new(|| {
+    let mut db = PREFERRED_TABLES.clone();
     let rest: Vec<String> = CompletionDb::available_packages()
         .into_iter()
         .map(str::to_owned)
         .collect();
     db.load_packages(&rest);
-    db
+
+    let mut commands = HashMap::new();
+    for cmd in db.commands() {
+        if let Some(pkg) = loadable(cmd.package) {
+            commands.entry(cmd.name).or_insert(pkg);
+        }
+    }
+    for &(cmd, pkg) in explain::COMMAND_PACKAGES {
+        commands.entry(cmd).or_insert(pkg);
+    }
+
+    let mut environments = HashMap::new();
+    for env in db.environments() {
+        if let Some(pkg) = loadable(env.package) {
+            environments.entry(env.name).or_insert(pkg);
+        }
+    }
+    environments.entry("proof").or_insert("amsthm");
+    for &(env, pkg) in explain::ENVIRONMENT_PACKAGES {
+        environments.entry(env).or_insert(pkg);
+    }
+
+    PackageLookup {
+        commands,
+        environments,
+    }
+});
+
+/// The loadable package defining `\name` (preferred packages first, then all cwl tables, then
+/// [`explain::COMMAND_PACKAGES`]).
+fn package_for_command(name: &str) -> Option<&'static str> {
+    if let Some(cmd) = PREFERRED_TABLES.command(name) {
+        return loadable(cmd.package).or_else(|| {
+            explain::COMMAND_PACKAGES
+                .iter()
+                .find(|(c, _)| *c == name)
+                .map(|(_, p)| *p)
+        });
+    }
+    ALL_PACKAGE_LOOKUP.commands.get(name).copied()
+}
+
+/// The loadable package defining environment `name` (preferred packages first, then all cwl
+/// tables, then `proof` → `amsthm` and [`explain::ENVIRONMENT_PACKAGES`]).
+fn package_for_environment(name: &str) -> Option<&'static str> {
+    if let Some(env) = PREFERRED_TABLES.environment(name) {
+        return loadable(env.package)
+            .or_else(|| (name == "proof").then_some("amsthm"))
+            .or_else(|| {
+                explain::ENVIRONMENT_PACKAGES
+                    .iter()
+                    .find(|(e, _)| *e == name)
+                    .map(|(_, p)| *p)
+            });
+    }
+    ALL_PACKAGE_LOOKUP.environments.get(name).copied()
 }
 
 /// A package `\usepackage` can load (not the kernel's or a class's word list).
@@ -309,18 +377,9 @@ fn undefined_command(
     if tables.command(name).is_some() || project_defines(state, name, false) {
         return None;
     }
-    let package = all_tables()
-        .command(name)
-        .and_then(|c| loadable(c.package))
-        .map(str::to_owned)
-        .or_else(|| {
-            explain::COMMAND_PACKAGES
-                .iter()
-                .find(|(c, _)| *c == name)
-                .map(|(_, p)| (*p).to_owned())
-        });
+    let package = package_for_command(name);
     if let (Some(package), Some(root)) = (package, root)
-        && let Some(edit) = root.with_text(|t| explain::usepackage_edit(t, &package))
+        && let Some(edit) = root.with_text(|t| explain::usepackage_edit(t, package))
     {
         return Some(Plan {
             label: format!("Add \\usepackage{{{package}}}"),
@@ -399,19 +458,9 @@ fn undefined_environment(
             });
         }
     }
-    let package = all_tables()
-        .environment(name)
-        .and_then(|e| loadable(e.package))
-        .map(str::to_owned)
-        .or_else(|| (name == "proof").then(|| "amsthm".to_owned()))
-        .or_else(|| {
-            explain::ENVIRONMENT_PACKAGES
-                .iter()
-                .find(|(e, _)| *e == name)
-                .map(|(_, p)| (*p).to_owned())
-        });
+    let package = package_for_environment(name);
     if let (Some(package), Some(root)) = (package, root)
-        && let Some(edit) = root.with_text(|t| explain::usepackage_edit(t, &package))
+        && let Some(edit) = root.with_text(|t| explain::usepackage_edit(t, package))
     {
         return Some(Plan {
             label: format!("Add \\usepackage{{{package}}}"),
@@ -549,5 +598,16 @@ mod tests {
         assert_eq!(sibling_name("figs/plot.png", "plot2.png"), "figs/plot2.png");
         assert_eq!(sibling_name("./a/b/plot", "plots.pdf"), "./a/b/plots.pdf");
         assert_eq!(sibling_name("../figs/plot", "plot.pdf"), "../figs/plot.pdf");
+    }
+
+    #[test]
+    fn cached_package_lookups_cover_preferred_and_fallback_tables() {
+        assert_eq!(package_for_command("mathbb"), Some("amssymb"));
+        assert_eq!(package_for_command("SI"), Some("siunitx"));
+        assert_eq!(package_for_command("bm"), Some("bm"));
+        assert_eq!(package_for_environment("tikzcd"), Some("tikz-cd"));
+        assert_eq!(package_for_environment("proof"), Some("amsthm"));
+        assert_eq!(package_for_environment("wrapfigure"), Some("wrapfig"));
+        assert_eq!(package_for_command("definitelyNotACommandXyz"), None);
     }
 }

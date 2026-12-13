@@ -13,7 +13,7 @@
 //! **Tags.** The token kinds have one `TextTag` each in the buffer's tag table, named by
 //! [`tag_name`], except [`TokenKind::Text`], [`TokenKind::Brace`] and [`TokenKind::Bracket`]
 //! (which look like plain text) and math content and delimiters (below). A tag's look comes from
-//! the buffer's style scheme ([`style_ids`]: the first of a few `def:*` styles the scheme
+//! the buffer's style scheme (the first of a few `def:*` styles the scheme
 //! defines, mirroring GtkSourceView's `def.lang` fallbacks), so light, dark and user schemes all
 //! work, and it is restyled whenever the scheme changes. **Math** has its own style: one tag,
 //! [`MATH_TAG`], covers each run of math (delimiters, content, math commands and the `&` between
@@ -228,13 +228,8 @@ pub fn tag_name(kind: TokenKind) -> Option<&'static str> {
     spec(kind).tag
 }
 
-/// The style-scheme styles `kind` is shown with, in order of preference (the first one the
-/// scheme defines is used).
-pub fn style_ids(kind: TokenKind) -> &'static [&'static str] {
-    spec(kind).styles
-}
-
-/// The style `kind` gets from `scheme` (see [`style_ids`]).
+/// The style `kind` gets from `scheme` (the first of `kind`'s fallback style IDs that `scheme`
+/// defines).
 pub fn scheme_style(
     scheme: Option<&sourceview5::StyleScheme>,
     kind: TokenKind,

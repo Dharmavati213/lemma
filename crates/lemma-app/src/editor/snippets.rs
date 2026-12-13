@@ -707,11 +707,6 @@ impl Driver {
         self.pushed.borrow_mut().clear();
     }
 
-    /// True while the input method shows preedit text.
-    pub fn preedit_active(&self) -> bool {
-        self.preedit.get()
-    }
-
     /// The autosnippet that typing `c` at the cursor would expand: the line up to the cursor
     /// plus `c` and the scanner context right after `c` go to [`SnippetSet::auto_match`].
     /// `None` when there is a selection, the view is not editable or in overwrite mode, an IM

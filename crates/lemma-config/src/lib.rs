@@ -215,7 +215,36 @@ impl Default for EditorCfg {
     }
 }
 
-/// `[build]`: latexmk.
+/// `[build] compiler`: which compiler driver builds pdfLaTeX documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildCompiler {
+    /// Use rsT (`rstex`) for pdfLaTeX when it is installed, otherwise fall back to `latexmk`.
+    /// LuaLaTeX, XeLaTeX and projects with a `latexmkrc` always use `latexmk`.
+    #[default]
+    Auto,
+    /// Use rsT (`rstex`) for pdfLaTeX documents (failing if it is not installed).
+    /// LuaLaTeX, XeLaTeX and projects with a `latexmkrc` still use `latexmk`.
+    Rstex,
+    /// Always use `latexmk`.
+    Latexmk,
+}
+
+impl BuildCompiler {
+    /// Every value, in the order Preferences lists them.
+    pub const ALL: [BuildCompiler; 3] = [Self::Auto, Self::Rstex, Self::Latexmk];
+
+    /// The value in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rstex => "rstex",
+            Self::Latexmk => "latexmk",
+        }
+    }
+}
+
+/// `[build]`: rsT (`rstex`) and latexmk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BuildCfg {
@@ -228,11 +257,16 @@ pub struct BuildCfg {
     /// After a build that wrote a PDF, copy it out of `outdir` next to the root document, so
     /// the `main.pdf` beside `main.tex` is always the newest.
     pub copy_pdf: bool,
-    /// Precompile the root's preamble (pdflatex), so that a build loads its packages once
-    /// instead of on every save, until the preamble changes.
+    /// Precompile the root's preamble (pdflatex under latexmk), so that a build loads its
+    /// packages once instead of on every save, until the preamble changes. Unused under rsT,
+    /// which checkpoints preambles natively.
     pub fast_preamble: bool,
     /// Builds running longer than this are killed.
     pub timeout_s: u64,
+    /// Which compiler driver to use for pdfLaTeX documents (`auto`, `rstex`, `latexmk`).
+    pub compiler: BuildCompiler,
+    /// The rsT (`rstex`) executable (looked up in `PATH` or beside Lemma when relative).
+    pub rstex: PathBuf,
     /// The latexmk executable (looked up in `PATH` when relative).
     pub latexmk: PathBuf,
 }
@@ -246,6 +280,8 @@ impl Default for BuildCfg {
             copy_pdf: true,
             fast_preamble: true,
             timeout_s: 180,
+            compiler: BuildCompiler::Auto,
+            rstex: "rstex".into(),
             latexmk: "latexmk".into(),
         }
     }

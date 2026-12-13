@@ -30,8 +30,8 @@ use crate::saver::SaveError;
 use crate::window::WindowState;
 use adw::prelude::*;
 use lemma_build::{
-    Build, BuildOutcome, BuildQueue, BuildRequest, BuildStatus, Canceller, Engine, PdfStamp,
-    RootGuess, RootSource, copy_pdf_beside_root, detect_engine, detect_root,
+    Build, BuildOutcome, BuildQueue, BuildRequest, BuildStatus, Canceller, Compiler, Engine,
+    PdfStamp, RootGuess, RootSource, copy_pdf_beside_root, detect_engine, detect_root,
     preamble::{self, Preamble},
 };
 use lemma_syntax::{FileIndex, IncludeKind, ProjectIndex, index_file};
@@ -66,6 +66,10 @@ const ACCELS: &[(&str, &[&str])] = &[("win.stop-build", &["<Shift>F5"])];
 /// MiKTeX's latexmk also needs a Perl that MiKTeX does not bring; TeX Live's has its own.
 pub const LATEXMK_MISSING: &str = "latexmk was not found: install TeX Live, MacTeX or MiKTeX \
                                    (with Perl on Windows), or set [build] latexmk in config.toml";
+
+/// What a build says when `[build] compiler = "rstex"` is set and `rstex` is not installed.
+pub const RSTEX_MISSING: &str = "rstex was not found: put rstex on PATH, set [build] rstex in \
+                                 config.toml, or switch [build] compiler to \"auto\" or \"latexmk\"";
 
 const CSS: &str = ".lemma-build-indicator { padding: 2px 6px; }";
 
@@ -404,12 +408,19 @@ impl Inner {
         }
         self.remembered_root.replace(Some(root.clone()));
         let cfg = &state.config.build;
+        let compiler = match cfg.compiler {
+            lemma_config::BuildCompiler::Auto => Compiler::Auto,
+            lemma_config::BuildCompiler::Rstex => Compiler::Rstex,
+            lemma_config::BuildCompiler::Latexmk => Compiler::Latexmk,
+        };
         let request = BuildRequest {
             root,
             engine: detection.engine,
             outdir: cfg.outdir.clone(),
             mirror_dirs: detection.mirror_dirs,
             timeout: Duration::from_secs(cfg.timeout_s),
+            compiler,
+            rstex: cfg.rstex.clone(),
             latexmk: cfg.latexmk.clone(),
         };
         Ok((request, journal))
@@ -577,9 +588,14 @@ impl Inner {
         clean: bool,
     ) {
         tracing::info!(
-            "building {} ({:?}, {reason:?}{})",
+            "building {} ({:?}, {}, {reason:?}{})",
             request.root.display(),
             request.engine,
+            if request.uses_rstex() {
+                "rstex"
+            } else {
+                "latexmk"
+            },
             if clean { ", cleaned first" } else { "" }
         );
         let stop = SharedStop::default();
@@ -700,7 +716,7 @@ impl Inner {
             outcome.elapsed
         );
         // The PDF first: the PDF thread opens it while the Problems page fills its rows.
-        if has_output(&outcome)
+        if outcome.has_output()
             && let (Some(pdf), Some(controller)) = (&outcome.pdf, state.pdf.get())
         {
             controller.open_if_changed(pdf, outcome.pdf_stamp);
@@ -903,9 +919,9 @@ impl Inner {
         let text = status_text(outcome, errors, warnings);
         state.status.build.set_text(&text);
         let detail = diagnostics_panel::summary(errors, warnings, bad_boxes);
-        let missing = latexmk_missing(outcome);
-        let tooltip = if missing {
-            LATEXMK_MISSING.to_owned()
+        let missing_msg = compiler_missing_message(outcome);
+        let tooltip = if let Some(msg) = missing_msg {
+            msg.to_owned()
         } else if detail.is_empty() || !text.starts_with("Built") {
             text.clone()
         } else {
@@ -938,18 +954,16 @@ impl Inner {
         i.warning_icon.set_visible(show_warnings);
         i.warnings.set_visible(show_warnings);
 
-        // Without latexmk every save would toast the same advice: F5 shows it each time, the
-        // automatic builds once (until a latexmk starts again, see `started`). Otherwise the
-        // status bar says it, and a toast still showing it stays; another build's (a latexmk
-        // that could not be executed) is replaced by none, as by any build.
-        if missing {
+        // Without the configured compiler every save would toast the same advice: F5 shows it
+        // each time, the automatic builds once (until a build starts again, see `started`).
+        if let Some(msg) = missing_msg {
             let told = self.latexmk_missing_told.replace(true);
             if told && reason != Reason::Manual {
                 let stale = self
                     .toast
                     .borrow()
                     .as_ref()
-                    .is_some_and(|t| t.title().as_deref() != Some(LATEXMK_MISSING));
+                    .is_some_and(|t| t.title().as_deref() != Some(msg));
                 if stale {
                     self.replace_toast(state, None);
                 }
@@ -973,7 +987,9 @@ impl Inner {
                 ),
                 false,
             )),
-            BuildStatus::SpawnFailed(error) if missing => Some((error.clone(), false)),
+            BuildStatus::SpawnFailed(error) if missing_msg.is_some() => {
+                Some((error.clone(), false))
+            }
             BuildStatus::SpawnFailed(error) => Some((format!("Could not build: {error}"), false)),
             BuildStatus::Success | BuildStatus::Cancelled => None,
         };
@@ -996,16 +1012,14 @@ impl Inner {
     }
 }
 
-/// Whether `outcome` is a build that wrote a PDF to show: a success, or TeX errors with output
-/// (latexmk's exit code 12).
-fn has_output(outcome: &BuildOutcome) -> bool {
-    outcome.status == BuildStatus::Success
-        || (outcome.status == BuildStatus::Errors && outcome.exit_code == Some(12))
-}
-
-/// Whether `outcome` is a build whose latexmk is not installed ([`LATEXMK_MISSING`]).
-fn latexmk_missing(outcome: &BuildOutcome) -> bool {
-    matches!(&outcome.status, BuildStatus::SpawnFailed(error) if error == LATEXMK_MISSING)
+/// The friendly missing-compiler advice when `outcome` failed because `latexmk` or `rstex` is
+/// not installed.
+fn compiler_missing_message(outcome: &BuildOutcome) -> Option<&'static str> {
+    match &outcome.status {
+        BuildStatus::SpawnFailed(error) if error == LATEXMK_MISSING => Some(LATEXMK_MISSING),
+        BuildStatus::SpawnFailed(error) if error == RSTEX_MISSING => Some(RSTEX_MISSING),
+        _ => None,
+    }
 }
 
 /// The status-bar text after a build.
@@ -1027,8 +1041,11 @@ pub fn status_text(outcome: &BuildOutcome, errors: usize, warnings: usize) -> St
         }
         BuildStatus::Cancelled => "Build stopped".to_owned(),
         BuildStatus::TimedOut => "Build timed out".to_owned(),
-        BuildStatus::SpawnFailed(_) if latexmk_missing(outcome) => {
+        BuildStatus::SpawnFailed(error) if error == LATEXMK_MISSING => {
             "Not built: latexmk not found".to_owned()
+        }
+        BuildStatus::SpawnFailed(error) if error == RSTEX_MISSING => {
+            "Not built: rstex not found".to_owned()
         }
         BuildStatus::SpawnFailed(_) => "Build could not start".to_owned(),
     }
@@ -1089,12 +1106,13 @@ fn run_build(
         // The receiver only goes away with the window; the build is still waited for.
         let _ = tx.send_blocking(BuildMsg::Started);
     };
+    let uses_rstex = request.uses_rstex();
     let run = |build: io::Result<Build>| match build {
         Ok(build) => {
             started(build.canceller());
             build.wait()
         }
-        Err(e) => spawn_failed(&e),
+        Err(e) => spawn_failed(uses_rstex, &e),
     };
     let mut dump = false;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1104,10 +1122,10 @@ fn run_build(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                     return BuildOutcome::cancelled();
                 }
-                Err(e) => return spawn_failed(&e),
+                Err(e) => return spawn_failed(uses_rstex, &e),
             }
         }
-        let preamble = if options.fast_preamble {
+        let preamble = if options.fast_preamble && !uses_rstex {
             preamble::preamble_for(request)
         } else {
             Preamble::Unsupported
@@ -1136,7 +1154,7 @@ fn run_build(
         &request.outdir,
     );
     let copy_error = match &outcome.pdf {
-        Some(pdf) if options.copy_pdf && has_output(&outcome) => {
+        Some(pdf) if options.copy_pdf && outcome.has_output() => {
             copy_pdf_beside_root(pdf, &request.root).err().map(|e| {
                 tracing::warn!("cannot copy {} next to the root: {e}", pdf.display());
                 format!(
@@ -1154,12 +1172,19 @@ fn run_build(
         copy_error,
     })));
     if dump && built && !lock(stop).stopped {
-        let started = Instant::now();
-        match preamble::dump_preamble(request) {
+        let started_at = Instant::now();
+        let on_dump_start = |canceller: Canceller| {
+            let mut slot = lock(stop);
+            if slot.stopped {
+                canceller.cancel();
+            }
+            slot.canceller = Some(canceller);
+        };
+        match preamble::dump_preamble_with(request, on_dump_start) {
             Ok(true) => tracing::info!(
                 "precompiled the preamble of {} in {:.1?}",
                 request.root.display(),
-                started.elapsed()
+                started_at.elapsed()
             ),
             Ok(false) => {}
             Err(e) => tracing::warn!("cannot precompile the preamble: {e}"),
@@ -1176,12 +1201,17 @@ struct ThreadOptions {
     fast_preamble: bool,
 }
 
-/// The outcome of a build whose latexmk did not start. A program that does not exist (latexmk,
-/// or the interpreter of its `#!` line) gets [`LATEXMK_MISSING`] instead of the system's "No
-/// such file or directory", which says neither what is missing nor how to get it.
-fn spawn_failed(error: &io::Error) -> BuildOutcome {
+/// The outcome of a build whose compiler did not start. A program that does not exist (`rstex`,
+/// `latexmk`, or the interpreter of its `#!` line) gets [`RSTEX_MISSING`] or [`LATEXMK_MISSING`]
+/// instead of the system's "No such file or directory".
+fn spawn_failed(uses_rstex: bool, error: &io::Error) -> BuildOutcome {
     if error.kind() == io::ErrorKind::NotFound {
-        BuildOutcome::spawn_failed(&io::Error::new(error.kind(), LATEXMK_MISSING))
+        let msg = if uses_rstex {
+            RSTEX_MISSING
+        } else {
+            LATEXMK_MISSING
+        };
+        BuildOutcome::spawn_failed(&io::Error::new(error.kind(), msg))
     } else {
         BuildOutcome::spawn_failed(error)
     }
@@ -1726,24 +1756,49 @@ mod tests {
     /// keep the system's message.
     #[test]
     fn a_missing_latexmk_is_explained() {
-        let missing = spawn_failed(&io::Error::new(
-            io::ErrorKind::NotFound,
-            "cannot run latexmk: No such file or directory (os error 2)",
-        ));
+        let missing = spawn_failed(
+            false,
+            &io::Error::new(
+                io::ErrorKind::NotFound,
+                "cannot run latexmk: No such file or directory (os error 2)",
+            ),
+        );
         assert_eq!(
             missing.status,
             BuildStatus::SpawnFailed(LATEXMK_MISSING.to_owned())
         );
-        assert!(latexmk_missing(&missing));
+        assert_eq!(compiler_missing_message(&missing), Some(LATEXMK_MISSING));
         assert_eq!(status_text(&missing, 0, 0), "Not built: latexmk not found");
         for kind in ["TeX Live", "MacTeX", "MiKTeX", "Perl", "[build] latexmk"] {
             assert!(LATEXMK_MISSING.contains(kind), "{kind}");
         }
-        let denied = spawn_failed(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot run latexmk: Permission denied (os error 13)",
-        ));
-        assert!(!latexmk_missing(&denied));
+        let missing_rstex = spawn_failed(
+            true,
+            &io::Error::new(
+                io::ErrorKind::NotFound,
+                "cannot run rstex: No such file or directory (os error 2)",
+            ),
+        );
+        assert_eq!(
+            missing_rstex.status,
+            BuildStatus::SpawnFailed(RSTEX_MISSING.to_owned())
+        );
+        assert_eq!(
+            compiler_missing_message(&missing_rstex),
+            Some(RSTEX_MISSING)
+        );
+        assert_eq!(
+            status_text(&missing_rstex, 0, 0),
+            "Not built: rstex not found"
+        );
+        let denied = spawn_failed(
+            false,
+            &io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot run latexmk: Permission denied (os error 13)",
+            ),
+        );
+        assert_eq!(compiler_missing_message(&denied), None);
         assert_eq!(
             denied.status,
             BuildStatus::SpawnFailed(

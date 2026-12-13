@@ -14,8 +14,6 @@ mod labels_common {
     //! a built `.aux`, plus planted errors (an undefined reference and citation, an unused label
     //! and entry).
 
-    #![allow(dead_code)]
-
     use crate::common;
     use adw::prelude::*;
     use lemma_app::editor::{Editor, completion};

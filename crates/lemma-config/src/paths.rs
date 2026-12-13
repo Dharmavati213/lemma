@@ -115,11 +115,6 @@ impl Paths {
         self.state_dir.join("history")
     }
 
-    /// `state_dir/projects.toml` (remembered root documents).
-    pub fn projects_file(&self) -> PathBuf {
-        self.state_dir.join("projects.toml")
-    }
-
     /// `state_dir/recent_projects.json` (recently opened project folders).
     pub fn recent_projects_file(&self) -> PathBuf {
         self.state_dir.join("recent_projects.json")
@@ -199,10 +194,6 @@ mod tests {
         assert_eq!(
             p.snippets_file(),
             PathBuf::from("/home/u/.config/lemma/snippets.toml")
-        );
-        assert_eq!(
-            p.projects_file(),
-            PathBuf::from("/home/u/.local/state/lemma/projects.toml")
         );
         assert_eq!(
             p.review_dir(),

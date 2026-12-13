@@ -94,7 +94,6 @@ pub(crate) const fn c(
 }
 
 /// Builds a [`GenEnv`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) const fn e(
     package: &'static str,
     name: &'static str,

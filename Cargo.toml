@@ -50,7 +50,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 windows-sys = "0.61.2"
 # build / tools / tests
 pkg-config = "0.3.34"
-# compiles the bundled SyncTeX parser (lemma-synctex, macOS); already in the tree through ring
+# compiles the bundled SyncTeX parser (lemma-synctex, macOS and Windows); already in the tree through ring
 cc         = "1.7.0"
 proptest   = "1.11.0"
 insta      = "1.49.0"
@@ -66,7 +66,6 @@ lemma-synctex  = { path = "crates/lemma-synctex" }
 lemma-pdf      = { path = "crates/lemma-pdf" }
 lemma-agent    = { path = "crates/lemma-agent" }
 lemma-config   = { path = "crates/lemma-config" }
-# M3 (stubs created by WP3.0; WP3.3 and WP3.6 own them)
 lemma-preview  = { path = "crates/lemma-preview" }
 lemma-search   = { path = "crates/lemma-search" }
 

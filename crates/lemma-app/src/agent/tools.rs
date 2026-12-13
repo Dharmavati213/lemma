@@ -79,37 +79,6 @@ const WALK_MAX_DIRS: usize = 1_000;
 /// Lines quoted around the cursor in the prompt's editor resource when nothing is selected.
 const CURSOR_CONTEXT_LINES: u32 = 5;
 
-/// Files TeX and its helpers write next to the sources; `list_files` leaves them out.
-const GENERATED_SUFFIXES: &[&str] = &[
-    ".aux",
-    ".log",
-    ".fls",
-    ".fdb_latexmk",
-    ".synctex.gz",
-    ".synctex",
-    ".synctex(busy)",
-    ".out",
-    ".toc",
-    ".lof",
-    ".lot",
-    ".bbl",
-    ".blg",
-    ".bcf",
-    ".run.xml",
-    ".xdv",
-    ".nav",
-    ".snm",
-    ".vrb",
-    ".idx",
-    ".ind",
-    ".ilg",
-    ".glo",
-    ".gls",
-    ".glg",
-    ".ist",
-    ".thm",
-];
-
 /// Performs `call` and sends its reply (see the module docs).
 pub async fn handle(state: Rc<WindowState>, call: ToolCall) {
     let ToolCall { call, req, reply } = call;
@@ -733,7 +702,10 @@ fn list_reply(
     let mut others = String::new();
     for path in walk.files {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        if name.is_some_and(|n| GENERATED_SUFFIXES.iter().any(|s| n.ends_with(s))) {
+        if name
+            .as_deref()
+            .is_some_and(lemma_core::path::is_tex_artifact_name)
+        {
             continue;
         }
         if !listed.insert(path.clone()) {
@@ -935,7 +907,7 @@ async fn compile(state: &Rc<WindowState>) -> Result<String, String> {
             "The build was stopped after {} s (build.timeout_s)",
             state.config.build.timeout_s
         )),
-        BuildStatus::SpawnFailed(message) => Err(format!("latexmk could not run: {message}")),
+        BuildStatus::SpawnFailed(message) => Err(format!("The compiler could not run: {message}")),
     }
 }
 
@@ -1024,7 +996,7 @@ fn build_report(state: &WindowState, build: &BuildController, outcome: &BuildOut
             );
         }
     } else if outcome.status == BuildStatus::Errors {
-        out.push_str("latexmk reported a failure without a TeX error; see get_diagnostics.\n");
+        out.push_str("The compiler reported a failure without a TeX error; see get_diagnostics.\n");
     }
     if warnings + bad_boxes > 0 || errors.len() > COMPILE_MAX_ERRORS {
         out.push_str("Call get_diagnostics for every problem with its context.\n");

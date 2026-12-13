@@ -53,6 +53,9 @@ impl Image {
     }
 }
 
+/// Largest pixel dimension passed to Cairo (well below Cairo's 32767-pixel surface limit).
+const MAX_DIM: f64 = 16_384.0;
+
 /// Renders page 1 of `pdf` at `px_per_pt` and crops it to its ink plus `margin_pt` on each side.
 /// `Err` for a PDF poppler cannot read, or a page without ink.
 pub fn rasterize(pdf: Vec<u8>, px_per_pt: f64, margin_pt: f64) -> Result<Image, String> {
@@ -61,6 +64,10 @@ pub fn rasterize(pdf: Vec<u8>, px_per_pt: f64, margin_pt: f64) -> Result<Image, 
     let page = doc.page(0).ok_or("the preview has no page")?;
     let (w_pt, h_pt) = page.size();
     let mut scale = px_per_pt.clamp(0.1, 16.0);
+    let longest = w_pt.max(h_pt);
+    if longest * scale > MAX_DIM {
+        scale = MAX_DIM / longest;
+    }
     if w_pt * h_pt * scale * scale > MAX_PIXELS {
         scale = (MAX_PIXELS / (w_pt * h_pt)).sqrt();
     }
@@ -155,6 +162,9 @@ fn coloured_pixels(
             // Unpremultiplied spread > CHROMA.
             if spread * 255 > CHROMA * a {
                 n += 1;
+                if n >= MIN_COLOURED {
+                    return n;
+                }
             }
         }
     }

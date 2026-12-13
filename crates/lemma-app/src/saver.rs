@@ -205,7 +205,6 @@ fn convert(bytes: &[u8], to: &str, from: &str) -> Result<String, String> {
 
 /// `fnv1a64` of `text` encoded in `charset` (`None` for UTF-8), as the saver writes it.
 /// Returns `None` when `charset` cannot represent `text`.
-#[allow(dead_code)] // Shared by review_ui and agent::watcher.
 pub(crate) fn encoded_hash(text: &str, charset: Option<&str>) -> Option<u64> {
     match charset {
         None => Some(fnv1a64(&[text.as_bytes()])),

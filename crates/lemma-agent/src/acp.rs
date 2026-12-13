@@ -2542,8 +2542,9 @@ struct AgentProcess {
 
 #[derive(Default)]
 struct ProcState {
-    /// `Some(code)` once the leader exited (`code` is `None` when a signal killed it).
-    exited: Option<Option<i32>>,
+    exited: bool,
+    /// The leader's exit code once known (`None` when a signal killed it).
+    exit_code: Option<i32>,
     reap_allowed: bool,
     reaped: bool,
 }
@@ -2581,13 +2582,17 @@ impl AgentProcess {
             let flag = exited_flag.clone();
             named("lemma-agent-wait", move || {
                 #[cfg(unix)]
-                let code = wait_exited(pid);
+                lemma_core::process::wait_pid_no_reap(pid as u32);
                 #[cfg(windows)]
                 let code = child.wait().ok().and_then(|status| status.code());
                 flag.store(true, Ordering::SeqCst);
                 {
                     let mut st = lock(&shared.0);
-                    st.exited = Some(code);
+                    st.exited = true;
+                    #[cfg(windows)]
+                    {
+                        st.exit_code = code;
+                    }
                     shared.1.notify_all();
                 }
                 let _ = exit_tx.try_send(ProcSignal::Exited);
@@ -2606,7 +2611,9 @@ impl AgentProcess {
                     st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 #[cfg(unix)]
-                reap(pid);
+                {
+                    st.exit_code = reap(pid);
+                }
                 // Closing the process handle lets Windows reuse the pid.
                 #[cfg(windows)]
                 drop(child);
@@ -2629,20 +2636,20 @@ impl AgentProcess {
     }
 
     fn has_exited(&self) -> bool {
-        lock(&self.shared.0).exited.is_some()
+        lock(&self.shared.0).exited
     }
 
     /// Waits up to `timeout` for the leader to exit.
-    fn wait_exit(&self, timeout: Duration) -> Option<Option<i32>> {
+    fn wait_exit(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut st = lock(&self.shared.0);
         loop {
-            if let Some(code) = st.exited {
-                return Some(code);
+            if st.exited {
+                return true;
             }
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return false;
             }
             st = self
                 .shared
@@ -2711,8 +2718,7 @@ impl AgentProcess {
             }
             Instant::now() + TERM_GRACE
         };
-        let code = lock(&self.shared.0).exited.flatten();
-        let reaped = {
+        let (reaped, code) = {
             let mut st = lock(&self.shared.0);
             st.reap_allowed = true;
             self.shared.1.notify_all();
@@ -2721,7 +2727,7 @@ impl AgentProcess {
                 .1
                 .wait_timeout_while(st, KILL_WAIT, |st| !st.reaped)
                 .unwrap_or_else(|e| e.into_inner());
-            st.reaped
+            (st.reaped, st.exit_code)
         };
         if !reaped {
             tracing::warn!(
@@ -2770,43 +2776,18 @@ impl Drop for AgentProcess {
     }
 }
 
-/// Waits for `pid` to exit without reaping it; its exit code (`None` for a signal).
+/// Reaps `pid` and returns its exit code (`None` for a signal).
 #[cfg(unix)]
-fn wait_exited(pid: libc::pid_t) -> Option<i32> {
-    loop {
-        // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill in.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: waitid writes only into `info`.
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if r == 0 {
-            return if info.si_code == libc::CLD_EXITED {
-                // SAFETY: si_status is valid for SIGCHLD information.
-                Some(unsafe { info.si_status() })
-            } else {
-                None
-            };
-        }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return None;
-        }
-    }
-}
-
-#[cfg(unix)]
-fn reap(pid: libc::pid_t) {
+fn reap(pid: libc::pid_t) -> Option<i32> {
     loop {
         let mut status = 0;
         // SAFETY: waitpid writes only into `status`.
         let r = unsafe { libc::waitpid(pid, &raw mut status, 0) };
-        if r >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
+        if r >= 0 {
+            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
         }
     }
 }

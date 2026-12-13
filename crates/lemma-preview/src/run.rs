@@ -7,7 +7,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 #[cfg(windows)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +61,7 @@ pub(crate) fn stop_all() {
     state.stopped = true;
     #[cfg(unix)]
     for &pid in &state.pgids {
-        kill_group(pid);
+        lemma_core::process::kill_process_group(pid);
     }
     #[cfg(windows)]
     for job in &state.jobs {
@@ -86,15 +86,13 @@ pub(crate) fn run(
     texinputs: &OsStr,
     timeout: Duration,
 ) -> Result<ExitStatus, RunError> {
-    let mut command = Command::new(program);
+    let mut command = lemma_core::process::command(program);
     command
         .args(args)
         .current_dir(cwd)
         .env("TEXINPUTS", texinputs)
         // Unwrapped log lines, as for builds (the log parser expects them).
-        .env("max_print_line", "10000")
-        .env("error_line", "254")
-        .env("half_error_line", "238")
+        .envs(lemma_build::LOG_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -156,7 +154,7 @@ pub(crate) fn run(
                     {
                         let state = running();
                         if state.pgids.contains(&pid) {
-                            kill_group(pid);
+                            lemma_core::process::kill_process_group(pid);
                         }
                     }
                     #[cfg(windows)]
@@ -168,7 +166,7 @@ pub(crate) fn run(
             {
                 let mut state = running();
                 if state.pgids.contains(&pid) {
-                    kill_group(pid);
+                    lemma_core::process::kill_process_group(pid);
                 }
                 state.pgids.retain(|&p| p != pid);
             }
@@ -185,7 +183,7 @@ pub(crate) fn run(
         let wait_res = {
             // Block until the child exits without reaping, so `pid` cannot be reused while it is
             // still registered in `RUNNING`.
-            wait_pid_no_reap(pid);
+            lemma_core::process::wait_pid_no_reap(pid);
             running().pgids.retain(|&p| p != pid);
             let (lock, cvar) = &watch;
             let mut st = lock
@@ -225,41 +223,6 @@ pub(crate) fn run(
         return Err(RunError::Timeout);
     }
     wait_res.map_err(RunError::Spawn)
-}
-
-/// SIGKILL to the process group `pid` leads (TeX starts no children here, but a package may).
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    if let Ok(pgid) = libc::pid_t::try_from(pid)
-        && pgid > 1
-    {
-        // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-}
-
-/// Blocks until `pid` exits without reaping it, leaving the zombie to reserve its PID/PGID until
-/// it is unregistered from [`RUNNING`].
-#[cfg(unix)]
-fn wait_pid_no_reap(pid: u32) {
-    let id = pid as libc::id_t;
-    // SAFETY: zeroed siginfo_t is valid for waitid to fill in; WNOWAIT leaves the child unreaped.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        while libc::waitid(
-            libc::P_PID,
-            id,
-            &raw mut info,
-            libc::WEXITED | libc::WNOWAIT,
-        ) == -1
-        {
-            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-        }
-    }
 }
 
 /// The TeX search path for a run whose own files are in the working directory and whose

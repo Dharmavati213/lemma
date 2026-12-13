@@ -372,49 +372,24 @@ fn tex_cwd(inputs: &[Input], pdf_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Generated LaTeX auxiliary file extensions that inverse search should skip rather than opening
-/// in the editor.
-const GENERATED_EXTS: &[&str] = &[
-    "aux",
-    "toc",
-    "lof",
-    "lot",
-    "bbl",
-    "blg",
-    "bcf",
-    "idx",
-    "ind",
-    "ilg",
-    "glo",
-    "gls",
-    "glg",
-    "acn",
-    "acr",
-    "alg",
-    "out",
-    "nav",
-    "snm",
-    "vrb",
-    "tdo",
-    "brf",
-    "loa",
-    "lol",
-    "fls",
-    "fdb_latexmk",
-    "log",
-    "xdv",
-    "dvi",
-    "pdf",
-    "synctex",
-    "gz",
-    "xml",
-];
+/// Additional output extensions skipped by inverse search beyond
+/// [`lemma_core::path::is_tex_artifact_name`].
+const EXTRA_GENERATED_EXTS: &[&str] = &["pdf", "gz", "xml"];
 
 /// True when `path` is a generated LaTeX build artifact or lives inside a TeX distribution tree
 /// (`texmf-dist`, `texlive`, `miktex`).
 fn is_generated_or_system(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(lemma_core::path::is_tex_artifact_name)
+    {
+        return true;
+    }
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
-        && GENERATED_EXTS.iter().any(|g| ext.eq_ignore_ascii_case(g))
+        && EXTRA_GENERATED_EXTS
+            .iter()
+            .any(|g| ext.eq_ignore_ascii_case(g))
     {
         return true;
     }

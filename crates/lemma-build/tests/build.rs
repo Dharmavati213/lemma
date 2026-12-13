@@ -2,7 +2,7 @@
 //! prints `SKIP` and passes when latexmk is not installed.
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
-use lemma_build::{Build, BuildOutcome, BuildRequest, BuildStatus, Engine, PdfStamp};
+use lemma_build::{Build, BuildOutcome, BuildRequest, BuildStatus, Compiler, Engine, PdfStamp};
 use lemma_core::Severity;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,35 @@ fn request(root: PathBuf, timeout: Duration) -> BuildRequest {
         outdir: ".build".into(),
         mirror_dirs: Vec::new(),
         timeout,
+        compiler: Compiler::Latexmk,
+        rstex: PathBuf::from("rstex"),
+        latexmk: PathBuf::from("latexmk"),
+    }
+}
+
+fn find_rstex() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RSTEX") {
+        let p = PathBuf::from(p);
+        if let Some(found) = lemma_build::resolve_rstex(&p) {
+            return Some(found);
+        }
+    }
+    let found = lemma_build::resolve_rstex(Path::new("rstex"));
+    if found.is_none() {
+        eprintln!("SKIP: rstex not found");
+    }
+    found
+}
+
+fn rstex_request(root: PathBuf, rstex: PathBuf, timeout: Duration) -> BuildRequest {
+    BuildRequest {
+        root,
+        engine: Engine::PdfLatex,
+        outdir: ".build".into(),
+        mirror_dirs: Vec::new(),
+        timeout,
+        compiler: Compiler::Rstex,
+        rstex,
         latexmk: PathBuf::from("latexmk"),
     }
 }
@@ -974,4 +1003,223 @@ fn regress_bib_file_finds_the_document_that_uses_it() {
             "{file} is the bibliography of {root}: {guess:?}"
         );
     }
+}
+
+// ============================================================================= rsT (rstex)
+
+#[test]
+fn rstex_proj_builds_with_biber_tikzcd_and_synctex() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/proj");
+    let files: Vec<(&str, String)> = ["main.tex", "refs.bib", "chapters/yoneda.tex"]
+        .iter()
+        .map(|f| (*f, fs::read_to_string(fixture.join(f)).expect("fixture")))
+        .collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (*f, t.as_str())).collect();
+    let dir = project(&files);
+    let root = lemma_core::canonicalize(dir.path())
+        .expect("canonical")
+        .join("main.tex");
+    let mut req = rstex_request(root.clone(), rstex, Duration::from_secs(180));
+    req.mirror_dirs = vec![PathBuf::from("chapters")];
+    let outcome = build(&req);
+
+    assert_eq!(outcome.status, BuildStatus::Success, "{:?}", outcome.report);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(outcome.has_output());
+    let out = root.with_file_name(".build");
+    assert_eq!(outcome.pdf.as_deref(), Some(out.join("main.pdf").as_path()));
+    assert_eq!(
+        outcome.synctex.as_deref(),
+        Some(out.join("main.synctex.gz").as_path())
+    );
+    assert_eq!(outcome.report.output, Some((out.join("main.pdf"), 5)));
+    assert!(errors(&outcome).is_empty(), "{:?}", errors(&outcome));
+    assert!(out.join("main.rstex.log").is_file());
+    assert!(!out.join("main.rstex.stderr").exists());
+}
+
+#[test]
+fn rstex_runs_bibtex_and_makeindex_and_handles_clean() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let main = "\\documentclass{article}\n\\usepackage{makeidx}\n\\makeindex\n\\begin{document}\n\
+                See \\cite{k}\\index{alpha}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\
+                \\printindex\n\\end{document}\n";
+    let bib = "@article{k, author = {A. B}, title = {T}, journal = {J}, year = {2020}}\n";
+    let dir = project(&[("main.tex", main), ("refs.bib", bib)]);
+    let req = rstex_request(dir.path().join("main.tex"), rstex, Duration::from_secs(120));
+
+    let first = build(&req);
+    assert_eq!(first.status, BuildStatus::Success, "{:?}", errors(&first));
+    assert!(dir.path().join(".build/main.bbl").is_file());
+    assert!(dir.path().join(".build/main.ind").is_file());
+    assert!(dir.path().join(".build/main.pdf").is_file());
+    assert!(dir.path().join(".build/main.synctex.gz").is_file());
+
+    // Clean removes generated auxiliary and rstex state files, keeping PDF, SyncTeX, and sources.
+    Build::clean(&req, |_| {}).expect("clean");
+    for gone in [
+        "main.aux",
+        "main.bbl",
+        "main.ind",
+        "main.rstex-state",
+        "main.rstex-tools",
+    ] {
+        assert!(
+            !dir.path().join(".build").join(gone).exists(),
+            "still exists: {gone}"
+        );
+    }
+    for kept in ["main.pdf", "main.synctex.gz"] {
+        assert!(
+            dir.path().join(".build").join(kept).is_file(),
+            "missing: {kept}"
+        );
+    }
+    assert!(dir.path().join("main.tex").is_file());
+    assert!(dir.path().join("refs.bib").is_file());
+
+    // Subsequent build succeeds from scratch.
+    let second = build(&req);
+    assert_eq!(second.status, BuildStatus::Success, "{:?}", errors(&second));
+}
+
+#[test]
+fn rstex_clean_preserves_source_bbl_in_root_dir() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let main = "\\documentclass{article}\n\\begin{document}\nSee \\cite{k}.\n\
+                \\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
+    let source_bbl = "\\begin{thebibliography}{1}\n\\bibitem{k} A. B. T. 2020.\n\
+                      \\end{thebibliography}\n";
+    let dir = project(&[("main.tex", main), ("main.bbl", source_bbl)]);
+    let mut req = rstex_request(dir.path().join("main.tex"), rstex, Duration::from_secs(120));
+    req.outdir = ".".into();
+    assert_eq!(build(&req).status, BuildStatus::Success);
+    Build::clean(&req, |_| {}).expect("clean");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.bbl"))
+            .as_deref()
+            .ok(),
+        Some(source_bbl)
+    );
+    assert!(dir.path().join("main.pdf").is_file());
+    assert!(!dir.path().join("main.aux").exists());
+}
+
+#[test]
+fn rstex_errors_are_parsed_and_pdf_has_output() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let dir = project(&[(
+        "main.tex",
+        "\\documentclass{article}\n\\begin{document}\nThis is \\undefinedmacro here.\n\\end{document}\n",
+    )]);
+    let outcome = build(&rstex_request(
+        dir.path().join("main.tex"),
+        rstex,
+        Duration::from_secs(120),
+    ));
+    assert_eq!(outcome.status, BuildStatus::Errors);
+    assert_eq!(outcome.exit_code, Some(1));
+    assert!(outcome.pdf.is_some());
+    assert!(
+        outcome.has_output(),
+        "non-fatal rstex error still ships PDF"
+    );
+    let error = outcome
+        .report
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == Severity::Error)
+        .expect("an error");
+    assert!(error.path.ends_with("main.tex"), "{}", error.path.display());
+    assert_eq!(
+        (error.line, error.message.as_str()),
+        (Some(3), "Undefined control sequence.")
+    );
+}
+
+#[test]
+fn rstex_rebuilds_on_edit_and_supports_start_forced() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let doc = |body: &str| {
+        format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n")
+    };
+    let dir = project(&[("main.tex", &doc("First version."))]);
+    let req = rstex_request(dir.path().join("main.tex"), rstex, Duration::from_secs(120));
+    let first = build(&req);
+    assert_eq!(first.status, BuildStatus::Success, "{:?}", errors(&first));
+    let stamp = first.pdf_stamp.expect("stamp");
+
+    // Editing the source produces a new PDF with a new stamp.
+    fs::write(
+        dir.path().join("main.tex"),
+        doc("Second version with more text."),
+    )
+    .unwrap();
+    let second = build(&req);
+    assert_eq!(second.status, BuildStatus::Success, "{:?}", errors(&second));
+    let second_stamp = second.pdf_stamp.expect("stamp");
+    assert_ne!(second_stamp, stamp);
+
+    // `start_forced` sets `RSTEX_NO_SHORTCUT=1` and succeeds.
+    let forced = Build::start_forced(&req).expect("start forced").wait();
+    assert_eq!(forced.status, BuildStatus::Success, "{:?}", errors(&forced));
+    assert!(forced.pdf.is_some());
+
+    // `Compiler::Auto` routes LuaLaTeX and Latexmkrc away from rsT.
+    let mut lua_req = req.clone();
+    lua_req.compiler = Compiler::Auto;
+    lua_req.engine = Engine::LuaLatex;
+    assert!(!lua_req.uses_rstex());
+    let mut rc_req = req.clone();
+    rc_req.compiler = Compiler::Auto;
+    rc_req.engine = Engine::Latexmkrc;
+    assert!(!rc_req.uses_rstex());
+    let mut auto_pdf = req;
+    auto_pdf.compiler = Compiler::Auto;
+    assert!(auto_pdf.uses_rstex());
+}
+
+#[test]
+#[cfg(unix)]
+fn rstex_cancel_and_timeout_stop_cleanly() {
+    let Some(rstex) = find_rstex() else {
+        return;
+    };
+    let dir = project(&[("main.tex", INFINITE_LOOP)]);
+    let req = rstex_request(
+        dir.path().join("main.tex"),
+        rstex.clone(),
+        Duration::from_secs(2),
+    );
+    let build = Build::start(&req).expect("start rstex");
+    let pgid = build.canceller().pgid();
+    let outcome = build.wait();
+    assert_eq!(outcome.status, BuildStatus::TimedOut);
+    assert!(outcome.elapsed >= Duration::from_secs(2) && outcome.elapsed < Duration::from_secs(5));
+    assert!(wait_for(Duration::from_secs(1), || group_gone(pgid)));
+
+    // Cancellation stops promptly too.
+    let req_long = rstex_request(dir.path().join("main.tex"), rstex, Duration::from_secs(60));
+    let build = Build::start(&req_long).expect("start rstex");
+    let canceller = build.canceller();
+    let pgid = canceller.pgid();
+    let waiter = thread::spawn(move || build.wait());
+    thread::sleep(Duration::from_millis(150));
+    let cancelled_at = Instant::now();
+    canceller.cancel();
+    let outcome = waiter.join().expect("wait");
+    assert_eq!(outcome.status, BuildStatus::Cancelled);
+    assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+    assert!(wait_for(Duration::from_secs(1), || group_gone(pgid)));
 }

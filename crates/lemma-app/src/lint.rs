@@ -83,8 +83,6 @@ struct Lint {
     dark_handler: Cell<Option<(adw::StyleManager, glib::SignalHandlerId)>>,
     /// Runs finished since the window opened (tests wait for them).
     runs: Cell<u64>,
-    /// Files whose tab closed while their lint ran: its result is dropped.
-    closed: RefCell<Vec<PathBuf>>,
 }
 
 thread_local! {
@@ -118,7 +116,6 @@ pub fn install(state: &Rc<WindowState>) {
         saved_hook: Cell::new(None),
         dark_handler: Cell::new(None),
         runs: Cell::new(0),
-        closed: RefCell::new(Vec::new()),
     });
     LINTS.with_borrow_mut(|lints| {
         lints.retain(|l| l.state.strong_count() > 0);
@@ -217,7 +214,6 @@ pub fn detach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
         timer.remove();
     }
     lint.queue.borrow_mut().retain(|p| *p != path);
-    lint.closed.borrow_mut().push(path.clone());
     if let Some(build) = state.build.get() {
         build
             .diagnostics()
@@ -378,14 +374,9 @@ impl Lint {
         }
         let path = normalize(path);
         // Only files open in an editor are linted (an agent's save of another file is not).
-        if !state
-            .editors()
-            .iter()
-            .any(|e| normalize(e.document().path()) == path)
-        {
+        if !is_open(&state, &path) {
             return;
         }
-        self.closed.borrow_mut().retain(|p| *p != path);
         if let Some(timer) = self.timers.borrow_mut().remove(&path) {
             timer.remove();
         }
@@ -477,7 +468,7 @@ impl Lint {
         };
         match result {
             Ok(warnings) => {
-                if !self.enabled(&state) || self.closed.borrow().iter().any(|p| p == path) {
+                if !self.enabled(&state) || !is_open(&state, path) {
                     return;
                 }
                 let cfg = state.config.lint.clone();
@@ -538,6 +529,14 @@ impl Lint {
         self.queue.borrow_mut().clear();
         LINTS.with_borrow_mut(|lints| lints.retain(|l| !std::ptr::eq(Rc::as_ptr(l), self)));
     }
+}
+
+/// Whether any open editor tab currently shows the normalized `path`.
+fn is_open(state: &WindowState, path: &Path) -> bool {
+    state
+        .editors()
+        .iter()
+        .any(|e| normalize(e.document().path()) == path)
 }
 
 /// LaTeX sources chktex understands (not `.sty`/`.cls`, which are full of `@` internals, nor

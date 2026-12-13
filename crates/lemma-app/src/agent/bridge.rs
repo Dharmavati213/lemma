@@ -539,12 +539,6 @@ impl Bridge {
         self.turn.get().map(|t| t.id)
     }
 
-    /// True while the running turn's prompt waits for the agent to finish a turn that was ended
-    /// here (see the module docs).
-    pub fn prompt_held(&self) -> bool {
-        self.held.borrow().is_some()
-    }
-
     /// Takes the review feedback lines that could not be delivered so far.
     pub(crate) fn take_undelivered_feedback(&self) -> String {
         self.undelivered_feedback.take()

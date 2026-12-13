@@ -261,7 +261,7 @@ pub fn code_of(context: Option<&str>) -> Option<u32> {
 /// line already silences that number.
 pub fn suppress_on_line(line_text: &str, line_start: usize, number: u32) -> Option<TextEdit> {
     let content = line_text.strip_suffix('\r').unwrap_or(line_text);
-    let comment = comment_start(content);
+    let comment = lemma_core::comment_start(content);
     if let Some(at) = comment {
         let already = content[at..]
             .match_indices("chktex")
@@ -290,12 +290,6 @@ pub fn suppress_on_line(line_text: &str, line_start: usize, number: u32) -> Opti
         range: line_start + trimmed_end..line_start + content.len(),
         text,
     })
-}
-
-/// The byte offset of the `%` that starts a comment in `line`, if any (`\%` is a percent sign;
-/// `\\%` is a line break followed by a comment).
-pub fn comment_start(line: &str) -> Option<usize> {
-    lemma_core::comment_start(line)
 }
 
 #[cfg(test)]

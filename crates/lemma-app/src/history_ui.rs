@@ -1521,11 +1521,6 @@ impl Timeline {
             .set_active_name(Some(if on { SCOPE_ALL } else { SCOPE_FILE }));
     }
 
-    /// Alias for [`Self::set_project_mode`] (switches between All Files and This File).
-    pub fn set_all_files(&self, on: bool) {
-        self.set_project_mode(on);
-    }
-
     /// True when showing step-by-step diffs (vs. previous snapshot) rather than vs. current file.
     pub fn is_step_diff(&self) -> bool {
         self.step_diff.get()

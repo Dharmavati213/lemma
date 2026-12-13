@@ -137,6 +137,23 @@ pub fn detect_engine(root_text: &str, root_dir: &Path) -> Engine {
     {
         return Engine::Latexmkrc;
     }
+    engine_from_packages(root_text)
+}
+
+/// Chooses the engine from `root_text` alone, without checking for a `latexmkrc` on disk
+/// (used by math hover previews, which invoke the TeX engine directly).
+pub fn detect_engine_from_source(root_text: &str) -> Engine {
+    if let Some(engine) = parse_magic(root_text)
+        .program
+        .as_deref()
+        .and_then(engine_for_program)
+    {
+        return engine;
+    }
+    engine_from_packages(root_text)
+}
+
+fn engine_from_packages(root_text: &str) -> Engine {
     let needs_unicode_engine = USEPACKAGE.captures_iter(root_text).any(|c| {
         c["list"]
             .split(',')

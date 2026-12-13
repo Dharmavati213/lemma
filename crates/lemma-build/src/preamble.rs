@@ -32,7 +32,9 @@
 //! also removes the formats of roots that were renamed or deleted since ([`remove_orphans`]).
 
 use crate::paths::{normalize, resolve};
-use crate::process::{Build, BuildStatus, MAX_LOG_BYTES, file_name, read_capped, root_parts};
+use crate::process::{
+    Build, BuildStatus, Canceller, MAX_LOG_BYTES, file_name, read_capped, root_parts,
+};
 use crate::request::LOG_ENV;
 use crate::{BuildRequest, Engine};
 use lemma_core::fnv1a64;
@@ -42,8 +44,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static RECORD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The format's name (`-fmt`), its log's and its record's.
 const NAME: &str = "lemma-preamble";
@@ -155,6 +160,15 @@ pub fn preamble_for(req: &BuildRequest) -> Preamble {
 /// `req.timeout`). Returns whether a usable format was written; a dump that fails is recorded so
 /// that the next builds do not try again (see the module docs).
 pub fn dump_preamble(req: &BuildRequest) -> io::Result<bool> {
+    dump_preamble_with(req, |_| {})
+}
+
+/// Like [`dump_preamble`], passing the dump process's [`Canceller`] to `on_start` so the caller
+/// can stop a background dump on Stop, Clean, or window shutdown.
+pub fn dump_preamble_with(
+    req: &BuildRequest,
+    on_start: impl FnOnce(Canceller),
+) -> io::Result<bool> {
     let Some(plan) = Plan::of(req) else {
         return Ok(false);
     };
@@ -207,8 +221,13 @@ pub fn dump_preamble(req: &BuildRequest) -> io::Result<bool> {
             return Err(e);
         }
     };
+    on_start(dump.canceller());
     let (status, _, _) = dump.wait_for_exit();
     drop(dump);
+    if status == BuildStatus::Cancelled {
+        let _ = fs::remove_file(plan.dir.join(file_name(stem, "fmt")));
+        return Ok(false);
+    }
 
     let dumped = plan.dir.join(file_name(stem, "fmt"));
     let inputs = read_inputs(
@@ -359,7 +378,7 @@ struct Plan {
 impl Plan {
     /// `None` when `req`'s root cannot use a precompiled preamble (see the module docs).
     fn of(req: &BuildRequest) -> Option<Plan> {
-        if cfg!(windows) || req.engine != Engine::PdfLatex {
+        if cfg!(windows) || req.engine != Engine::PdfLatex || req.uses_rstex() {
             return None;
         }
         let root = normalize(&std::path::absolute(&req.root).ok()?);
@@ -399,7 +418,7 @@ fn preamble(text: &str) -> Option<&str> {
     let mut class = false;
     for line in text.split_inclusive('\n') {
         end += line.len();
-        let code = crate::chktex::comment_start(line).map_or(line, |at| &line[..at]);
+        let code = lemma_core::comment_start(line).map_or(line, |at| &line[..at]);
         if UNDUMPABLE.iter().any(|c| code.contains(c)) {
             return None;
         }
@@ -513,9 +532,14 @@ impl Record {
                 None => writeln!(text, "- - {}", input.display()),
             };
         }
-        let temp = path.with_extension("record-new");
+        let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("record-{}-{seq}.tmp", std::process::id()));
         fs::write(&temp, text)?;
-        fs::rename(&temp, path)
+        if let Err(e) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn inputs_unchanged(&self) -> bool {
@@ -711,6 +735,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(20),
+            compiler: crate::Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk,
         }
     }
@@ -863,6 +889,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(20),
+            compiler: crate::Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: bin.join("latexmk"),
         };
         if Plan::of(&req).is_none() {
@@ -908,6 +936,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(180),
+            compiler: crate::Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: PathBuf::from("latexmk"),
         };
         assert!(!format_failed(&req), "no output");

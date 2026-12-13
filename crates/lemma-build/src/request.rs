@@ -1,15 +1,28 @@
-//! What to build, and the exact latexmk invocation for it (§6).
+//! What to build, and the exact invocation for it (§6).
 
 use crate::Engine;
 use crate::paths::normalize;
+use crate::rstex;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// One latexmk run.
+/// Which compiler driver runs pdfLaTeX builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compiler {
+    /// Use rsT (`rstex`) for pdfLaTeX when installed, otherwise fall back to `latexmk`.
+    #[default]
+    Auto,
+    /// Use rsT (`rstex`) for pdfLaTeX (failing if it is not installed).
+    Rstex,
+    /// Always use `latexmk`.
+    Latexmk,
+}
+
+/// One build request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildRequest {
-    /// Absolute path of the root `.tex`; latexmk runs in its directory.
+    /// Absolute path of the root `.tex`; the compiler runs in its directory.
     pub root: PathBuf,
     pub engine: Engine,
     /// Output directory relative to the root's directory; `.build` by default.
@@ -20,13 +33,62 @@ pub struct BuildRequest {
     pub mirror_dirs: Vec<PathBuf>,
     /// The build is cancelled after this long; 180 s by default.
     pub timeout: Duration,
+    /// Which compiler driver to use for pdfLaTeX (`Auto`, `Rstex`, or `Latexmk`).
+    pub compiler: Compiler,
+    /// The rsT (`rstex`) executable; `rstex` (looked up in `PATH` or beside Lemma) by default.
+    pub rstex: PathBuf,
     /// The latexmk executable; `latexmk` (looked up in `PATH`) by default.
     pub latexmk: PathBuf,
 }
 
+impl BuildRequest {
+    /// Whether this request will run with rsT (`rstex`) instead of `latexmk`.
+    ///
+    /// LuaLaTeX, XeLaTeX and `latexmkrc` projects always use `latexmk`. Under [`Compiler::Auto`],
+    /// a customized `latexmk` path (while `rstex` is left at its default) keeps using that custom
+    /// `latexmk`.
+    pub fn uses_rstex(&self) -> bool {
+        if !rstex::supports_engine(self.engine) {
+            return false;
+        }
+        match self.compiler {
+            Compiler::Rstex => true,
+            Compiler::Latexmk => false,
+            Compiler::Auto => {
+                if self.latexmk != Path::new("latexmk") && self.rstex == Path::new("rstex") {
+                    return false;
+                }
+                rstex::resolve_rstex(&self.rstex).is_some()
+            }
+        }
+    }
+
+    /// Resolves the `rstex` executable when this request should use rsT:
+    /// - `None`: use `latexmk`.
+    /// - `Some(path)`: use `rstex` at `path` (when `Compiler::Rstex` is set and `rstex` is not
+    ///   found, returns `self.rstex` so spawning reports `NotFound`).
+    pub(crate) fn rstex_program(&self) -> Option<PathBuf> {
+        if !rstex::supports_engine(self.engine) {
+            return None;
+        }
+        match self.compiler {
+            Compiler::Latexmk => None,
+            Compiler::Auto => {
+                if self.latexmk != Path::new("latexmk") && self.rstex == Path::new("rstex") {
+                    return None;
+                }
+                rstex::resolve_rstex(&self.rstex)
+            }
+            Compiler::Rstex => {
+                Some(rstex::resolve_rstex(&self.rstex).unwrap_or_else(|| self.rstex.clone()))
+            }
+        }
+    }
+}
+
 /// Environment that widens TeX's log lines so the log parser sees whole messages and full error
 /// context instead of 79-column fragments.
-pub(crate) const LOG_ENV: [(&str, &str); 3] = [
+pub const LOG_ENV: [(&str, &str); 3] = [
     ("max_print_line", "10000"),
     ("error_line", "254"),
     ("half_error_line", "238"),
@@ -98,7 +160,7 @@ pub fn clean_command_line(req: &BuildRequest) -> Vec<OsString> {
 }
 
 /// Whether the output directory is the root's directory (`outdir = "."`).
-fn outdir_is_root_dir(req: &BuildRequest) -> bool {
+pub(crate) fn outdir_is_root_dir(req: &BuildRequest) -> bool {
     let root_dir = req.root.parent().unwrap_or(Path::new(""));
     normalize(&root_dir.join(&req.outdir)) == normalize(root_dir)
 }
@@ -111,7 +173,7 @@ fn outdir_arg(req: &BuildRequest) -> OsString {
 }
 
 /// `./<root file name>` (see [`command_line`]).
-fn root_arg(req: &BuildRequest) -> OsString {
+pub(crate) fn root_arg(req: &BuildRequest) -> OsString {
     match req.root.file_name() {
         Some(name) => {
             let mut arg = OsString::from("./");
@@ -142,6 +204,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: vec![PathBuf::from("chapters")],
             timeout: Duration::from_secs(180),
+            compiler: Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: PathBuf::from("latexmk"),
         }
     }

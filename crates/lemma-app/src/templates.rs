@@ -20,7 +20,6 @@
 //! [`run_demo`] is `--demo templates`. Tests: [`dialog`], [`create`], [`infer`],
 //! [`instructions_text`], [`create_project_instructions`].
 
-use crate::paste::strip_comment;
 use crate::window::WindowState;
 use crate::workspace::walk_project;
 use adw::prelude::*;
@@ -714,7 +713,7 @@ pub fn infer_from(
 /// `text` without its comments.
 fn uncommented(text: &str) -> String {
     text.lines()
-        .map(strip_comment)
+        .map(lemma_core::strip_comment)
         .collect::<Vec<_>>()
         .join("\n")
 }

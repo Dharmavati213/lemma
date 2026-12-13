@@ -488,7 +488,7 @@ pub fn unsafe_in_latex(name: &str) -> bool {
 /// ignored).
 pub fn uses_biblatex(text: &str) -> bool {
     text.lines().any(|line| {
-        let line = strip_comment(line);
+        let line = lemma_core::strip_comment(line);
         line.contains("\\addbibresource")
             || (line.contains("\\usepackage")
                 && line
@@ -497,10 +497,7 @@ pub fn uses_biblatex(text: &str) -> bool {
     })
 }
 
-/// `line` up to its first unescaped `%`.
-pub(crate) fn strip_comment(line: &str) -> &str {
-    lemma_core::strip_comment(line)
-}
+pub(crate) use lemma_core::strip_comment;
 
 /// Inserts the commands for `files` into `editor` at byte `offset`, one per line, as one undo
 /// step; files of other kinds are skipped with a toast. True when anything was inserted.

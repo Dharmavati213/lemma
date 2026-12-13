@@ -54,7 +54,7 @@ pub fn split_preamble(text: &str) -> Option<(&str, &str)> {
     const BEGIN: &str = "\\begin{document}";
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let code = lemma_build::chktex::comment_start(line).map_or(line, |at| &line[..at]);
+        let code = lemma_core::comment_start(line).map_or(line, |at| &line[..at]);
         if let Some(k) = code.find(BEGIN) {
             let at = offset + k;
             return Some((&text[..at], &text[at + BEGIN.len()..]));

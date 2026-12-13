@@ -2313,8 +2313,10 @@ pub(crate) fn find_build_log_paths(
         }
         log_candidates.push(dir.join(format!("{stem}.log")));
         if let Some(out) = &out {
+            log_candidates.push(out.join(format!("{stem}.rstex.log")));
             log_candidates.push(out.join(format!("{stem}.latexmk.log")));
         }
+        log_candidates.push(dir.join(format!("{stem}.rstex.log")));
         log_candidates.push(dir.join(format!("{stem}.latexmk.log")));
     }
     let log = log_candidates.into_iter().find(|p| p.is_file());

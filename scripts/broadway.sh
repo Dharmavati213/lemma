@@ -27,6 +27,8 @@ if [ ! -S "$SOCK" ]; then
   for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 fi
 export GDK_BACKEND=broadway BROADWAY_DISPLAY="${DISP}"
+# Broadway only supports the Cairo renderer; override any desktop GSK_RENDERER (e.g. gl/ngl/vulkan).
+export GSK_RENDERER=cairo
 unset WAYLAND_DISPLAY DISPLAY
 # GTK's own input method: with an IBus or Fcitx module installed, GTK would pick it and talk to
 # the desktop's input method daemon, which answers keys asynchronously (racy real-key tests).

@@ -701,7 +701,7 @@ fn shown_command(cmd: &str) -> String {
 // ----- the error point -----
 
 /// The parts of a TeX context `pre <HERE> post`.
-pub fn split_context(context: &str) -> Option<(&str, &str)> {
+fn split_context(context: &str) -> Option<(&str, &str)> {
     let (pre, post) = context.split_once(" <HERE>")?;
     Some((pre, post.trim_start()))
 }
@@ -945,15 +945,15 @@ fn is_operand(word: &str, is_math_command: &dyn Fn(&str) -> bool) -> bool {
             || word.starts_with(['(', '[']) && word.chars().any(|c| c.is_ascii_alphanumeric()))
 }
 
+type Word<'a> = (Range<usize>, &'a str);
+
 /// The next two space-separated words of `text` with their byte ranges in `text`.
-#[allow(clippy::type_complexity)]
-fn next_two_words(text: &str) -> Option<((Range<usize>, &str), (Range<usize>, &str))> {
+fn next_two_words(text: &str) -> Option<(Word<'_>, Word<'_>)> {
     let mut words = words(text);
     Some((words.next()?, words.next()?))
 }
 
-#[allow(clippy::type_complexity)]
-fn previous_two_words(text: &str) -> Option<((Range<usize>, &str), (Range<usize>, &str))> {
+fn previous_two_words(text: &str) -> Option<(Word<'_>, Word<'_>)> {
     let all: Vec<_> = words(text).collect();
     // The run starts right after a space: the last word must end at the end of `text` minus
     // the spaces.
@@ -1022,7 +1022,7 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 
 /// The largest edit distance [`closest`] accepts for a name of this many characters: 1 up to
 /// four characters, 2 up to eight, 3 beyond (a typo, not a different word).
-pub fn max_distance(len: usize) -> usize {
+fn max_distance(len: usize) -> usize {
     match len {
         0..=4 => 1,
         5..=8 => 2,
@@ -1059,13 +1059,13 @@ fn lines_with_offsets(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// `line` up to its comment (see [`crate::chktex::comment_start`]).
+/// `line` up to its comment (see [`lemma_core::comment_start`]).
 fn code_part(line: &str) -> &str {
-    crate::chktex::comment_start(line).map_or(line, |at| &line[..at])
+    lemma_core::comment_start(line).map_or(line, |at| &line[..at])
 }
 
 /// Byte offset of the `\begin{document}` of `text` (outside comments), if any.
-pub fn begin_document(text: &str) -> Option<usize> {
+fn begin_document(text: &str) -> Option<usize> {
     lines_with_offsets(text).find_map(|(start, line)| {
         code_part(line)
             .find("\\begin{document}")

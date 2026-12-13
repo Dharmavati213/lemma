@@ -56,7 +56,7 @@ For the installer, install Inno Setup 6 (or pass `--no-installer`).
 
 - the tests of the crates without GTK windows and the app's unit tests (`lemma-app --lib`): on
   Windows natively, on Linux under Wine;
-- on Linux, the 46 GUI test programs of `crates/lemma-app/tests` (`GUI_TESTS` in `build.sh`),
+- on Linux, the 22 GUI test programs of `crates/lemma-app/tests` (`GUI_TESTS` in `build.sh`),
   under Wine. A test that cannot run there skips itself and prints why;
   [docs/testing.md](../../docs/testing.md) lists those. Each program runs under `xvfb-run`, on
   an X display of its own, so no window opens on your desktop, and with a time limit of 20

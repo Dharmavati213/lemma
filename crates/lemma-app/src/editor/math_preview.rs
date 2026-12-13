@@ -254,19 +254,28 @@ pub fn last_outcome() -> Option<Outcome> {
     PIPELINE.with_borrow(|p| p.as_ref().and_then(|p| p.last.borrow().clone()))
 }
 
-/// Empties the cache of rendered formulas.
-pub fn clear_cache() {
-    PIPELINE.with_borrow(|p| {
-        if let Some(p) = p {
-            p.cache.borrow_mut().clear();
+/// Resolves the `rstex` binary for math previews according to `[build] compiler` and
+/// `[build] rstex`. Returns `None` when `latexmk` is forced or `rstex` is not installed under
+/// `auto`.
+fn resolve_preview_rstex(cfg: &lemma_config::BuildCfg) -> Option<PathBuf> {
+    match cfg.compiler {
+        lemma_config::BuildCompiler::Latexmk => None,
+        lemma_config::BuildCompiler::Auto => lemma_build::resolve_rstex(&cfg.rstex),
+        lemma_config::BuildCompiler::Rstex => {
+            Some(lemma_build::resolve_rstex(&cfg.rstex).unwrap_or_else(|| cfg.rstex.clone()))
         }
-    });
+    }
 }
 
-/// The pipeline, created for `state`'s window on first use.
+/// The pipeline, created for `state`'s window on first use (and rebuilt if `[build] compiler`
+/// or `[build] rstex` changed).
 fn pipeline(state: &WindowState) -> Rc<Pipeline> {
+    let desired_rstex = resolve_preview_rstex(&state.config.build);
     if let Some(p) = PIPELINE.with_borrow(Clone::clone) {
-        return p;
+        if p.previewer.rstex == desired_rstex {
+            return p;
+        }
+        PIPELINE.with_borrow_mut(|slot| *slot = None);
     }
     let (dir, temporary) = match CACHE_DIR.with_borrow(Clone::clone) {
         Some(dir) => (dir, false),
@@ -304,7 +313,7 @@ fn pipeline(state: &WindowState) -> Rc<Pipeline> {
     on_quit(&state.app);
     tracing::debug!("math preview: formats in {}", dir.display());
     let p = Rc::new(Pipeline {
-        previewer: Arc::new(Previewer::new(dir)),
+        previewer: Arc::new(Previewer::new(dir).with_rstex(desired_rstex)),
         temp_dir,
         cache: RefCell::new(Lru::new(64, CACHE_BYTES)),
         running: Cell::new(None),
@@ -920,7 +929,7 @@ fn request_for_path(
                 info.preamble_hash,
             )
         }
-        None if root.is_file() => {
+        None if open.is_none() => {
             disk_root = Some(root.clone());
             let hash = pipeline
                 .disk_hashes
@@ -1275,6 +1284,17 @@ pub fn install(state: &Rc<WindowState>) {
             }
         }
     });
+    if let Some(build) = state.build.get() {
+        build.connect_finished(|_| {
+            // A build may follow external edits to a closed root file; drop cached disk preamble
+            // hashes so the next hover re-reads it off-thread if its preamble changed.
+            PIPELINE.with_borrow(|p| {
+                if let Some(p) = p {
+                    p.disk_hashes.borrow_mut().clear();
+                }
+            });
+        });
+    }
 }
 
 /// Called for every new editor tab of a LaTeX document: the hover provider (while `[preview]
@@ -1324,6 +1344,15 @@ fn sync_provider(state: &Rc<WindowState>, editor: &Rc<Editor>, a: &Attached) {
 
 /// Called when an editor tab closes (before the hover registry goes).
 pub fn detach(_state: &Rc<WindowState>, editor: &Rc<Editor>) {
+    let closed_path = editor.document().path().to_path_buf();
+    DOCS.with_borrow_mut(|docs| {
+        docs.remove(&closed_path);
+    });
+    PIPELINE.with_borrow(|p| {
+        if let Some(p) = p {
+            p.disk_hashes.borrow_mut().remove(&closed_path);
+        }
+    });
     let Some(a) = attached(editor.view()) else {
         return;
     };

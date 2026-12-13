@@ -1,8 +1,9 @@
-//! Running latexmk: spawning, cancellation, the timeout, and collecting the results; and the
-//! clean-up of a build's files (`latexmk -c`).
+//! Running rsT (`rstex --until-stable`) and `latexmk`: spawning, external tool handback
+//! (`bibtex`, `biber`, `makeindex`), cancellation, the timeout, collecting results, and clean-up.
 
 use crate::paths::{normalize, resolve};
 use crate::preamble::Format;
+use crate::rstex::{self, AuxTool};
 use crate::runaway::runaway_text;
 use crate::{
     BuildRequest, LogReport, clean_command_line, command_line, locate_runaways, parse_blg,
@@ -10,16 +11,18 @@ use crate::{
 };
 use lemma_core::{DiagSource, Diagnostic, Severity};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static STDERR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Time between SIGTERM and SIGKILL.
 #[cfg(unix)]
@@ -217,31 +220,127 @@ impl Group {
     }
 }
 
+#[derive(Debug, Default)]
+struct CancelInner {
+    cancelled: bool,
+    timed_out: bool,
+    active: Option<Arc<Group>>,
+    last_pgid: i32,
+}
+
+/// Shared cancellation state spanning every step of one build (a single `latexmk` process, or
+/// multiple `rstex` passes plus `bibtex`/`biber`/`makeindex` tool runs).
+#[derive(Debug, Default)]
+struct CancelState {
+    inner: Mutex<CancelInner>,
+}
+
+impl CancelState {
+    fn with_group(group: &Arc<Group>) -> Self {
+        Self {
+            inner: Mutex::new(CancelInner {
+                cancelled: false,
+                timed_out: false,
+                active: Some(Arc::clone(group)),
+                last_pgid: group.pgid,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CancelInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers `group` as the active step. If cancellation or timeout already fired, stops
+    /// `group` immediately.
+    fn attach(&self, group: &Arc<Group>) {
+        let stop_timed_out = {
+            let mut inner = self.lock();
+            inner.last_pgid = group.pgid;
+            inner.active = Some(Arc::clone(group));
+            if inner.cancelled {
+                Some(inner.timed_out)
+            } else {
+                None
+            }
+        };
+        if let Some(timed_out) = stop_timed_out {
+            group.stop(timed_out);
+        }
+    }
+
+    fn detach(&self) {
+        self.lock().active = None;
+    }
+
+    fn stop(&self, timed_out: bool) {
+        let active = {
+            let mut inner = self.lock();
+            inner.cancelled = true;
+            if timed_out {
+                inner.timed_out = true;
+            }
+            inner.active.clone()
+        };
+        if let Some(group) = active {
+            group.stop(timed_out);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    fn is_timed_out(&self) -> bool {
+        self.lock().timed_out
+    }
+
+    fn pgid(&self) -> i32 {
+        self.lock().last_pgid
+    }
+}
+
 /// Stops a running build from another thread. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Canceller {
-    group: Arc<Group>,
+    cancel: Arc<CancelState>,
 }
 
 impl Canceller {
     /// killpg(pgid, SIGTERM); SIGKILL after 500 ms if still alive (on Windows: ends the job).
     /// Idempotent; does nothing once the build has finished.
     pub fn cancel(&self) {
-        self.group.stop(false);
+        self.cancel.stop(false);
     }
 
-    /// The build's process-group id (latexmk's pid).
+    /// The active process-group id of the build (the compiler's or tool's pid).
     pub fn pgid(&self) -> i32 {
-        self.group.pgid
+        self.cancel.pgid()
     }
 }
 
-/// A running latexmk. Dropping it without [`Build::wait`] stops the build.
+/// How [`Build::wait`] drives the build after the initial process was spawned.
+#[derive(Debug)]
+enum Driver {
+    Latexmk,
+    Rstex {
+        program: PathBuf,
+        forced: bool,
+        log_path: PathBuf,
+        stderr_path: PathBuf,
+    },
+}
+
+/// A running build (`rstex` or `latexmk`). Dropping it without [`Build::wait`] stops the build.
 #[derive(Debug)]
 pub struct Build {
     /// `None` only after `Drop` handed the child to a reaper thread.
     child: Option<Child>,
     group: Arc<Group>,
+    cancel: Arc<CancelState>,
+    driver: Driver,
     started: Instant,
     req: BuildRequest,
     /// The log of the precompiled preamble the build runs with ([`Build::start_with`]).
@@ -251,15 +350,16 @@ pub struct Build {
 /// How a build ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildStatus {
-    /// latexmk exited with code 0.
+    /// The compiler exited with code 0.
     Success,
-    /// latexmk exited with another code (12 for TeX errors) or was killed by someone else.
+    /// The compiler exited with a non-zero code (TeX errors, tool failure, or pass limit) or was
+    /// killed by someone else.
     Errors,
     /// [`Canceller::cancel`] stopped it.
     Cancelled,
     /// The request's timeout stopped it.
     TimedOut,
-    /// latexmk could not be started.
+    /// The compiler could not be started.
     SpawnFailed(String),
 }
 
@@ -271,16 +371,26 @@ pub struct BuildOutcome {
     pub elapsed: Duration,
     /// The parsed `.log`, with the `.blg` diagnostics appended.
     pub report: LogReport,
-    /// Set when the log says "Output written" (also on exit code 12).
+    /// Set when the log says "Output written" (also on non-fatal TeX errors).
     pub pdf: Option<PathBuf>,
     /// The stamp of `pdf` when the build ended. A build that wrote no new PDF (latexmk's "All
-    /// targets are up-to-date" leaves the last run's log, which still says "Output written")
-    /// reports the stamp of the one before.
+    /// targets are up-to-date" or rstex's `passes=0 result=stable` leaves the last run's log,
+    /// which still says "Output written") reports the stamp of the one before.
     pub pdf_stamp: Option<PdfStamp>,
     pub synctex: Option<PathBuf>,
 }
 
 impl BuildOutcome {
+    /// Whether this build wrote (or kept) a PDF that the preview should display and copy:
+    /// a successful build, or TeX errors that still shipped a PDF (rstex exit codes 1/11 or
+    /// latexmk exit code 12).
+    pub fn has_output(&self) -> bool {
+        self.status == BuildStatus::Success
+            || (self.status == BuildStatus::Errors
+                && self.pdf.is_some()
+                && matches!(self.exit_code, Some(1 | 11 | 12)))
+    }
+
     /// The outcome for a build whose [`Build::start`] failed.
     pub fn spawn_failed(error: &io::Error) -> Self {
         BuildOutcome::without_run(BuildStatus::SpawnFailed(error.to_string()))
@@ -327,18 +437,23 @@ impl PdfStamp {
 }
 
 impl Build {
-    /// Creates the output and mirror directories, then spawns latexmk ([`command_line`]) in the
-    /// root's directory as the leader of a new process group (on Windows: in a new job), with
-    /// stdin from /dev/null. Its output goes to `<outdir>/<stem>.latexmk.log`.
+    /// Creates the output and mirror directories, then spawns the configured compiler (`rstex`
+    /// with `--until-stable` or `latexmk`) in the root's directory as the leader of a new process
+    /// group (on Windows: in a new job), with stdin from `/dev/null`.
     pub fn start(req: &BuildRequest) -> io::Result<Build> {
+        if let Some(program) = req.rstex_program() {
+            return Build::launch_rstex(req, program, false);
+        }
         let (args, env) = command_line(req);
         Build::launch(req, &args, env)
     }
 
-    /// [`Build::start`] with `-g`: latexmk runs TeX even when it finds nothing changed. After
-    /// a build whose pdflatex could not load its precompiled preamble, latexmk would otherwise
-    /// only repeat that run's error (it does not see that the command changed).
+    /// [`Build::start`] forcing a TeX pass even when nothing changed (`RSTEX_NO_SHORTCUT=1` for
+    /// `rstex`, `-g` for `latexmk`).
     pub fn start_forced(req: &BuildRequest) -> io::Result<Build> {
+        if let Some(program) = req.rstex_program() {
+            return Build::launch_rstex(req, program, true);
+        }
         let (mut args, env) = command_line(req);
         args.insert(args.len() - 1, "-g".into());
         Build::launch(req, &args, env)
@@ -346,7 +461,7 @@ impl Build {
 
     /// [`Build::start`] with the precompiled preamble `format` (see [`crate::preamble`]): TeX
     /// starts with the preamble loaded, and the outcome's diagnostics begin with those of the
-    /// run that loaded it.
+    /// run that loaded it. (Only used with `latexmk`; `rstex` checkpoints preambles natively.)
     pub fn start_with(req: &BuildRequest, format: &Format) -> io::Result<Build> {
         let (mut args, mut env) = command_line(req);
         format.apply(&mut args, &mut env);
@@ -355,19 +470,24 @@ impl Build {
         Ok(build)
     }
 
-    /// Blocking: removes what the build of `req` generated (`latexmk -c`, see
-    /// [`clean_command_line`]), so that the next build starts from the sources, and waits for it,
-    /// enforcing `req.timeout`. It runs as a build does (in the root's directory and its own
-    /// process group or job, its output in `<outdir>/<stem>.latexmk.log`); `started` gets its
-    /// canceller once it runs. Fails when latexmk cannot run (a missing latexmk is
-    /// [`io::ErrorKind::NotFound`]), is cancelled ([`io::ErrorKind::Interrupted`]) or does not
-    /// exit with 0.
+    /// Blocking: removes what the build of `req` generated, so that the next build starts from
+    /// the sources, while keeping the PDF, SyncTeX, sources, and any source `.bbl`.
+    ///
+    /// Under `rstex`, cleans generated files directly without requiring `latexmk`. Under
+    /// `latexmk`, runs `latexmk -c` (enforcing `req.timeout` and supporting cancellation via
+    /// `started`) and also removes any leftover `rstex` state files.
     pub fn clean(req: &BuildRequest, started: impl FnOnce(Canceller)) -> io::Result<()> {
+        if req.uses_rstex() {
+            return rstex::clean_outputs(req);
+        }
         let mut clean = Build::launch(req, &clean_command_line(req), Vec::new())?;
         started(clean.canceller());
         let (status, exit_code, _) = clean.wait_for_exit();
         match status {
-            BuildStatus::Success => Ok(()),
+            BuildStatus::Success => {
+                rstex::clean_rstex_state_files(req);
+                Ok(())
+            }
             BuildStatus::Cancelled => Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "latexmk -c was stopped",
@@ -386,7 +506,41 @@ impl Build {
         }
     }
 
-    /// What [`Build::start`] does, with the arguments `args` and the extra environment `env`.
+    /// Starts the first `rstex --until-stable` pass, capturing stdout into
+    /// `<outdir>/<stem>.rstex.log` and stderr into a private temp file outside `out_dir`
+    /// (keeping stderr separate from TeX stdout prevents protocol spoofing, and keeping it out
+    /// of `out_dir` avoids perturbing `rstex`'s unchanged-build directory listing check).
+    fn launch_rstex(req: &BuildRequest, program: PathBuf, forced: bool) -> io::Result<Build> {
+        let (root_dir, stem) = root_parts(&req.root)?;
+        let out_dir = prepare_output_dirs(req, &root_dir)?;
+        let log_path = out_dir.join(file_name(stem, "rstex.log"));
+        let seq = STDERR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stderr_path =
+            std::env::temp_dir().join(format!("lemma-rstex-{}-{seq}.stderr", std::process::id()));
+        let (args, env) = rstex::command_line(req, forced);
+        let stdout = File::create(&log_path).map_or_else(|_| Stdio::null(), Stdio::from);
+        let stderr = File::create(&stderr_path).map_or_else(|_| Stdio::null(), Stdio::from);
+        let started = Instant::now();
+        let (child, group) = spawn_in_group(&program, &args, &env, &root_dir, stdout, stderr)?;
+        let group = Arc::new(group);
+        let cancel = Arc::new(CancelState::with_group(&group));
+        Ok(Build {
+            child: Some(child),
+            group,
+            cancel,
+            driver: Driver::Rstex {
+                program,
+                forced,
+                log_path,
+                stderr_path,
+            },
+            started,
+            req: req.clone(),
+            preamble_log: None,
+        })
+    }
+
+    /// What [`Build::start`] does for `latexmk`, with the arguments `args` and extra `env`.
     fn launch(
         req: &BuildRequest,
         args: &[OsString],
@@ -408,13 +562,7 @@ impl Build {
         output: &Path,
     ) -> io::Result<Build> {
         let (root_dir, _) = root_parts(&req.root)?;
-        let out_dir = root_dir.join(&req.outdir);
-        fs::create_dir_all(&out_dir)?;
-        for dir in &req.mirror_dirs {
-            if is_plain_relative(dir) {
-                fs::create_dir_all(out_dir.join(dir))?;
-            }
-        }
+        let _ = prepare_output_dirs(req, &root_dir)?;
         let (stdout, stderr) = match File::create(output) {
             Ok(file) => match file.try_clone() {
                 Ok(copy) => (Stdio::from(file), Stdio::from(copy)),
@@ -423,33 +571,14 @@ impl Build {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
         let started = Instant::now();
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .envs(env)
-            .current_dir(&root_dir)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr);
-        let cannot_run = |e: io::Error| {
-            io::Error::new(e.kind(), format!("cannot run {}: {e}", program.display()))
-        };
-        #[cfg(unix)]
-        let (child, group) = {
-            let child = command.process_group(0).spawn().map_err(cannot_run)?;
-            let pgid = libc::pid_t::try_from(child.id())
-                .map_err(|_| io::Error::other("latexmk's pid does not fit in pid_t"))?;
-            (child, Group::new(pgid))
-        };
-        #[cfg(windows)]
-        let (child, group) = {
-            let (child, job) = lemma_core::process::Job::spawn(&mut command).map_err(cannot_run)?;
-            let pid = child.id();
-            (child, Group::new(pid, job))
-        };
+        let (child, group) = spawn_in_group(program, args, &env, &root_dir, stdout, stderr)?;
+        let group = Arc::new(group);
+        let cancel = Arc::new(CancelState::with_group(&group));
         Ok(Build {
             child: Some(child),
-            group: Arc::new(group),
+            group,
+            cancel,
+            driver: Driver::Latexmk,
             started,
             req: req.clone(),
             preamble_log: None,
@@ -459,36 +588,223 @@ impl Build {
     /// A handle that cancels this build from another thread.
     pub fn canceller(&self) -> Canceller {
         Canceller {
-            group: Arc::clone(&self.group),
+            cancel: Arc::clone(&self.cancel),
         }
     }
 
-    /// Blocking: waits (enforcing `req.timeout`), then parses `<outdir>/<jobname>.log` and any
-    /// `.blg`.
+    /// Blocking: waits (enforcing `req.timeout`), running any auxiliary tools (`bibtex`, `biber`,
+    /// `makeindex`) that `rstex --until-stable` requests, then parses `<outdir>/<jobname>.log`
+    /// and any `.blg`.
     ///
     /// After a cancel or timeout it also waits (up to 1.5 s) until the whole process group has
     /// exited, so no TeX process is left writing into the output directory. Runaway arguments
     /// are located in the project files listed in the `.fls`, and relative `.blg` paths are
-    /// resolved against the root's directory. If latexmk fails without any error in the log or
-    /// `.blg`, an error on the root file names the program latexmk could not run (biber, an
-    /// engine that is not installed), else carries the end of latexmk's own output as context.
+    /// resolved against the root's directory. If the compiler fails without any error in the log
+    /// or `.blg`, an error on the root file names the missing program or carries the end of the
+    /// driver's output as context.
     pub fn wait(mut self) -> BuildOutcome {
-        let (status, exit_code, elapsed) = self.wait_for_exit();
-        self.outcome(status, exit_code, elapsed)
+        match &self.driver {
+            Driver::Latexmk => {
+                let (status, exit_code, elapsed) = self.wait_for_exit();
+                self.outcome(status, exit_code, elapsed, None, None)
+            }
+            Driver::Rstex { .. } => self.wait_rstex(),
+        }
     }
 
-    /// Blocking: waits for latexmk (stopping it at `req.timeout`) and, after a cancel or timeout,
-    /// up to 1.5 s for the rest of its process group. Returns how the run ended, latexmk's exit
-    /// code (`None` when a signal ended it) and how long it ran.
+    /// Drives the `rstex --until-stable` multi-pass + auxiliary tool (`bibtex`/`biber`/`makeindex`)
+    /// loop under a shared timeout and [`CancelState`].
+    fn wait_rstex(mut self) -> BuildOutcome {
+        let Driver::Rstex {
+            program,
+            forced,
+            log_path,
+            stderr_path,
+        } = &self.driver
+        else {
+            unreachable!("wait_rstex called for non-rstex driver");
+        };
+        let program = program.clone();
+        let forced = *forced;
+        let log_path = log_path.clone();
+        let stderr_path = stderr_path.clone();
+
+        let (root_dir, _) = match root_parts(&self.req.root) {
+            Ok(parts) => parts,
+            Err(_) => (PathBuf::from("."), OsStr::new("")),
+        };
+        let out_dir = resolve(&root_dir, Path::new(&self.req.outdir));
+
+        let mut last_stderr = String::new();
+        let mut tool_diag: Option<Diagnostic> = None;
+        let (mut status, mut exit_code) = (BuildStatus::Errors, None);
+
+        for round in 0..=rstex::MAX_TOOL_ROUNDS {
+            let (step_status, step_code, _) = self.wait_for_exit();
+            status = step_status;
+            exit_code = step_code;
+
+            last_stderr = read_capped(&stderr_path, LATEXMK_OUTPUT_BYTES).unwrap_or_default();
+            let _ = fs::remove_file(&stderr_path);
+            if !last_stderr.is_empty() {
+                append_log(&log_path, &last_stderr);
+            }
+
+            if matches!(status, BuildStatus::Cancelled | BuildStatus::TimedOut) {
+                break;
+            }
+            if exit_code != Some(rstex::STATUS_TOOL) {
+                break;
+            }
+
+            let tools = rstex::parse_tool_requests(&last_stderr);
+            if tools.is_empty() || round == rstex::MAX_TOOL_ROUNDS {
+                status = BuildStatus::Errors;
+                break;
+            }
+
+            let mut tools_ok = true;
+            for req_tool in tools {
+                match self.run_aux_tool(
+                    req_tool.tool,
+                    &req_tool.file,
+                    &root_dir,
+                    &out_dir,
+                    &log_path,
+                ) {
+                    ToolOutcome::Ok => {}
+                    ToolOutcome::Stopped(stop_status) => {
+                        status = stop_status;
+                        exit_code = None;
+                        tools_ok = false;
+                        break;
+                    }
+                    ToolOutcome::Failed { missing, code } => {
+                        let root = std::path::absolute(&self.req.root)
+                            .unwrap_or_else(|_| self.req.root.clone());
+                        let root = normalize(&root);
+                        let tail = output_end(&log_path).and_then(|s| output_tail(&s));
+                        tool_diag = Some(rstex::tool_failure(
+                            root,
+                            req_tool.tool,
+                            missing,
+                            code,
+                            tail,
+                        ));
+                        status = BuildStatus::Errors;
+                        exit_code = code;
+                        tools_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !tools_ok {
+                break;
+            }
+
+            if self.cancel.is_timed_out()
+                || self
+                    .req
+                    .timeout
+                    .saturating_sub(self.started.elapsed())
+                    .is_zero()
+            {
+                status = BuildStatus::TimedOut;
+                exit_code = None;
+                break;
+            }
+            if self.cancel.is_cancelled() {
+                status = BuildStatus::Cancelled;
+                exit_code = None;
+                break;
+            }
+
+            let (args, env) = rstex::command_line(&self.req, forced);
+            let stdout = open_append_stdio(&log_path);
+            let stderr = File::create(&stderr_path).map_or_else(|_| Stdio::null(), Stdio::from);
+            match spawn_in_group(&program, &args, &env, &root_dir, stdout, stderr) {
+                Ok((child, group)) => {
+                    let group = Arc::new(group);
+                    self.cancel.attach(&group);
+                    self.child = Some(child);
+                    self.group = group;
+                }
+                Err(e) => {
+                    return BuildOutcome::spawn_failed(&e);
+                }
+            }
+        }
+
+        let elapsed = self.started.elapsed();
+        self.outcome(status, exit_code, elapsed, Some(&last_stderr), tool_diag)
+    }
+
+    fn run_aux_tool(
+        &mut self,
+        tool: AuxTool,
+        file: &str,
+        root_dir: &Path,
+        out_dir: &Path,
+        log_path: &Path,
+    ) -> ToolOutcome {
+        if self.cancel.is_timed_out()
+            || self
+                .req
+                .timeout
+                .saturating_sub(self.started.elapsed())
+                .is_zero()
+        {
+            return ToolOutcome::Stopped(BuildStatus::TimedOut);
+        }
+        if self.cancel.is_cancelled() {
+            return ToolOutcome::Stopped(BuildStatus::Cancelled);
+        }
+        let (prog, args, env) = rstex::tool_command(tool, file, root_dir, out_dir);
+        append_log(
+            log_path,
+            &format!("\n--- running {} {} ---\n", prog.to_string_lossy(), file),
+        );
+        let (stdout, stderr) = open_append_pair(log_path);
+        let (child, group) =
+            match spawn_in_group_os(Path::new(&prog), &args, &env, out_dir, stdout, stderr) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return ToolOutcome::Failed {
+                        missing: e.kind() == io::ErrorKind::NotFound,
+                        code: None,
+                    };
+                }
+            };
+        let group = Arc::new(group);
+        self.cancel.attach(&group);
+        self.child = Some(child);
+        self.group = group;
+        let (step_status, step_code, _) = self.wait_for_exit();
+        if matches!(step_status, BuildStatus::Cancelled | BuildStatus::TimedOut) {
+            return ToolOutcome::Stopped(step_status);
+        }
+        if tool.succeeded(step_code) {
+            ToolOutcome::Ok
+        } else {
+            ToolOutcome::Failed {
+                missing: false,
+                code: step_code,
+            }
+        }
+    }
+
+    /// Blocking: waits for the current child process (stopping it at `req.timeout`) and, after a
+    /// cancel or timeout, up to 1.5 s for the rest of its process group. Returns how the step
+    /// ended, its exit code (`None` when a signal ended it) and elapsed time since build start.
     pub(crate) fn wait_for_exit(&mut self) -> (BuildStatus, Option<i32>, Duration) {
         let timeout = self.req.timeout.saturating_sub(self.started.elapsed());
         let (done, finished) = mpsc::channel::<()>();
-        let group = Arc::clone(&self.group);
+        let cancel = Arc::clone(&self.cancel);
         let watchdog = thread::Builder::new()
             .name("lemma-build-timeout".into())
             .spawn(move || {
                 if let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(timeout) {
-                    group.stop(true);
+                    cancel.stop(true);
                 }
             });
         let exit = self.child.as_mut().and_then(|child| child.wait().ok());
@@ -497,14 +813,15 @@ impl Build {
         if let Ok(watchdog) = watchdog {
             let _ = watchdog.join();
         }
-        let cancelled = self.group.cancelled.load(Ordering::SeqCst);
+        let cancelled = self.group.cancelled.load(Ordering::SeqCst) || self.cancel.is_cancelled();
         if cancelled {
             self.group.wait_until_gone(GROUP_EXIT_LIMIT);
         }
         self.group.mark_finished();
+        self.cancel.detach();
 
         let exit_code = exit.and_then(|status| status.code());
-        let status = if self.group.timed_out.load(Ordering::SeqCst) {
+        let status = if self.group.timed_out.load(Ordering::SeqCst) || self.cancel.is_timed_out() {
             BuildStatus::TimedOut
         } else if cancelled {
             BuildStatus::Cancelled
@@ -521,6 +838,8 @@ impl Build {
         status: BuildStatus,
         exit_code: Option<i32>,
         elapsed: Duration,
+        rstex_stderr: Option<&str>,
+        tool_diag: Option<Diagnostic>,
     ) -> BuildOutcome {
         let root = std::path::absolute(&self.req.root).unwrap_or_else(|_| self.req.root.clone());
         let root = normalize(&root);
@@ -573,12 +892,24 @@ impl Build {
             .iter()
             .any(|d| d.severity == Severity::Error);
         if status == BuildStatus::Errors && !has_error {
-            let output = output_end(&output_file("latexmk.log"));
-            report.diagnostics.push(latexmk_failure(
-                root.clone(),
-                exit_code,
-                output.as_deref().unwrap_or(""),
-            ));
+            if let Some(diag) = tool_diag {
+                report.diagnostics.push(diag);
+            } else if let Some(stderr) = rstex_stderr {
+                let tail = output_end(&output_file("rstex.log")).and_then(|s| output_tail(&s));
+                report.diagnostics.push(rstex::rstex_failure(
+                    root.clone(),
+                    exit_code,
+                    stderr,
+                    tail,
+                ));
+            } else {
+                let output = output_end(&output_file("latexmk.log"));
+                report.diagnostics.push(latexmk_failure(
+                    root.clone(),
+                    exit_code,
+                    output.as_deref().unwrap_or(""),
+                ));
+            }
         }
         let pdf = report
             .output
@@ -602,20 +933,115 @@ impl Build {
     }
 }
 
+enum ToolOutcome {
+    Ok,
+    Stopped(BuildStatus),
+    Failed { missing: bool, code: Option<i32> },
+}
+
+fn prepare_output_dirs(req: &BuildRequest, root_dir: &Path) -> io::Result<PathBuf> {
+    let out_dir = root_dir.join(&req.outdir);
+    fs::create_dir_all(&out_dir)?;
+    for dir in &req.mirror_dirs {
+        if is_plain_relative(dir) {
+            fs::create_dir_all(out_dir.join(dir))?;
+        }
+    }
+    Ok(out_dir)
+}
+
+fn spawn_in_group(
+    program: &Path,
+    args: &[OsString],
+    env: &[(String, String)],
+    cwd: &Path,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> io::Result<(Child, Group)> {
+    let env_os: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    spawn_in_group_os(program, args, &env_os, cwd, stdout, stderr)
+}
+
+fn spawn_in_group_os(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    cwd: &Path,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> io::Result<(Child, Group)> {
+    let mut command = lemma_core::process::command(program);
+    command
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    let cannot_run =
+        |e: io::Error| io::Error::new(e.kind(), format!("cannot run {}: {e}", program.display()));
+    #[cfg(unix)]
+    let pair = {
+        let child = command.process_group(0).spawn().map_err(cannot_run)?;
+        let pgid = libc::pid_t::try_from(child.id())
+            .map_err(|_| io::Error::other("child pid does not fit in pid_t"))?;
+        (child, Group::new(pgid))
+    };
+    #[cfg(windows)]
+    let pair = {
+        let (child, job) = lemma_core::process::Job::spawn(&mut command).map_err(cannot_run)?;
+        let pid = child.id();
+        (child, Group::new(pid, job))
+    };
+    Ok(pair)
+}
+
+fn open_append_stdio(path: &Path) -> Stdio {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_or_else(|_| Stdio::null(), Stdio::from)
+}
+
+fn open_append_pair(path: &Path) -> (Stdio, Stdio) {
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => match file.try_clone() {
+            Ok(copy) => (Stdio::from(file), Stdio::from(copy)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+fn append_log(path: &Path, text: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(text.as_bytes());
+    }
+}
+
 impl Drop for Build {
     fn drop(&mut self) {
+        if let Driver::Rstex { stderr_path, .. } = &self.driver {
+            let _ = fs::remove_file(stderr_path);
+        }
         if self.group.is_finished() {
             return;
         }
-        self.group.stop(false);
+        self.cancel.stop(false);
         if let Some(mut child) = self.child.take() {
             let group = Arc::clone(&self.group);
+            let cancel = Arc::clone(&self.cancel);
             let _ = thread::Builder::new()
                 .name("lemma-build-reap".into())
                 .spawn(move || {
                     let _ = child.wait();
                     group.wait_until_gone(GROUP_EXIT_LIMIT);
                     group.mark_finished();
+                    cancel.detach();
                 });
         }
     }
@@ -654,22 +1080,7 @@ fn is_plain_relative(dir: &Path) -> bool {
 /// Only regular files are read (symlinks are followed): a FIFO would block, and a device such as
 /// /dev/zero never ends.
 pub(crate) fn read_capped(path: &Path, cap: u64) -> Option<String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    // O_NONBLOCK: opening a FIFO for reading would otherwise wait for a writer. It does not
-    // change reads from a regular file. (Windows has no FIFOs in the file system.)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(cap).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    lemma_core::read_regular_prefix(path, cap)
 }
 
 /// Whether this run used a bibliography, so that the `.blg` belongs to it: the `.aux` asks BibTeX
@@ -819,6 +1230,9 @@ fn latexmk_failure(root: PathBuf, exit_code: Option<i32>, output: &str) -> Diagn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Compiler;
+    #[cfg(unix)]
+    use std::process::Command;
 
     #[test]
     fn pdf_stamps_tell_versions_apart_but_not_within_a_whole_second() {
@@ -885,6 +1299,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: vec![PathBuf::from("chapters"), PathBuf::from("../escape")],
             timeout: Duration::from_secs(5),
+            compiler: Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: dir.path().join("no-such-latexmk"),
         };
         let err = Build::start(&req).expect_err("must fail");
@@ -908,6 +1324,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(5),
+            compiler: Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: dir.path().join("no-such-latexmk"),
         };
         let err = Build::clean(&req, |_| {}).expect_err("must fail");
@@ -941,6 +1359,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(20),
+            compiler: Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk,
         };
         Build::clean(&req, |_| {}).expect("clean");
@@ -1090,6 +1510,8 @@ Latexmk: Sometimes, the -f option can be used to get latexmk
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(20),
+            compiler: Compiler::Latexmk,
+            rstex: PathBuf::from("rstex"),
             latexmk: stubborn,
         };
         let build = Build::start(&req).expect("start");

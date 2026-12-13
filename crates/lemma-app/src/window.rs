@@ -566,33 +566,6 @@ impl WindowState {
         }
     }
 
-    /// Updates the per-tab indicator icon, tooltip and needs-attention state for the open tab
-    /// showing `path` (if any).
-    pub fn set_tab_indicator(
-        &self,
-        path: &Path,
-        icon_name: Option<&str>,
-        tooltip: Option<&str>,
-        needs_attention: bool,
-    ) {
-        let editor = self
-            .editors
-            .borrow()
-            .iter()
-            .find(|e| e.document().path() == path)
-            .cloned();
-        let Some(editor) = editor else {
-            return;
-        };
-        let Some(page) = self.page_of(&editor) else {
-            return;
-        };
-        let icon = icon_name.map(gio::ThemedIcon::new);
-        page.set_indicator_icon(icon.as_ref());
-        page.set_indicator_tooltip(tooltip.unwrap_or(""));
-        page.set_needs_attention(needs_attention);
-    }
-
     // ----- documents and editors -----
 
     /// Keeps the project root where it is: the user chose it (`lemma DIR`), so opening a document

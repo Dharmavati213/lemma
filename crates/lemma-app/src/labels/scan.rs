@@ -799,19 +799,13 @@ fn theorem_title(env: &str, theorems: &BTreeMap<&str, &MacroDef>) -> Option<Stri
     })
 }
 
-/// The kind of thing `label` (in `file`) labels: from its environment, else the section it is
-/// in.
-pub fn label_kind(index: &ProjectIndex, file: &FileIndex, label: &Label) -> (String, bool) {
-    LabelNamer::new(index).kind(file, label)
-}
-
 /// What the project knows about `label` (defined in `file`).
 pub fn label_info(index: &ProjectIndex, file: &FileIndex, label: &Label) -> LabelInfo {
     LabelNamer::new(index).info(file, label)
 }
 
-/// [`label_kind`] and [`label_info`] for many labels of one project: what they look up in the
-/// whole project (its theorem-like environments) is gathered once, when first needed.
+/// Computes label kinds and [`label_info`] for many labels of one project: what they look up in
+/// the whole project (its theorem-like environments) is gathered once, when first needed.
 pub struct LabelNamer<'a> {
     index: &'a ProjectIndex,
     theorems: OnceCell<BTreeMap<&'a str, &'a MacroDef>>,
@@ -825,7 +819,8 @@ impl<'a> LabelNamer<'a> {
         }
     }
 
-    /// See [`label_kind`].
+    /// The kind of thing `label` (in `file`) labels: from its environment, else the section it is
+    /// in.
     pub fn kind(&self, file: &FileIndex, label: &Label) -> (String, bool) {
         let Some(env) = label.env.as_deref() else {
             // The outline is in line order: the last heading at or above the label.

@@ -578,11 +578,6 @@ impl Panel {
         self.inner.attach_files(files);
     }
 
-    /// Attaches `texture` to the next prompt, as pasting an image does.
-    pub fn attach_image(&self, texture: gdk::Texture) {
-        self.inner.attach_texture(texture, "Pasted image");
-    }
-
     /// Removes attachment `index`, as its chip's remove button does.
     pub fn remove_attachment(&self, index: usize) {
         self.inner.remove_attachment(index);

@@ -61,6 +61,8 @@ mod tests {
             outdir: ".build".into(),
             mirror_dirs: Vec::new(),
             timeout: Duration::from_secs(180),
+            compiler: crate::Compiler::Auto,
+            rstex: PathBuf::from("rstex"),
             latexmk: PathBuf::from("latexmk"),
         }
     }

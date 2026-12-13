@@ -394,12 +394,6 @@ impl TextPoint {
         Some(start + t.start as usize..start + t.end as usize)
     }
 
-    /// The token's text.
-    pub fn token_text(&self) -> Option<&str> {
-        let t = self.token?;
-        self.line_text.get(t.start as usize..t.end as usize)
-    }
-
     /// The name under the point inside a name-list argument — a label of `\ref{a,b}` or
     /// `\label{a}`, a key of `\cite{a, b}`, a file of `\input{…}`, a package of
     /// `\usepackage{…}` (tokens `RefArg`, `LabelArg`, `CiteArg`, `FileArg`, `PackageArg`) — as
@@ -519,13 +513,11 @@ fn run_after_paint(widget: &gtk::Widget, run: Rc<dyn Fn()>) {
 }
 
 /// Relative luminance of `c` (Rec. 709 luma coefficients).
-#[allow(dead_code)]
 pub(crate) fn rgba_luminance(c: &gdk::RGBA) -> f32 {
     0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
 }
 
 /// Builds a `gdk::RGBA` from 8-bit RGB channels and an alpha in `0.0..=1.0`.
-#[allow(dead_code)]
 pub(crate) fn rgba_u8(r: u8, g: u8, b: u8, a: f32) -> gdk::RGBA {
     gdk::RGBA::new(
         f32::from(r) / 255.0,
@@ -536,7 +528,6 @@ pub(crate) fn rgba_u8(r: u8, g: u8, b: u8, a: f32) -> gdk::RGBA {
 }
 
 /// Whether `buffer`'s style scheme is dark (its `text` background, else the system style).
-#[allow(dead_code)]
 pub(crate) fn buffer_is_dark(buffer: &sourceview5::Buffer) -> bool {
     let background = buffer
         .style_scheme()
@@ -550,10 +541,7 @@ pub(crate) fn buffer_is_dark(buffer: &sourceview5::Buffer) -> bool {
     }
 }
 
-/// Whether `s` ends with a backslash that is not itself escaped.
-pub(crate) fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
-}
+pub(crate) use lemma_core::ends_with_unescaped_backslash;
 
 /// The leading spaces and tabs of `line`.
 pub(crate) fn indent_of(line: &str) -> &str {
@@ -561,7 +549,6 @@ pub(crate) fn indent_of(line: &str) -> &str {
 }
 
 /// Clamps `rect` to a `width` × `height` view so popovers pointing at it stay on screen.
-#[allow(dead_code)]
 pub(crate) fn clamp_rect_to_view(rect: gdk::Rectangle, width: i32, height: i32) -> gdk::Rectangle {
     let x = rect.x().clamp(0, (width - 1).max(0));
     let y = rect.y().clamp(0, (height - 1).max(0));

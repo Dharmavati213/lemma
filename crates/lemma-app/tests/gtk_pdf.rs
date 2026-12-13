@@ -104,6 +104,10 @@ fn main() -> ExitCode {
         ("a_missing_latexmk_is_explained_once", missing_latexmk),
         ("clean_build_files_and_rebuild", clean_and_rebuild),
         (
+            "rstex_builds_in_window_and_renders_pdf",
+            rstex_builds_in_window,
+        ),
+        (
             "a_stop_reaches_a_build_that_just_started",
             a_stop_reaches_a_build_that_just_started,
         ),
@@ -1747,6 +1751,7 @@ fn save_build_diagnostics() {
         );
     };
     let mut config = config();
+    config.build.compiler = lemma_config::BuildCompiler::Latexmk;
     config.build.on_save = true;
     let state = window(&dir, config);
     let editor = open(&state, &dir.join("main.tex"));
@@ -1766,7 +1771,7 @@ fn save_build_diagnostics() {
         outcome.status, outcome.exit_code, outcome.elapsed
     );
     assert_eq!(outcome.status, BuildStatus::Errors);
-    assert_eq!(outcome.exit_code, Some(12));
+    assert!(outcome.has_output(), "exit {:?}", outcome.exit_code);
     // A PDF with errors is shown, so it is the one beside the root too.
     copied(&dir.join(".build/main.pdf"));
     assert!(
@@ -2223,6 +2228,71 @@ fn missing_latexmk() {
     let again = build.toast().expect("explained again");
     assert_eq!(again.title().as_deref(), Some(LATEXMK_MISSING));
     assert!(!missing.exists());
+    state.window.destroy();
+}
+
+/// End-to-end GUI build using rsT (`rstex`): compiles a document, renders the PDF in the preview
+/// pane, shows diagnostics while still reloading the PDF on non-fatal TeX errors, and cleans +
+/// rebuilds cleanly via `win.clean-build`. Skipped when `rstex` is not installed.
+fn rstex_builds_in_window() {
+    let rstex = std::env::var_os("RSTEX")
+        .map(PathBuf::from)
+        .and_then(|p| lemma_build::resolve_rstex(&p))
+        .or_else(|| lemma_build::resolve_rstex(Path::new("rstex")));
+    let Some(rstex) = rstex else {
+        eprintln!("SKIP: rstex not found");
+        return;
+    };
+    let dir = common::temp_dir("rstex-gui");
+    let main = dir.join("main.tex");
+    std::fs::write(
+        &main,
+        "\\documentclass{article}\n\\begin{document}\nHello from rsT.\n\\end{document}\n",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.build.compiler = lemma_config::BuildCompiler::Rstex;
+    cfg.build.rstex = rstex;
+    let state = window(&dir, cfg);
+    open(&state, &main);
+    let build = state.build.get().unwrap();
+    let pdf = state.pdf.get().unwrap();
+    let outcomes = record_outcomes(&state);
+    let built = |n: usize| common::pump_until(TIMEOUT, || outcomes.borrow().len() == n);
+
+    build.request(Reason::Manual);
+    built(1);
+    assert_eq!(outcomes.borrow()[0].status, BuildStatus::Success);
+    assert!(outcomes.borrow()[0].has_output());
+    assert!(dir.join(".build/main.rstex.log").is_file());
+    assert!(
+        dir.join("main.pdf").is_file(),
+        "copy_pdf copies next to root"
+    );
+    common::pump_until(TIMEOUT, || {
+        pdf.shows_requested() && pdf.view().page_count() == 1
+    });
+
+    // Non-fatal TeX error still reports diagnostics AND reloads the PDF (has_output).
+    let editor = state.active_editor().unwrap();
+    editor.buffer().set_text(
+        "\\documentclass{article}\n\\begin{document}\nHello \\undefinedrstexcmd world.\n\\end{document}\n",
+    );
+    build.request(Reason::Manual);
+    built(2);
+    assert_eq!(outcomes.borrow()[1].status, BuildStatus::Errors);
+    assert!(outcomes.borrow()[1].has_output());
+    let (errors, _, _) = build.diagnostics().counts();
+    assert!(errors >= 1, "expected diagnostic error");
+
+    // Clean Build Files and Rebuild succeeds with rsT.
+    editor.buffer().set_text(
+        "\\documentclass{article}\n\\begin{document}\nClean rebuild OK.\n\\end{document}\n",
+    );
+    gio::prelude::ActionGroupExt::activate_action(&state.window, "clean-build", None);
+    built(3);
+    assert_eq!(outcomes.borrow()[2].status, BuildStatus::Success);
+    assert_eq!(build.diagnostics().counts().0, 0);
     state.window.destroy();
 }
 

@@ -589,6 +589,34 @@ Red: $\\color{red} \\sum_{i=1}^n i^2$.\n\\begin{tikzcd}\nA \\arrow[r, \"f\"] & B
 }
 
 #[test]
+fn rstex_renders_math_and_tikzcd_with_format_cache() {
+    let rstex = std::env::var_os("RSTEX")
+        .map(PathBuf::from)
+        .and_then(|p| lemma_build::resolve_rstex(&p))
+        .or_else(|| lemma_build::resolve_rstex(Path::new("rstex")));
+    let Some(rstex) = rstex else {
+        eprintln!("SKIP: rstex not found");
+        return;
+    };
+    let (proj, cache) = project("rstex-preview");
+    let main = proj.join("main.tex");
+    let previewer = Previewer::new(&cache).with_rstex(Some(rstex));
+
+    let first = previewer.render(&job(&main, &main, "\\cO_X"));
+    let img = image(&first);
+    assert!(img.width > 0 && img.height > 0);
+    assert_eq!(first.route, Some(Route::Format));
+    assert!(first.format_built);
+
+    // Second render reuses the dumped rsT format.
+    let second = previewer.render(&job(&main, &main, "\\mathrm{QCoh}(S)\\longrightarrow"));
+    let img2 = image(&second);
+    assert!(img2.width > 0 && img2.height > 0);
+    assert_eq!(second.route, Some(Route::Format));
+    assert!(!second.format_built);
+}
+
+#[test]
 fn a_missing_engine_is_reported() {
     let dir = temp("missing");
     let mut previewer = Previewer::new(dir.join("cache"));
