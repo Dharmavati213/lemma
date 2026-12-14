@@ -1,28 +1,4 @@
-//! The main window: layout, window actions, editor tabs and the status bar.
-//!
-//! ```text
-//! ┌ header: [sidebar][open][save]   main.tex — ~/proj   [review][state][build][pdf][agent][menu] ┐
-//! ├ banner (hidden) ─────────────────────────────────────────────────────────────────────────────┤
-//! │ sidebar        │ tab bar                          │ PDF pane          │ agent pane (hidden)  │
-//! │ Outline        │ find bar (hidden)                │ [strip] PDF view  │                      │
-//! │ Changes        │ editor (TexView)                 │                   │                      │
-//! │ Problems       │                                  │                   │                      │
-//! │ Search         │                                  │                   │                      │
-//! ├ status: file · vim command · mode · [words] · Ln, Col · build ───────────────────────────────┤
-//! ```
-//!
-//! [`WindowState`] holds the window's widgets; the feature modules (`build_ui`,
-//! `pdf::pdf_controller`, `review_ui`, `diagnostics_panel`, `changes_panel`, from M2
-//! `review_persist`, `agent::*` and the per-editor `editor::*` hooks, and the M3 modules) get it
-//! in their `install` and `attach` hooks and fill in their slots.
-//!
-//! M3 (WP3.0) adds the Search page and the PDF strip slots, the word-count slot in the status
-//! bar, the M3 actions (each runs its module's function; defaults in `app::DEFAULT_ACCELS`),
-//! the session hooks ([`WindowState::session_changed`], `session::save` on close) and
-//! [`WindowState::edit_config_file`] for Preferences.
-//!
-//! The find bar of the active editor (`find_bar`) sits in [`WindowState::find_slot`], between the
-//! tab bar and the editors.
+//! Main window: layout, actions, editor tabs, saving, session triggers, and status bar.
 
 mod layout;
 
@@ -39,341 +15,268 @@ use crate::pdf::pdf_controller::{self, PdfController};
 use crate::review_ui::{self, ReviewController};
 use crate::saver::SaveError;
 use crate::settings::{self, ConfigFile, LiveConfig, Settings, SettingsFiles};
+use crate::ui::{Debouncer, IdleCoalescer, add_action};
+use crate::weak_cb;
 use crate::workspace::{Workspace, normalize};
-use crate::{changes_panel, diagnostics_panel, file_commands, review_persist};
 use crate::{
-    find_bar, git_gutter, history_ui, labels, lint, outline_panel, palette, pdf, prefs, quick_open,
-    search_panel, session, shortcuts, wordcount,
+    changes_panel, diagnostics_panel, file_commands, find_bar, git_gutter, history_ui, labels,
+    lint, outline_panel, palette, pdf, prefs, quick_open, review_persist, search_panel, session,
+    shortcuts, wordcount,
 };
 use adw::prelude::*;
 use lemma_config::{Config, Paths, PromptTemplate};
 use lemma_snippets::SnippetSet;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Name of the Files page of [`Sidebar::stack`].
 pub const PAGE_FILES: &str = "files";
-/// Name of the Outline page of [`Sidebar::stack`].
 pub const PAGE_OUTLINE: &str = "outline";
-/// Name of the References / Library page of [`Sidebar::stack`].
 pub const PAGE_REFERENCES: &str = "references";
-/// Name of the Changes page of [`Sidebar::stack`].
 pub const PAGE_CHANGES: &str = "changes";
-/// Name of the Problems page of [`Sidebar::stack`].
 pub const PAGE_PROBLEMS: &str = "problems";
-/// Name of the Search page of [`Sidebar::stack`] (project search, M3).
 pub const PAGE_SEARCH: &str = "search";
 
-/// Header-bar widgets.
-pub struct Header {
-    pub bar: adw::HeaderBar,
-    /// Active document name (title) and project directory (subtitle).
-    pub title: adw::WindowTitle,
-    /// Open split button (primary click opens a file; dropdown holds recent projects, New File,
-    /// Open Folder, and New from Template).
-    pub open_button: adw::SplitButton,
-    /// Runs `win.save`; highlighted with `.accent` while the active document has unsaved changes.
-    pub save_button: gtk::Button,
-    /// Runs `win.build` / `win.stop-build` with a dropdown for build and PDF actions.
-    pub build_button: adw::SplitButton,
-    /// Slot next to the build button for the build state (spinner, ✓, error count). Empty in M0.
-    pub build_indicator: adw::Bin,
-    /// Slot for the review summary ("3 files · 7 hunks"). Empty in M0.
-    pub review_summary: adw::Bin,
-    /// The main menu (the header's menu button), in sections.
-    pub menu: gio::Menu,
-    /// Its file section (New File, Save As, Save All, Close Tab); local history adds "Restore
-    /// from History…".
-    pub menu_files: gio::Menu,
-    /// Its navigation section (M3: Command Palette, Go to File, Find in Project).
-    pub menu_go: gio::Menu,
-    /// Its view section (Vim Mode, Sidebar, PDF Preview, PDF in Separate Window, Agent Panel);
-    /// spell checking adds "Check Spelling".
-    pub menu_view: gio::Menu,
+pub const SESSION_DEBOUNCE: Duration = Duration::from_secs(2);
+pub const CLOSED_TAB_TRIM_DELAY: Duration = Duration::from_secs(1);
+pub const INACTIVE_TRIM_DELAY: Duration = Duration::from_secs(60);
+
+const PDF_SEARCH_ACTION: &str = "pdf-search";
+const EDITOR_ACTIONS: [&str; 5] = [
+    "find",
+    "find-replace",
+    "find-next",
+    "find-prev",
+    "goto-line",
+];
+
+macro_rules! set {
+    ($w:expr; $($m:ident($($a:expr),*)),* $(,)?) => {{ let w = $w; $(w.$m($($a),*);)* w }};
 }
 
-/// The left sidebar: a stack with Files, Outline, Changes, Problems and Search pages (the
-/// switcher shows their icons). Each page is an `adw::Bin` whose panel fills it on install.
-pub struct Sidebar {
-    pub split: adw::OverlaySplitView,
-    pub stack: adw::ViewStack,
-    pub files: adw::Bin,
-    pub outline: adw::Bin,
-    pub references: adw::Bin,
-    pub changes: adw::Bin,
-    pub problems: adw::Bin,
-    /// Project search and replace (WP3.6).
-    pub search: adw::Bin,
+macro_rules! pub_structs {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident: $t:ty),* $(,)? })*) => {
+        $($(#[$m])* $vis struct $name { $($fvis $f: $t),* })*
+    };
 }
 
-impl Sidebar {
-    /// Shows the sidebar with page `name` (one of [`PAGE_FILES`], [`PAGE_OUTLINE`],
-    /// [`PAGE_CHANGES`], [`PAGE_PROBLEMS`] and [`PAGE_SEARCH`]).
-    pub fn show_page(&self, name: &str) {
-        self.stack.set_visible_child_name(name);
-        self.split.set_show_sidebar(true);
-    }
-
-    /// Hides the sidebar while it is an overlay (in a narrow window), so the editor it covers can
-    /// be seen after navigating from one of its pages.
-    pub fn dismiss_overlay(&self) {
-        if self.split.is_collapsed() {
-            self.split.set_show_sidebar(false);
-        }
-    }
+macro_rules! one_liners {
+    ($($it:tt)*) => { $($it)* };
 }
 
-/// The PDF pane's collapsible left strip for page thumbnails and bookmarks (M3, WP3.4): hidden
-/// unless `[pdf] thumbnails`; `win.toggle-pdf-sidebar` (the `toggle` button, which the PDF
-/// controller puts at the start of its toolbar) shows and hides it.
-pub struct PdfSidebar {
-    /// Its content is the PDF view (set by `pdf_controller::install`).
-    pub split: adw::OverlaySplitView,
-    /// Holds a placeholder until WP3.4 sets the strip.
-    pub slot: adw::Bin,
-    pub toggle: gtk::ToggleButton,
+macro_rules! run_all {
+    ($($s:tt)*) => { $($s)* };
 }
 
-/// The right sidebar for the agent panel (hidden by default), and the window's agent.
-pub struct AgentPane {
-    pub split: adw::OverlaySplitView,
-    pub slot: adw::Bin,
-    /// The window's agent (set right after the M1 install hooks; see `agent`).
-    pub controller: OnceCell<Rc<AgentController>>,
-}
-
-/// The slim status bar at the bottom of the window.
-pub struct StatusBar {
-    pub bar: gtk::Box,
-    /// Path of the active document relative to the project root, with `•` when modified.
-    pub file: gtk::Label,
-    /// Vim command line or pending keys.
-    pub vim_command: gtk::Label,
-    /// Vim mode (hidden while Vim is off).
-    pub mode: gtk::Label,
-    /// Selection summary (`42 sel` or `3 lines`), hidden when nothing is selected.
-    pub selection: gtk::Label,
-    /// LaTeX syntactic context (`align* · Display Math`, `proof`, `Prose`) when editing a `.tex`
-    /// file; clickable to change the enclosing environment.
-    pub latex_context: gtk::Label,
-    /// Clickable spell-checking language indicator (`en_US` or `Spell Off`), before `word_count`.
-    pub spell_language: gtk::Label,
-    /// Slot for the word count (WP3.7), hidden until its owner makes it visible.
-    pub word_count: adw::Bin,
-    /// `Ln 12, Col 5`.
-    pub position: gtk::Label,
-    /// Build status text (WP1.6 updates it).
-    pub build: gtk::Label,
-}
-
-/// Recent-projects section and quick-start widgets inside the empty-window welcome view.
-pub(crate) struct WelcomeRecent {
-    pub group: adw::PreferencesGroup,
-    pub list: gtk::ListBox,
-    pub open_button: gtk::Button,
-    pub shortcuts: Vec<(&'static str, adw::ShortcutLabel)>,
-}
-
-/// The Overwrite toast offered for one document (see [`WindowState::offer_overwrite`]).
-struct OverwriteOffer {
-    toast: adw::Toast,
-    doc: Weak<Document>,
-    /// Build again for this reason once the file is overwritten (a build's save was refused).
-    rebuild: Rc<Cell<Option<Reason>>>,
+macro_rules! ed_cb {
+    ($self:expr, $ed:expr, |$s:ident, $e:ident $(, $a:ident)*| $body:expr) => {{
+        let ew = Rc::downgrade($ed);
+        weak_cb!($self, |$s $(, $a)*| { if let Some($e) = ew.upgrade() { $body } })
+    }};
 }
 
 type ConfigChangedFn = dyn Fn(&Rc<WindowState>, ConfigFile);
 type RootChangedFn = dyn Fn(&Rc<WindowState>);
-/// A test hook for [`WindowState::send_notification`]: `(id, notification)`.
 pub type NotificationHook = dyn Fn(&str, &gio::Notification);
 
-/// Everything one window consists of. Shared as `Rc<WindowState>`; widget callbacks hold weak
-/// references.
-pub struct WindowState {
-    pub app: adw::Application,
-    pub window: adw::ApplicationWindow,
-    /// The configuration, always the current one: reloads of `config.toml` replace it (see
-    /// [`WindowState::set_config`] and [`WindowState::connect_config_changed`]).
-    pub config: LiveConfig,
-    pub paths: Option<Paths>,
-    pub workspace: Rc<Workspace>,
-    pub toasts: adw::ToastOverlay,
-    /// Hidden by default; the review controller uses it for "Claude changed 3 files · 7 hunks".
-    pub banner: adw::Banner,
-    pub header: Header,
-    pub sidebar: Sidebar,
-    pub agent: AgentPane,
-    /// Editor area (start) | PDF pane (end).
-    pub paned: gtk::Paned,
-    /// Slot for the PDF view; holds a placeholder until WP1.6 sets its view.
-    pub pdf_pane: adw::Bin,
-    /// The PDF pane's strip of thumbnails and bookmarks (M3).
-    pub pdf_sidebar: PdfSidebar,
-    pub tab_view: adw::TabView,
-    pub tab_bar: adw::TabBar,
-    pub tab_overview: adw::TabOverview,
-    /// Slot for the find bar (`find_bar::install` fills it), between the tab bar and the editors.
-    pub find_slot: adw::Bin,
-    pub status: StatusBar,
-    /// True for runs that quit by themselves (`--quit-after-ms`) and for tests: nobody can answer
-    /// a dialog, so none is shown (unsaved changes are not asked about).
-    pub scripted: bool,
-    /// Set by `build_ui::install`.
-    pub build: OnceCell<BuildController>,
-    /// Set by `review_ui::install`.
-    pub review: OnceCell<ReviewController>,
-    /// Set by `pdf_controller::install`.
-    pub pdf: OnceCell<PdfController>,
-    /// The window-wide section of every editor's context menu (quick actions, WP2.5); appended
-    /// to each `Editor::extra_menu`.
-    pub editor_menu: gio::Menu,
-    /// Shared immutable `"_Show in PDF"` section prepended to every editor's `extra_menu`.
-    editor_pdf_menu: gio::Menu,
-    editors: RefCell<Vec<Rc<Editor>>>,
-    editor_stack: gtk::Stack,
-    pub(crate) welcome_recent: WelcomeRecent,
-    /// Documents are opening (see [`WindowState::set_opening`]).
-    opening: Cell<bool>,
-    vim_enabled: Cell<bool>,
-    /// The keyboard focus is in an editor or the find bar (see [`WindowState::focus_moved`]).
-    editor_focused: Cell<bool>,
-    close_confirmed: Cell<bool>,
-    /// "Save changes?" dialogs waiting for an answer (see [`WindowState::is_asking`]).
-    asking: Cell<u32>,
-    /// `None` until set: the defaults.
-    snippets: RefCell<Option<Rc<SnippetSet>>>,
-    /// `None` until set: the defaults.
-    prompts: RefCell<Option<Rc<Vec<PromptTemplate>>>>,
-    config_hooks: Hooks<ConfigChangedFn>,
-    root_hooks: Hooks<RootChangedFn>,
-    notification_hook: RefCell<Option<Box<NotificationHook>>>,
-    focus_override: Cell<Option<bool>>,
-    /// Set by [`WindowState::pin_root`]: opening a document never moves the project root.
-    root_pinned: Cell<bool>,
-    /// The Overwrite toast shown (or queued) per document path: at most one each.
-    overwrite_offers: RefCell<HashMap<PathBuf, OverwriteOffer>>,
-    /// Runs [`WindowState::trim_memory`] once the window has been in the background for
-    /// `trim_delay`.
-    trim_timer: RefCell<Option<glib::SourceId>>,
-    trim_delay: Cell<Duration>,
-    /// Returns the memory of closed tabs to the system (`closed_tab_trim_delay` after a close).
-    heap_trim: RefCell<Option<glib::SourceId>>,
-    closed_tab_trim_delay: Cell<Duration>,
-    /// The settings files the app reads (`None` without a home directory; set by the app).
-    settings_files: RefCell<Option<SettingsFiles>>,
-    /// Saves the session [`SessionTiming::debounce`] after the last change.
-    session_timer: RefCell<Option<glib::SourceId>>,
-    session: SessionTiming,
-    /// Recently closed file paths (most recent last, capped at 20) for Reopen Closed Tab.
-    closed_tabs: RefCell<Vec<PathBuf>>,
-    /// Saved `(sidebar, pdf, agent)` visibility while Focus Mode (`win.toggle-focus-mode`) is on.
-    focus_saved_panes: Cell<Option<(bool, bool, bool)>>,
+pub_structs! {
+    pub struct Header {
+        pub bar: adw::HeaderBar, pub title: adw::WindowTitle, pub open_button: adw::SplitButton,
+        pub save_button: gtk::Button, pub build_button: adw::SplitButton, pub build_indicator: adw::Bin,
+        pub review_summary: adw::Bin, pub menu: gio::Menu, pub menu_files: gio::Menu,
+        pub menu_go: gio::Menu, pub menu_view: gio::Menu,
+    }
+    pub struct Sidebar {
+        pub split: adw::OverlaySplitView, pub stack: adw::ViewStack, pub files: adw::Bin,
+        pub outline: adw::Bin, pub references: adw::Bin, pub changes: adw::Bin,
+        pub problems: adw::Bin, pub search: adw::Bin,
+    }
+    pub struct PdfSidebar { pub split: adw::OverlaySplitView, pub slot: adw::Bin, pub toggle: gtk::ToggleButton }
+    pub struct AgentPane { pub split: adw::OverlaySplitView, pub slot: adw::Bin, pub controller: OnceCell<Rc<AgentController>> }
+    pub struct StatusBar {
+        pub bar: gtk::Box, pub file: gtk::Label, pub vim_command: gtk::Label, pub mode: gtk::Label,
+        pub selection: gtk::Label, pub latex_context: gtk::Label, pub spell_language: gtk::Label,
+        pub word_count: adw::Bin, pub position: gtk::Label, pub build: gtk::Label,
+    }
+    pub(crate) struct WelcomeRecent {
+        pub group: adw::PreferencesGroup, pub list: gtk::ListBox,
+        pub open_button: gtk::Button, pub shortcuts: Vec<(&'static str, adw::ShortcutLabel)>,
+    }
+    struct OverwriteOffer { toast: adw::Toast, doc: Weak<Document>, rebuild: Rc<Cell<Option<Reason>>> }
+    #[derive(Default)]
+    struct StatusCache {
+        pos: Cell<Option<(u32, u32)>>, sel: Cell<(i32, u32)>,
+        latex_ctx: RefCell<Option<(String, bool)>>, ctx_idle: IdleCoalescer,
+    }
+    #[derive(Default)]
+    struct Inner {
+        editors: RefCell<Vec<Rc<Editor>>>, opening: Cell<bool>, vim_enabled: Cell<bool>,
+        editor_focused: Cell<bool>, close_confirmed: Cell<bool>, asking: Cell<u32>,
+        snippets: RefCell<Option<Rc<SnippetSet>>>, prompts: RefCell<Option<Rc<Vec<PromptTemplate>>>>,
+        config_hooks: Hooks<ConfigChangedFn>, root_hooks: Hooks<RootChangedFn>,
+        notification_hook: RefCell<Option<Box<NotificationHook>>>, focus_override: Cell<Option<bool>>,
+        root_pinned: Cell<bool>, overwrite_offers: RefCell<HashMap<PathBuf, OverwriteOffer>>,
+        trim_timer: RefCell<Option<glib::SourceId>>, trim_delay: Cell<Duration>,
+        heap_trim: RefCell<Option<glib::SourceId>>, closed_tab_trim_delay: Cell<Duration>,
+        settings_files: RefCell<Option<SettingsFiles>>, session_debouncer: Debouncer,
+        session_autosave: Cell<Option<bool>>, session_debounce: Cell<Duration>,
+        closed_tabs: RefCell<Vec<PathBuf>>, focus_saved_panes: Cell<Option<(bool, bool, bool)>>,
+        status_cache: StatusCache,
+    }
+    pub struct WindowState {
+        pub app: adw::Application, pub window: adw::ApplicationWindow, pub config: LiveConfig,
+        pub paths: Option<Paths>, pub workspace: Rc<Workspace>, pub toasts: adw::ToastOverlay,
+        pub banner: adw::Banner, pub header: Header, pub sidebar: Sidebar, pub agent: AgentPane,
+        pub paned: gtk::Paned, pub pdf_pane: adw::Bin, pub pdf_sidebar: PdfSidebar,
+        pub tab_view: adw::TabView, pub tab_bar: adw::TabBar, pub tab_overview: adw::TabOverview,
+        pub find_slot: adw::Bin, pub status: StatusBar, pub scripted: bool,
+        pub build: OnceCell<BuildController>, pub review: OnceCell<ReviewController>,
+        pub pdf: OnceCell<PdfController>, pub editor_menu: gio::Menu,
+        editor_pdf_menu: gio::Menu, editor_stack: gtk::Stack,
+        pub(crate) welcome_recent: WelcomeRecent, inner: Inner,
+    }
 }
 
-/// When the session is saved (see [`WindowState::session_changed`]).
-struct SessionTiming {
-    /// `None`: the default ([`WindowState::session_saves_enabled`]).
-    autosave: Cell<Option<bool>>,
-    debounce: Cell<Duration>,
-    /// When the session last became dirty, for deadline-based debouncing.
-    last_dirty: Cell<Option<Instant>>,
+impl Sidebar {
+    one_liners! {
+        pub fn show_page(&self, name: &str) { self.stack.set_visible_child_name(name); self.split.set_show_sidebar(true) }
+        pub fn dismiss_overlay(&self) { if self.split.is_collapsed() { self.split.set_show_sidebar(false); } }
+    }
 }
 
-/// How long after the last change the shell saves the session.
-pub const SESSION_DEBOUNCE: Duration = Duration::from_secs(2);
-
-/// How long after a tab closes the allocator gives the memory it freed back to the system
-/// (several closes in a row are handled once).
-pub const CLOSED_TAB_TRIM_DELAY: Duration = Duration::from_secs(1);
-
-/// How long a window stays in the background before it gives memory back
-/// ([`WindowState::trim_memory`], ARCHITECTURE §7).
-pub const INACTIVE_TRIM_DELAY: Duration = Duration::from_secs(60);
-
-/// The user's answer to "save changes?".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveChoice {
     Save,
     Discard,
     Cancel,
 }
 
-/// Counts a "Save changes?" dialog while it waits for an answer and the answer is carried out
-/// (see [`WindowState::is_asking`]), also when the wait is dropped with the window.
 struct Asking<'a>(&'a Cell<u32>);
-
 impl<'a> Asking<'a> {
-    fn begin(count: &'a Cell<u32>) -> Self {
-        count.set(count.get() + 1);
-        Self(count)
+    fn begin(c: &'a Cell<u32>) -> Self {
+        c.set(c.get() + 1);
+        Self(c)
     }
 }
-
 impl Drop for Asking<'_> {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
     }
 }
 
-/// The versions of documents when a save the user asked for in "Save changes?" began.
 struct Versions(Vec<(Weak<Document>, u64)>);
-
 impl Versions {
     fn of(docs: &[DocRef]) -> Self {
         Self(
             docs.iter()
-                .map(|doc| (Rc::downgrade(doc), doc.version()))
+                .map(|d| (Rc::downgrade(d), d.version()))
                 .collect(),
         )
     }
-
-    /// True when one of `docs` has unsaved changes made since: a save writes the text a
-    /// document has when its write starts, so what was typed during the write is not on disk.
-    /// (A document still marked unsaved at the version it had is saved: Vim's insert mode only
-    /// puts the mark off until the insert ends.)
     fn edited_since(&self, docs: &[DocRef]) -> bool {
-        docs.iter().filter(|doc| doc.is_dirty()).any(|doc| {
+        docs.iter().filter(|d| d.is_dirty()).any(|d| {
             !self
                 .0
                 .iter()
-                .any(|(d, v)| std::ptr::eq(d.as_ptr(), Rc::as_ptr(doc)) && *v == doc.version())
+                .any(|(w, v)| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d)) && *v == d.version())
         })
     }
 }
 
 impl WindowState {
-    /// Builds a window for `workspace`, installs its actions and the hooks of later work packages.
-    /// The window is not presented yet.
-    pub fn new(
-        app: &adw::Application,
-        config: Rc<Config>,
-        paths: Option<Paths>,
-        workspace: Rc<Workspace>,
-        scripted: bool,
-    ) -> Rc<Self> {
-        Self::build(app, config, None, paths, workspace, scripted)
-    }
-
-    /// [`WindowState::new`] with all of `settings` (the app passes what it read from the
-    /// settings files), so the install hooks already see the user's snippets and prompts.
-    pub fn new_with_settings(
-        app: &adw::Application,
-        settings: &Settings,
-        paths: Option<Paths>,
-        workspace: Rc<Workspace>,
-        scripted: bool,
-    ) -> Rc<Self> {
-        Self::build(
-            app,
-            settings.config.clone(),
-            Some(settings),
-            paths,
-            workspace,
-            scripted,
-        )
+    one_liners! {
+        pub fn new(app: &adw::Application, cfg: Rc<Config>, paths: Option<Paths>, ws: Rc<Workspace>, sc: bool) -> Rc<Self> { Self::build(app, cfg, None, paths, ws, sc) }
+        pub fn new_with_settings(app: &adw::Application, st: &Settings, paths: Option<Paths>, ws: Rc<Workspace>, sc: bool) -> Rc<Self> { Self::build(app, st.config.clone(), Some(st), paths, ws, sc) }
+        pub fn agent_controller(&self) -> Option<&Rc<AgentController>> { self.agent.controller.get() }
+        pub fn pin_root(&self) { self.inner.root_pinned.set(true) }
+        pub fn unpin_root(&self) { self.inner.root_pinned.set(false) }
+        pub(crate) fn is_root_pinned(&self) -> bool { self.inner.root_pinned.get() }
+        pub fn opens_inside_root(&self, p: &Path) -> bool { normalize(p).starts_with(self.workspace.root().path()) || self.workspace.is_empty() }
+        pub fn editors(&self) -> Vec<Rc<Editor>> { self.inner.editors.borrow().clone() }
+        pub fn active_editor(&self) -> Option<Rc<Editor>> { self.editor_for_widget(&self.tab_view.selected_page()?.child()) }
+        pub fn editor_for(&self, doc: &DocRef) -> Option<Rc<Editor>> { self.inner.editors.borrow().iter().find(|e| Rc::ptr_eq(e.document(), doc)).cloned() }
+        fn editor_for_widget(&self, w: &gtk::Widget) -> Option<Rc<Editor>> { self.inner.editors.borrow().iter().find(|e| e.widget().upcast_ref::<gtk::Widget>() == w).cloned() }
+        pub fn editor_page(&self) -> Option<glib::GString> { self.editor_stack.visible_child_name() }
+        pub(crate) fn page_of(&self, ed: &Editor) -> Option<adw::TabPage> { ed.widget().is_ancestor(&self.tab_view).then(|| self.tab_view.page(ed.widget())) }
+        fn is_active(&self, ed: &Rc<Editor>) -> bool { self.active_editor().is_some_and(|a| Rc::ptr_eq(&a, ed)) }
+        fn is_workspace_doc(&self, d: &DocRef) -> bool { self.workspace.get(d.path()).is_some_and(|x| Rc::ptr_eq(&x, d)) }
+        pub fn save_active(self: &Rc<Self>) { if let Some(ed) = self.active_editor() { self.save_document(ed.document()); } }
+        pub fn save_document(self: &Rc<Self>, doc: &DocRef) { self.user_save(doc, false) }
+        pub fn save_all(self: &Rc<Self>) { self.save_all_then(|_| {}) }
+        pub fn offer_overwrite(self: &Rc<Self>, doc: &DocRef) { self.offer_overwrite_with(doc, None) }
+        pub fn offer_overwrite_and_build(self: &Rc<Self>, doc: &DocRef, r: Reason) { self.offer_overwrite_with(doc, Some(r)) }
+        pub fn request_build(&self, r: Reason) { if let Some(b) = self.build.get() { b.request(r); } }
+        pub fn toast(&self, msg: &str) { self.toasts.add_toast(set! { adw::Toast::new(msg); set_use_markup(false) }) }
+        pub fn snippets(&self) -> Rc<SnippetSet> { self.inner.snippets.borrow_mut().get_or_insert_with(|| Rc::new(SnippetSet::defaults())).clone() }
+        pub fn set_snippets(self: &Rc<Self>, s: Rc<SnippetSet>) { self.inner.snippets.replace(Some(s)); self.notify_config_changed(ConfigFile::Snippets) }
+        pub fn prompts(&self) -> Rc<Vec<PromptTemplate>> { self.inner.prompts.borrow_mut().get_or_insert_with(|| Rc::new(lemma_config::default_prompts())).clone() }
+        pub fn set_prompts(self: &Rc<Self>, p: Rc<Vec<PromptTemplate>>) { if self.inner.prompts.borrow().as_ref() != Some(&p) { self.inner.prompts.replace(Some(p)); self.notify_config_changed(ConfigFile::Prompts); } }
+        pub fn connect_config_changed(&self, f: impl Fn(&Rc<WindowState>, ConfigFile) + 'static) -> HookId { self.inner.config_hooks.add(Rc::new(f)) }
+        pub fn connect_root_changed(&self, f: impl Fn(&Rc<WindowState>) + 'static) -> HookId { self.inner.root_hooks.add(Rc::new(f)) }
+        pub fn disconnect(&self, id: HookId) { let _ = self.inner.config_hooks.remove(id) || self.inner.root_hooks.remove(id); }
+        fn notify_config_changed(self: &Rc<Self>, f: ConfigFile) { self.inner.config_hooks.snapshot().iter().for_each(|h| h(self, f)) }
+        pub fn set_closed_tab_trim_delay(&self, d: Duration) { self.inner.closed_tab_trim_delay.set(d) }
+        pub fn set_trim_delay(&self, d: Duration) { self.inner.trim_delay.set(d) }
+        pub fn window_focused(&self) -> bool { self.inner.focus_override.get().unwrap_or_else(|| self.window.is_active()) }
+        pub fn set_focus_override(&self, f: Option<bool>) { self.inner.focus_override.set(f) }
+        pub fn set_notification_hook(&self, h: Option<Box<NotificationHook>>) { self.inner.notification_hook.replace(h); }
+        pub fn vim_enabled(&self) -> bool { self.inner.vim_enabled.get() }
+        pub fn session_saves_enabled(&self) -> bool { self.inner.session_autosave.get().unwrap_or(!self.scripted && self.paths.is_some()) && self.config.session.restore }
+        pub fn set_session_autosave(&self, on: Option<bool>) { self.inner.session_autosave.set(on); if on == Some(false) { self.cancel_session_save(); } }
+        pub fn set_session_debounce(&self, d: Duration) { self.inner.session_debounce.set(d) }
+        pub fn session_save_pending(&self) -> bool { self.inner.session_debouncer.is_pending() }
+        pub fn save_session_now(self: &Rc<Self>) { self.cancel_session_save(); if self.session_saves_enabled() { session::save(self); } }
+        fn cancel_session_save(&self) { self.inner.session_debouncer.cancel() }
+        pub fn set_settings_files(&self, f: Option<SettingsFiles>) { self.inner.settings_files.replace(f); }
+        pub fn config_file(&self) -> Option<PathBuf> { self.inner.settings_files.borrow().as_ref().map(|f| f.config.clone()) }
+        pub fn is_closing(&self) -> bool { self.inner.close_confirmed.get() }
+        pub fn is_asking(&self) -> bool { self.inner.asking.get() > 0 }
+        fn relative_path(&self, p: &Path) -> String { self.workspace.root().relative(p).unwrap_or(p).display().to_string() }
+        fn root_display(&self) -> String { crate::fsutil::tilde_path(self.workspace.root().path()) }
+        pub fn set_opening(&self, opening: bool) { self.inner.opening.set(opening); self.show_editor_page() }
+        pub fn select_editor(&self, ed: &Editor) { if let Some(p) = self.page_of(ed) { self.tab_view.set_selected_page(&p); ed.view().grab_focus(); } }
+        pub fn set_sidebar_badge(&self, name: &str, count: u32, attn: bool) { if let Some(c) = self.sidebar.stack.child_by_name(name) { set! { self.sidebar.stack.page(&c); set_badge_number(count), set_needs_attention(attn) }; } }
+        fn lookup_simple(&self, name: &str) -> Option<gio::SimpleAction> { self.window.lookup_action(name)?.downcast().ok() }
+        fn set_action_enabled(&self, name: &str, on: bool) { if let Some(a) = self.lookup_simple(name) { a.set_enabled(on); } }
+        fn set_action_state(&self, name: &str, on: bool) { if let Some(a) = self.lookup_simple(name) { a.set_state(&on.into()); } }
+        fn after_saves(&self) { if self.build.get().map_or(self.config.build.on_save, BuildController::auto_build_enabled) { self.request_build(Reason::Save); } }
+        fn after_user_save(self: &Rc<Self>, doc: &DocRef, r: Result<(), SaveError>) { if self.report_user_save(doc, r) { self.after_saves(); } }
+        fn withdraw_overwrite_at(&self, p: &Path) { let o = self.inner.overwrite_offers.borrow_mut().remove(p); if let Some(o) = o { o.toast.dismiss(); } }
+        fn withdraw_overwrite(&self, d: &Document) { let m = self.inner.overwrite_offers.borrow().get(d.path()).is_some_and(|o| std::ptr::eq(o.doc.as_ptr(), d)); if m { self.withdraw_overwrite_at(d.path()); } }
+        fn spell_enabled(&self) -> bool { self.window.action_state(spell::TOGGLE_ACTION).and_then(|v| v.get::<bool>()).unwrap_or(self.config.spell.enabled) }
+        fn refresh_editor_actions(&self) { let on = self.inner.editor_focused.get() && !self.vim_enabled(); EDITOR_ACTIONS.iter().for_each(|n| self.set_action_enabled(n, on)); }
+        pub fn send_notification(&self, id: &str, n: &gio::Notification) { if let Some(h) = self.inner.notification_hook.borrow().as_ref() { h(id, n); } else if !self.scripted && !offscreen() { self.app.send_notification(Some(id), n); } }
+        pub fn close_other_tabs(&self) { if let Some(sel) = self.tab_view.selected_page() { self.close_pages(|p| p != &sel && !p.is_pinned()); } }
+        fn close_pages(&self, pred: impl Fn(&adw::TabPage) -> bool) { let ps: Vec<_> = (0..self.tab_view.n_pages()).map(|i| self.tab_view.nth_page(i)).filter(pred).collect(); ps.iter().for_each(|p| self.tab_view.close_page(p)); }
+        fn other_file(&self, doc: &Document, path: Option<&str>) -> Option<PathBuf> { let t = normalize(&self.workspace.root().path().join(path.filter(|p| !p.is_empty())?)); (t != doc.path()).then_some(t) }
+        pub fn show_document(self: &Rc<Self>, doc: &DocRef) -> Option<Rc<Editor>> { let ed = self.tab_for(doc)?; self.select_editor(&ed); self.refresh_status(); Some(ed) }
+        pub fn replace_tab(self: &Rc<Self>, old: &Editor, new: &Editor) { if let (Some(op), Some(np)) = (self.page_of(old), self.page_of(new)) { self.tab_view.reorder_page(&np, self.tab_view.page_position(&op)); } self.select_editor(new); self.close_editor(old, true) }
+        pub fn trim_memory(&self) { if let Some(pdf) = self.pdf.get() && !crate::pdf::detach::window(self).is_some_and(|w| w.is_active()) { pdf.view().trim_cache(); pdf.trim(); } crate::heap::trim() }
+        fn close_under_dialogs(&self) -> bool { let open: Vec<adw::Dialog> = self.window.dialogs().iter::<adw::Dialog>().flatten().collect(); open.iter().for_each(adw::Dialog::force_close); self.window.close(); !self.window.is_visible() }
+        pub fn session_changed(self: &Rc<Self>) { if self.session_saves_enabled() && self.inner.focus_saved_panes.get().is_none() { self.inner.session_debouncer.trigger(self.inner.session_debounce.get(), weak_cb!(self, |s| if s.session_saves_enabled() { session::save(&s); })); } }
+        fn schedule_latex_context(self: &Rc<Self>) { self.inner.status_cache.ctx_idle.schedule(glib::Priority::DEFAULT_IDLE, weak_cb!(self, |s| s.apply_latex_context(s.active_editor().as_deref().and_then(latex_context_info)))); }
+        pub(crate) fn offer_switch_project_for_file(&self, path: &Path) { let t = format!("“{}” is outside the current project folder — the agent cannot edit it here", crate::fsutil::display_name(path)); self.toasts.add_toast(set! { toast_btn(&t, "_Switch Project Here", 10); set_action_name(Some("win.switch-project-to-file")) }); }
+        fn on_status_click(self: &Rc<Self>, w: &impl IsA<gtk::Widget>, f: fn(&Rc<WindowState>)) { let c = set! { gtk::GestureClick::new(); set_button(gtk::gdk::BUTTON_PRIMARY) }; c.connect_released(weak_cb!(self, |s, g, n, x, y| if n == 1 && g.widget().is_some_and(|w| w.contains(x, y)) { f(&s); })); w.add_controller(c) }
+        fn spawn_toast<T: 'static>(self: &Rc<Self>, fut: impl Future<Output = Result<T, String>> + 'static) { let w = Rc::downgrade(self); glib::spawn_future_local(async move { if let Err(e) = fut.await && let Some(s) = w.upgrade() { s.toast(&e); } }); }
+        pub fn revert(self: &Rc<Self>, doc: &DocRef) { let d = doc.clone(); self.spawn_toast(async move { d.reload().await }) }
+        fn user_save(self: &Rc<Self>, doc: &DocRef, ow: bool) { let (s, d) = (self.clone(), doc.clone()); glib::spawn_future_local(async move { let r = if ow { d.save_overwriting().await } else { d.save().await }; s.after_user_save(&d, r); }); }
+        fn save_all_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) { let (s, saves) = (self.clone(), self.workspace.save_all_dirty()); glib::spawn_future_local(async move { match saves.await { Ok(()) => { s.after_saves(); then(&s); } Err(f) => s.report_save_failures(f) } }); }
+        pub fn save_documents(self: &Rc<Self>, docs: &[DocRef]) { let saves: Vec<_> = docs.iter().map(|d| (d.clone(), d.save())).collect(); let s = self.clone(); glib::spawn_future_local(async move { let mut ok = false; for (d, f) in saves { ok |= s.report_user_save(&d, f.await); } if ok { s.after_saves(); } }); }
+        pub fn switch_project_root(self: &Rc<Self>, root: lemma_core::ProjectRoot) -> bool { let moved = root.path() != self.workspace.root().path(); self.workspace.set_root(root); if moved { self.refresh_status(); self.inner.root_hooks.snapshot().iter().for_each(|f| f(self)); } moved }
+        pub fn step_tab(&self, fwd: bool) { let n = self.tab_view.n_pages(); if let Some(sel) = (n > 1).then(|| self.tab_view.selected_page()).flatten() { let p = self.tab_view.page_position(&sel); self.tab_view.set_selected_page(&self.tab_view.nth_page(if fwd { (p + 1) % n } else { (p + n - 1) % n })); if let Some(e) = self.active_editor() { e.view().grab_focus(); } } }
+        fn show_editor_page(&self) { let p = if self.tab_view.n_pages() > 0 { "tabs" } else if self.inner.opening.get() { "opening" } else { "empty" }; let ch = self.editor_stack.visible_child_name().as_deref() != Some(p); self.editor_stack.set_visible_child_name(p); if p == "empty" && ch { self.focus_welcome(); } }
+        fn refresh_welcome_shortcuts(&self) { for (a, l) in &self.welcome_recent.shortcuts { let k = self.app.accels_for_action(a).into_iter().next().map(|s| s.to_string()).or_else(|| crate::app::default_accels(a).and_then(|v| v.into_iter().next())).unwrap_or_default(); l.set_accelerator(&k); } }
+        fn refresh_tab_titles(&self) { let eds = self.inner.editors.borrow(); let ps: Vec<&Path> = eds.iter().map(|e| e.document().path()).collect(); for (e, n) in eds.iter().zip(disambiguated_tab_names(&ps)) { if let Some(p) = self.page_of(e) { let t = if e.document().is_dirty() { format!("• {n}") } else { n }; if p.title().as_str() != t { p.set_title(&t); } } } }
+        fn trim_heap_soon(self: &Rc<Self>) { if self.inner.heap_trim.borrow().is_none() { let w = Rc::downgrade(self); self.inner.heap_trim.replace(Some(glib::timeout_add_local_once(self.inner.closed_tab_trim_delay.get(), move || { if let Some(s) = w.upgrade() { s.inner.heap_trim.take(); } crate::heap::trim(); }))); } }
+        fn activity_changed(self: &Rc<Self>, active: bool) {
+            if let Some(t) = self.inner.trim_timer.take() { t.remove(); }
+            if !active { self.inner.trim_timer.replace(Some(glib::timeout_add_local_once(self.inner.trim_delay.get(), weak_cb!(self, |s| { s.inner.trim_timer.take(); s.trim_memory(); })))); }
+        }
+        pub fn set_vim_enabled(self: &Rc<Self>, on: bool) { self.inner.vim_enabled.set(on); self.set_action_state("toggle-vim", on); for ed in self.editors() { if on { self.enable_vim_on(&ed); } else { ed.disable_vim(); } } self.refresh_vim_status(); self.refresh_editor_actions(); }
+        fn focus_moved(&self, focus: Option<&gtk::Widget>) { if let Some(f) = focus && f.ancestor(gtk::Popover::static_type()).is_none() && f.ancestor(adw::Dialog::static_type()).is_none() { self.set_action_enabled(PDF_SEARCH_ACTION, f == self.pdf_pane.upcast_ref::<gtk::Widget>() || f.is_ancestor(&self.pdf_pane)); self.inner.editor_focused.set(f.is_ancestor(&self.tab_view) || f.is_ancestor(&self.find_slot)); self.refresh_editor_actions(); } }
     }
 
     fn build(
@@ -386,92 +289,17 @@ impl WindowState {
     ) -> Rc<Self> {
         workspace.set_scan_config(settings::scan_config(&config.editor));
         editor::guard_input_methods();
-        let layout::Layout {
-            window,
-            toasts,
-            banner,
-            header,
-            sidebar,
-            agent,
-            paned,
-            pdf_pane,
-            pdf_sidebar,
-            tab_view,
-            tab_bar,
-            tab_overview,
-            find_slot,
-            editor_stack,
-            welcome_recent,
-            status,
-        } = layout::build(app);
-        pdf_sidebar.split.set_show_sidebar(config.pdf.thumbnails);
-        let editor_pdf_menu = gio::Menu::new();
-        editor_pdf_menu.append(Some("_Show in PDF"), Some("win.sync-forward"));
-        let state = Rc::new(Self {
-            app: app.clone(),
-            window,
-            vim_enabled: Cell::new(config.editor.vim),
-            config: LiveConfig::new(config),
-            paths,
-            workspace,
-            toasts,
-            banner,
-            header,
-            sidebar,
-            agent,
-            paned,
-            pdf_pane,
-            pdf_sidebar,
-            tab_view,
-            tab_bar,
-            tab_overview,
-            find_slot,
-            status,
-            scripted,
-            build: OnceCell::new(),
-            review: OnceCell::new(),
-            pdf: OnceCell::new(),
-            editor_menu: gio::Menu::new(),
-            editor_pdf_menu,
-            editors: RefCell::new(Vec::new()),
-            editor_stack,
-            welcome_recent,
-            opening: Cell::new(false),
-            editor_focused: Cell::new(false),
-            close_confirmed: Cell::new(false),
-            asking: Cell::new(0),
-            snippets: RefCell::new(settings.map(|s| s.snippets.clone())),
-            prompts: RefCell::new(settings.map(|s| s.prompts.clone())),
-            config_hooks: Hooks::default(),
-            root_hooks: Hooks::default(),
-            notification_hook: RefCell::new(None),
-            focus_override: Cell::new(None),
-            root_pinned: Cell::new(false),
-            overwrite_offers: RefCell::new(HashMap::new()),
-            trim_timer: RefCell::new(None),
-            trim_delay: Cell::new(INACTIVE_TRIM_DELAY),
-            heap_trim: RefCell::new(None),
-            closed_tab_trim_delay: Cell::new(CLOSED_TAB_TRIM_DELAY),
-            settings_files: RefCell::new(None),
-            session_timer: RefCell::new(None),
-            session: SessionTiming {
-                autosave: Cell::new(None),
-                debounce: Cell::new(SESSION_DEBOUNCE),
-                last_dirty: Cell::new(None),
-            },
-            closed_tabs: RefCell::new(Vec::new()),
-            focus_saved_panes: Cell::new(None),
+        let state = crate::ui::batch_css(|| {
+            let s = Rc::new(layout::build(
+                app, config, settings, paths, workspace, scripted,
+            ));
+            run_all! { s.install_actions(); s.install_tab_context_menu(); s.connect_signals(); s.install_hooks(); }
+            s
         });
-        state.install_actions();
-        state.install_m3_actions();
-        state.install_tab_context_menu();
-        state.connect_signals();
-        state.install_hooks();
-        state.connect_session_triggers();
         state.refresh_welcome_shortcuts();
-        state.connect_config_changed(|state, file| {
-            if file == ConfigFile::Config {
-                state.refresh_welcome_shortcuts();
+        state.connect_config_changed(|s, f| {
+            if f == ConfigFile::Config {
+                s.refresh_welcome_shortcuts();
             }
         });
         state.refresh_status();
@@ -479,177 +307,51 @@ impl WindowState {
     }
 
     fn install_hooks(self: &Rc<Self>) {
-        // A fresh OnceCell is always empty, so these sets cannot fail.
-        let _ = self.build.set(build_ui::install(self));
-        let _ = self.pdf.set(pdf_controller::install(self));
-        let _ = self.review.set(review_ui::install(self));
-        diagnostics_panel::install(self);
-        changes_panel::install(self);
-        review_persist::install(self);
-        let _ = self.agent.controller.set(AgentController::new(self));
-        agent::panel::install(self);
-        agent::inline::install(self);
-        agent::quick::install(self);
-        agent::watcher::install(self);
-        agent::history::install(self);
-        keys::install_window(self);
-        goto::install(self);
-        crate::files_panel::install(self);
-        outline_panel::install(self);
-        labels::install(self);
-        math_preview::install(self);
-        pdf::links::install(self);
-        pdf::search::install(self);
-        pdf::sidebar::install(self);
-        pdf::detach::install(self);
-        crate::references::install(self, &self.sidebar.references);
-        if let Some(pdf) = self.pdf.get() {
-            pdf.wire_extras();
-        }
-        search_panel::install(self);
-        find_bar::install(self);
-        lint::install(self);
-        wordcount::install(self);
-        git_gutter::install(self);
-        history_ui::install(self);
-        // M5 (WP5.3).
-        crate::editor::envtools::install(self);
-        crate::editor::align::install(self);
-        crate::format::install(self);
-        // M5 (WP5.5).
-        crate::templates::install(self);
-        crate::bibimport::install(self);
-        crate::autosave::install(self);
-        crate::recovery::install(self);
-        // Editing commands (Toggle Comment, Bold, Italic, Emphasize, Math, etc.).
-        crate::editor::editing::install(self);
-        // Project folder navigation (Open Folder, Recent Projects, Switch Project).
-        crate::projects::install(self);
-        crate::quick_open::install(self);
-        crate::palette::preload_recent(self);
-    }
-
-    /// The M3 per-editor hooks, after the M2 ones: the hover and goto registries first, so the
-    /// others can register providers and resolvers.
-    fn attach_m3(self: &Rc<Self>, editor: &Rc<Editor>) {
-        goto::attach(self, editor);
-        hover::attach(self, editor);
-        labels::attach(self, editor);
-        annotations::attach(self, editor);
-        math_preview::attach(self, editor);
-        pairs::attach(self, editor);
-        crate::editor::envtools::attach(self, editor);
-        git_gutter::attach(self, editor);
-        crate::paste::attach(self, editor);
-        crate::autosave::attach(self, editor);
-        crate::recovery::attach(self, editor);
-    }
-
-    /// [`WindowState::attach_m3`] undone, in reverse order.
-    fn detach_m3(self: &Rc<Self>, editor: &Rc<Editor>) {
-        crate::recovery::detach(self, editor);
-        crate::autosave::detach(self, editor);
-        git_gutter::detach(self, editor);
-        crate::editor::envtools::detach(self, editor);
-        pairs::detach(self, editor);
-        math_preview::detach(self, editor);
-        annotations::detach(self, editor);
-        labels::detach(self, editor);
-        hover::detach(self, editor);
-        goto::detach(self, editor);
-    }
-
-    /// The window's agent controller (set while the window is built).
-    pub fn agent_controller(&self) -> Option<&Rc<AgentController>> {
-        self.agent.controller.get()
-    }
-
-    /// Updates the badge count and needs-attention indicator of the sidebar page named `page_name`.
-    pub fn set_sidebar_badge(&self, page_name: &str, count: u32, needs_attention: bool) {
-        if let Some(child) = self.sidebar.stack.child_by_name(page_name) {
-            let page = self.sidebar.stack.page(&child);
-            page.set_badge_number(count);
-            page.set_needs_attention(needs_attention);
+        run_all! {
+            let _ = self.build.set(build_ui::install(self));
+            let _ = self.pdf.set(pdf_controller::install(self));
+            let _ = self.review.set(review_ui::install(self));
+            let _ = self.agent.controller.set(AgentController::new(self));
+            diagnostics_panel::install(self); changes_panel::install(self); review_persist::install(self);
+            agent::panel::install(self); agent::inline::install(self); agent::quick::install(self);
+            agent::watcher::install(self); agent::history::install(self); keys::install_window(self);
+            goto::install(self); crate::files_panel::install(self); outline_panel::install(self);
+            labels::install(self); math_preview::install(self); pdf::links::install(self);
+            pdf::search::install(self); pdf::sidebar::install(self); pdf::detach::install(self);
+            crate::references::install(self, &self.sidebar.references);
+            if let Some(pdf) = self.pdf.get() { pdf.wire_extras(); pdf.view().connect_changed(weak_cb!(self, |s, _v| s.session_changed())); }
+            search_panel::install(self); find_bar::install(self); lint::install(self);
+            wordcount::install(self); git_gutter::install(self); history_ui::install(self);
+            crate::editor::envtools::install(self); crate::editor::align::install(self);
+            crate::format::install(self); crate::templates::install(self); crate::bibimport::install(self);
+            crate::autosave::install(self); crate::recovery::install(self); crate::editor::editing::install(self);
+            crate::projects::install(self); crate::quick_open::install(self); crate::palette::preload_recent(self);
         }
     }
 
-    // ----- documents and editors -----
-
-    /// Keeps the project root where it is: the user chose it (`lemma DIR`), so opening a document
-    /// inside it does not move it (see [`WindowState::open_file`]).
-    pub fn pin_root(&self) {
-        self.root_pinned.set(true);
-    }
-
-    /// Allows opening a document in an empty window to move the project root again.
-    pub fn unpin_root(&self) {
-        self.root_pinned.set(false);
-    }
-
-    /// Whether the project root is pinned ([`WindowState::pin_root`]).
-    pub(crate) fn is_root_pinned(&self) -> bool {
-        self.root_pinned.get()
-    }
-
-    /// Switches the window's project root to `root`, refreshing the UI and firing all
-    /// `root_hooks` (local history, review persistence, file watcher, outline, completion,
-    /// labels, and the agent bridge) if the path changed. Returns `true` when it moved.
-    pub fn switch_project_root(self: &Rc<Self>, root: lemma_core::ProjectRoot) -> bool {
-        let moved = root.path() != self.workspace.root().path();
-        self.workspace.set_root(root);
-        if moved {
-            self.refresh_status();
-            for f in self.root_hooks.snapshot() {
-                f(self);
-            }
-        }
-        moved
-    }
-
-    /// Whether [`WindowState::open_file`] of `path` leaves it inside the project root: it lies
-    /// under the root, or the workspace is empty (so opening it moves the root to its project).
-    pub fn opens_inside_root(&self, path: &Path) -> bool {
-        normalize(path).starts_with(self.workspace.root().path()) || self.workspace.is_empty()
-    }
-
-    /// Interactive file open (Open dialog, New File dialog, macOS Finder): keeps the file inside
-    /// an active project so the agent can always edit it.
-    ///
-    /// - If `path` is inside the current project root or the workspace is empty, opens it in this
-    ///   window (moving the root to the file's detected project root if empty).
-    /// - If `path`'s detected project root is an ancestor of the current root (e.g. you opened
-    ///   `chapters/intro.tex` and now open `main.tex` in the parent folder), expands the window's
-    ///   project root upward in place so all tabs stay in the same project.
-    /// - Otherwise (`path` belongs to another project while this window has tabs open), launches
-    ///   a new Lemma window rooted at `path`'s project, falling back to opening here with a
-    ///   one-click switch toast if launching fails.
     pub async fn open_user_file(
         self: &Rc<Self>,
         path: &Path,
     ) -> Result<Option<Rc<Editor>>, String> {
         if path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         {
             crate::references::open_pdf(self, path, None);
             return Ok(None);
         }
-        let normalized = normalize(path);
-        let current_root = self.workspace.root().path().to_path_buf();
-        if normalized.starts_with(&current_root) {
+        let (norm, cur) = (normalize(path), self.workspace.root().path().to_path_buf());
+        if norm.starts_with(&cur) || self.workspace.is_empty() {
+            if !norm.starts_with(&cur) {
+                self.unpin_root();
+            }
             return self.open_file(path).await.map(Some);
         }
-        if self.workspace.is_empty() {
-            // An interactive open on an empty window always follows the chosen file's project,
-            // even if a previous session had pinned the old project root.
-            self.unpin_root();
-            return self.open_file(path).await.map(Some);
-        }
-        let detected = crate::workspace::detect_project_root_async(normalized.clone())
+        let det = crate::workspace::detect_project_root_async(norm.clone())
             .await
-            .or_else(|| normalized.parent().map(Path::to_path_buf));
-        if let Some(dir) = detected.as_ref()
-            && current_root.starts_with(dir)
+            .or_else(|| norm.parent().map(Path::to_path_buf));
+        if let Some(dir) = det.as_ref()
+            && cur.starts_with(dir)
             && let Ok(root) = lemma_core::ProjectRoot::new(dir)
         {
             self.unpin_root();
@@ -661,552 +363,196 @@ impl WindowState {
             }
             return self.open_file(path).await.map(Some);
         }
-        if !self.scripted && crate::templates::launch(&normalized).is_ok() {
-            let name = crate::fsutil::display_name(&normalized);
-            self.toast(&format!("Opening “{name}” in a new window"));
+        if !self.scripted && crate::templates::launch(&norm).is_ok() {
+            self.toast(&format!(
+                "Opening “{}” in a new window",
+                crate::fsutil::display_name(&norm)
+            ));
             return Ok(None);
         }
-        let editor = self.open_file(path).await?;
-        self.offer_switch_project_for_file(&normalized);
-        Ok(Some(editor))
+        let ed = self.open_file(path).await?;
+        self.offer_switch_project_for_file(&norm);
+        Ok(Some(ed))
     }
 
-    /// Shows a toast noting that `path` lies outside the current project root, with a one-click
-    /// button to switch the window's project root to it so the agent can edit it.
-    pub(crate) fn offer_switch_project_for_file(&self, path: &Path) {
-        let name = crate::fsutil::display_name(path);
-        let toast = adw::Toast::builder()
-            .title(format!(
-                "“{name}” is outside the current project folder — the agent cannot edit it here"
-            ))
-            .use_markup(false)
-            .button_label("_Switch Project Here")
-            .action_name("win.switch-project-to-file")
-            .timeout(10)
-            .build();
-        self.toasts.add_toast(toast);
-    }
-
-    /// Opens `path` (loading it if needed) in a tab and selects it. The first document of an
-    /// empty workspace moves the project root to its detected project directory (unless that is
-    /// `/`, or the root is pinned and the file lies inside it, see [`WindowState::pin_root`]).
     pub async fn open_file(self: &Rc<Self>, path: &Path) -> Result<Rc<Editor>, String> {
         let doc = self.open_document(path).await?;
         self.show_document(&doc)
             .ok_or_else(|| format!("cannot show {}", path.display()))
     }
 
-    /// [`WindowState::open_file`] without selecting the tab or moving the focus (the first tab
-    /// of an empty window is selected all the same). The session's tabs and the command line's
-    /// further FILEs open this way: a tab that is not shown is not drawn, so what waits for an
-    /// editor's first frame (spell checking, completion's popup) waits until it is selected.
     pub async fn open_file_in_background(
         self: &Rc<Self>,
         path: &Path,
     ) -> Result<Rc<Editor>, String> {
         let doc = self.open_document(path).await?;
-        let editor = self
+        let ed = self
             .tab_for(&doc)
             .ok_or_else(|| format!("cannot show {}", path.display()))?;
-        // The first tab: its status (Vim's mode among it) once its hooks are attached.
-        if self.is_active(&editor) {
+        if self.is_active(&ed) {
             self.refresh_status();
         }
-        Ok(editor)
+        Ok(ed)
     }
 
-    /// Loads `path` into the workspace for [`WindowState::open_file`], moving the root first
-    /// when it is the first document. Every document that gets a tab comes this way (the
-    /// command line, the Open dialog, Go to File, the session, files handed over by macOS): a
-    /// named pipe, a socket or a device is refused here, since reading it would wait for another
-    /// program to write to it (or, for `/dev/zero`, never end).
     async fn open_document(self: &Rc<Self>, path: &Path) -> Result<DocRef, String> {
-        let normalized = normalize(path);
-        let outside_root = !normalized.starts_with(self.workspace.root().path());
-        if self.workspace.is_empty() && !self.root_pinned.get() && outside_root {
-            if self.workspace.get(&normalized).is_none() {
-                let info = gio::File::for_path(path)
+        let norm = normalize(path);
+        let root = self.workspace.root().path().to_path_buf();
+        if self.workspace.is_empty() && !self.is_root_pinned() && !norm.starts_with(&root) {
+            let special = self.workspace.get(&norm).is_none()
+                && gio::File::for_path(path)
                     .query_info_future(
                         "standard::type",
                         gio::FileQueryInfoFlags::NONE,
                         glib::Priority::DEFAULT,
                     )
-                    .await;
-                if info.is_ok_and(|info| info.file_type() == gio::FileType::Special) {
-                    return Err(format!(
-                        "cannot open {}: it is not a regular file (a named pipe, a socket or a \
-                         device)",
-                        path.display()
-                    ));
-                }
+                    .await
+                    .is_ok_and(|i| i.file_type() == gio::FileType::Special);
+            if special {
+                return Err(format!(
+                    "cannot open {}: it is not a regular file (a named pipe, a socket or a device)",
+                    path.display()
+                ));
             }
-            if let Some(dir) = crate::workspace::detect_project_root_async(normalized.clone()).await
+            if let Some(dir) = crate::workspace::detect_project_root_async(norm).await
                 && self.workspace.is_empty()
-                && !self.root_pinned.get()
+                && !self.is_root_pinned()
                 && dir != self.workspace.root().path()
-                && let Ok(root) = lemma_core::ProjectRoot::new(&dir)
+                && let Ok(r) = lemma_core::ProjectRoot::new(&dir)
             {
-                self.switch_project_root(root);
+                self.switch_project_root(r);
             }
         }
         self.workspace.open(path).await
     }
 
-    /// Shows an open document: selects its tab, creating it first if needed. `None` when the
-    /// document is closed (see `Workspace::open`).
-    pub fn show_document(self: &Rc<Self>, doc: &DocRef) -> Option<Rc<Editor>> {
-        let editor = self.tab_for(doc)?;
-        self.select_editor(&editor);
-        self.refresh_status();
-        Some(editor)
-    }
-
-    /// The editor tab of an open document, created (at the end, not selected) if it has none.
-    /// `None` when the document is closed.
     fn tab_for(self: &Rc<Self>, doc: &DocRef) -> Option<Rc<Editor>> {
-        if let Some(editor) = self.editor_for(doc) {
-            return Some(editor);
+        if let Some(ed) = self.editor_for(doc) {
+            return Some(ed);
         }
-        let editor = Editor::new(doc, &self.config.editor)?;
-        let ed_cfg = &self.config.editor;
-        editor.view().apply_editor_layout(
-            ed_cfg.line_spacing,
-            ed_cfg.show_right_margin,
-            ed_cfg.right_margin_position,
-        );
-        let dark = adw::StyleManager::default().is_dark();
-        editor.set_style_scheme(editor::style_scheme(&self.config.editor, dark).as_ref());
-        // Forward SyncTeX here too: the PDF's Source and PDF buttons are a pane away. (P is
-        // Paste's mnemonic in the text view's own items.)
-        editor
-            .extra_menu()
-            .append_section(None, &self.editor_pdf_menu);
-        editor.extra_menu().append_section(None, &self.editor_menu);
-        // Registered before the page exists: appending the first page selects it right away.
-        self.editors.borrow_mut().push(editor.clone());
-        let page = self.tab_view.append(editor.widget());
-        // The tooltip is Pango markup ('&' in "Smith & Jones" would make it invalid).
-        page.set_tooltip(&glib::markup_escape_text(&doc.path().display().to_string()));
-        self.refresh_tab_titles();
-        self.connect_editor(&editor);
-        // Highlighting first: tags created later (review, diagnostics) take precedence.
-        highlight::attach(self, &editor);
-        if self.vim_enabled.get() {
-            self.enable_vim_on(&editor);
+        let cfg = &self.config.editor;
+        let ed = Editor::new(doc, cfg)?;
+        run_all! {
+            ed.view().apply_editor_layout(cfg.line_spacing, cfg.show_right_margin, cfg.right_margin_position);
+            ed.set_style_scheme(editor::style_scheme(cfg, adw::StyleManager::default().is_dark()).as_ref());
+            set! { ed.extra_menu(); append_section(None, &self.editor_pdf_menu), append_section(None, &self.editor_menu) };
+            self.inner.editors.borrow_mut().push(ed.clone());
+            self.tab_view.append(ed.widget()).set_tooltip(&glib::markup_escape_text(&doc.path().display().to_string()));
+            self.refresh_tab_titles(); self.connect_editor(&ed); highlight::attach(self, &ed);
+            if self.vim_enabled() { self.enable_vim_on(&ed); }
+            review_ui::attach_editor(self, &ed); diagnostics_panel::attach_editor(self, &ed);
+            completion::attach(self, &ed); typing::attach(self, &ed); keys::attach(self, &ed);
+            goto::attach(self, &ed); hover::attach(self, &ed); labels::attach(self, &ed);
+            annotations::attach(self, &ed); math_preview::attach(self, &ed); pairs::attach(self, &ed);
+            crate::editor::envtools::attach(self, &ed); git_gutter::attach(self, &ed);
+            crate::paste::attach(self, &ed); crate::autosave::attach(self, &ed); crate::recovery::attach(self, &ed);
+            ed.after_first_frame(weak_cb!(self, |s, e| if s.inner.editors.borrow().iter().any(|x| Rc::ptr_eq(x, e)) { spell::attach_after_first_frame(&s, e); }));
         }
-        review_ui::attach_editor(self, &editor);
-        diagnostics_panel::attach_editor(self, &editor);
-        completion::attach(self, &editor);
-        typing::attach(self, &editor);
-        keys::attach(self, &editor);
-        self.attach_m3(&editor);
-        let state = Rc::downgrade(self);
-        editor.after_first_frame(move |editor| {
-            if let Some(state) = state.upgrade()
-                && state.editors.borrow().iter().any(|e| Rc::ptr_eq(e, editor))
-            {
-                spell::attach_after_first_frame(&state, editor);
-            }
-        });
-        Some(editor)
+        Some(ed)
     }
 
-    /// Every editor tab, in creation order.
-    pub fn editors(&self) -> Vec<Rc<Editor>> {
-        self.editors.borrow().clone()
-    }
-
-    /// The editor of the selected tab.
-    pub fn active_editor(&self) -> Option<Rc<Editor>> {
-        let page = self.tab_view.selected_page()?;
-        self.editor_for_widget(&page.child())
-    }
-
-    /// The editor showing `doc`, if any.
-    pub fn editor_for(&self, doc: &DocRef) -> Option<Rc<Editor>> {
-        self.editors
-            .borrow()
-            .iter()
-            .find(|e| Rc::ptr_eq(e.document(), doc))
-            .cloned()
-    }
-
-    fn editor_for_widget(&self, widget: &gtk::Widget) -> Option<Rc<Editor>> {
-        self.editors
-            .borrow()
-            .iter()
-            .find(|e| e.widget().upcast_ref::<gtk::Widget>() == widget)
-            .cloned()
-    }
-
-    /// Selects `editor`'s tab and focuses its view (nothing happens once its tab is closed).
-    pub fn select_editor(&self, editor: &Editor) {
-        let Some(page) = self.page_of(editor) else {
-            return;
-        };
-        self.tab_view.set_selected_page(&page);
-        editor.view().grab_focus();
-    }
-
-    /// Shows a blank editor area instead of "No Document Open" while no tab is open and
-    /// `opening` is set. The app sets it before the window is first shown when it is about to
-    /// open documents (a FILE, the last session's file, or the tabs of the project's session),
-    /// and clears it once they are open or have failed to, so the first frames do not flash the
-    /// empty page.
-    pub fn set_opening(&self, opening: bool) {
-        self.opening.set(opening);
-        self.show_editor_page();
-    }
-
-    /// The editor area's page: `tabs`, `opening` (blank, see [`WindowState::set_opening`]) or
-    /// `empty` ("No Document Open").
-    pub fn editor_page(&self) -> Option<glib::GString> {
-        self.editor_stack.visible_child_name()
-    }
-
-    /// Shows the tabs; without any, the blank page while documents open and else the empty page.
-    fn show_editor_page(&self) {
-        let page = if self.tab_view.n_pages() > 0 {
-            "tabs"
-        } else if self.opening.get() {
-            "opening"
-        } else {
-            "empty"
-        };
-        let changed = self.editor_stack.visible_child_name().as_deref() != Some(page);
-        self.editor_stack.set_visible_child_name(page);
-        if page == "empty" && changed {
-            self.focus_welcome();
-        }
-    }
-
-    /// Focuses the first recent-project row (or the Open File button) while the welcome page is
-    /// visible and no dialog or popover is open.
     pub(crate) fn focus_welcome(&self) {
-        if self.editor_stack.visible_child_name().as_deref() != Some("empty") {
-            return;
-        }
-        if self.window.dialogs().n_items() > 0 {
-            return;
-        }
-        if let Some(focus) = gtk::prelude::GtkWindowExt::focus(&self.window)
-            && (focus.ancestor(gtk::Popover::static_type()).is_some()
-                || focus.ancestor(adw::Dialog::static_type()).is_some())
-        {
+        let blocked = self.editor_stack.visible_child_name().as_deref() != Some("empty")
+            || self.window.dialogs().n_items() > 0
+            || gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|f| {
+                f.ancestor(gtk::Popover::static_type()).is_some()
+                    || f.ancestor(adw::Dialog::static_type()).is_some()
+            });
+        if blocked {
             return;
         }
         if self.welcome_recent.group.is_visible()
-            && let Some(first_row) = self.welcome_recent.list.row_at_index(0)
+            && let Some(r) = self.welcome_recent.list.row_at_index(0)
         {
-            first_row.grab_focus();
+            r.grab_focus();
         } else {
             self.welcome_recent.open_button.grab_focus();
         }
     }
 
-    /// Updates the welcome screen's shortcut-hint strip from the application's live accelerators.
-    fn refresh_welcome_shortcuts(&self) {
-        for (action, label) in &self.welcome_recent.shortcuts {
-            let accel = self
-                .app
-                .accels_for_action(action)
-                .into_iter()
-                .next()
-                .map(|s| s.to_string())
-                .or_else(|| crate::app::default_accels(action).and_then(|v| v.into_iter().next()))
-                .unwrap_or_default();
-            label.set_accelerator(&accel);
+    fn connect_editor(self: &Rc<Self>, ed: &Rc<Editor>) {
+        let buf = ed.buffer();
+        run_all! {
+            buf.connect_cursor_position_notify(ed_cb!(self, ed, |s, e, _b| if s.is_active(&e) { s.refresh_position(&e); s.schedule_latex_context(); s.session_changed(); }));
+            if let Some(adj) = ed.view().vadjustment() { adj.connect_value_changed(weak_cb!(self, |s, _a| s.session_changed())); }
+            buf.connect_has_selection_notify(ed_cb!(self, ed, |s, e, _b| if s.is_active(&e) { s.refresh_position(&e); }));
+            buf.connect_modified_changed(ed_cb!(self, ed, |s, e, _b| {
+                s.refresh_tab_titles();
+                if s.is_active(&e) { s.refresh_status(); }
+                if !e.document().is_dirty() { s.withdraw_overwrite(e.document()); }
+            }));
         }
     }
 
-    /// The tab page showing `editor`; `None` once its tab is closed (an `Editor` can outlive its
-    /// tab, e.g. in a running `:wq`, and `TabView::page` must not be asked about it then).
-    pub(crate) fn page_of(&self, editor: &Editor) -> Option<adw::TabPage> {
-        let widget = editor.widget();
-        if widget.is_ancestor(&self.tab_view) {
-            Some(self.tab_view.page(widget))
-        } else {
-            None
-        }
-    }
-
-    fn connect_editor(self: &Rc<Self>, editor: &Rc<Editor>) {
-        let buffer = editor.buffer();
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        buffer.connect_cursor_position_notify(move |_| {
-            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade())
-                && state.is_active(&ed)
-            {
-                state.refresh_position(&ed);
-                state.session_changed();
-            }
-        });
-        if let Some(adjustment) = editor.view().vadjustment() {
-            let state = Rc::downgrade(self);
-            adjustment.connect_value_changed(move |_| {
-                if let Some(state) = state.upgrade() {
-                    state.session_changed();
-                }
-            });
-        }
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        buffer.connect_has_selection_notify(move |_| {
-            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade())
-                && state.is_active(&ed)
-            {
-                state.refresh_position(&ed);
-            }
-        });
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        buffer.connect_modified_changed(move |_| {
-            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade()) {
-                state.refresh_tab_titles();
-                if state.is_active(&ed) {
-                    state.refresh_status();
-                }
-                // Saved, reloaded or discarded: there is nothing left to overwrite with.
-                if !ed.document().is_dirty() {
-                    state.withdraw_overwrite(ed.document());
-                }
-            }
-        });
-    }
-
-    /// Updates every open tab's title, disambiguating duplicate basenames with their parent
-    /// folder names (e.g. `ch1/sec.tex` vs `ch2/sec.tex`) while keeping unique basenames short.
-    fn refresh_tab_titles(&self) {
-        let editors = self.editors.borrow();
-        let paths: Vec<&Path> = editors.iter().map(|e| e.document().path()).collect();
-        let names = disambiguated_tab_names(&paths);
-        for (editor, name) in editors.iter().zip(names) {
-            let Some(page) = self.page_of(editor) else {
-                continue;
-            };
-            let title = if editor.document().is_dirty() {
-                format!("• {name}")
-            } else {
-                name
-            };
-            if page.title().as_str() != title {
-                page.set_title(&title);
-            }
-        }
-    }
-
-    /// Switches to the next (`forward = true`) or previous (`forward = false`) tab, wrapping
-    /// around.
-    pub fn step_tab(&self, forward: bool) {
-        let n = self.tab_view.n_pages();
-        if n <= 1 {
-            return;
-        }
-        let Some(selected) = self.tab_view.selected_page() else {
-            return;
-        };
-        let pos = self.tab_view.page_position(&selected);
-        let next = if forward {
-            (pos + 1) % n
-        } else {
-            (pos + n - 1) % n
-        };
-        let page = self.tab_view.nth_page(next);
-        self.tab_view.set_selected_page(&page);
-        if let Some(editor) = self.active_editor() {
-            editor.view().grab_focus();
-        }
-    }
-
-    /// Closes every unpinned open tab other than the active one (prompting for unsaved changes as
-    /// usual).
-    pub fn close_other_tabs(&self) {
-        let Some(selected) = self.tab_view.selected_page() else {
-            return;
-        };
-        let others: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
-            .map(|i| self.tab_view.nth_page(i))
-            .filter(|p| p != &selected && !p.is_pinned())
-            .collect();
-        for page in others {
-            self.tab_view.close_page(&page);
-        }
-    }
-
-    /// Reopens the most recently closed tab whose file still exists and is not already open.
     pub fn reopen_closed_tab(self: &Rc<Self>) {
         let next = {
-            let mut stack = self.closed_tabs.borrow_mut();
-            let mut chosen = None;
-            while let Some(path) = stack.pop() {
-                let already_open = self
-                    .editors
-                    .borrow()
-                    .iter()
-                    .any(|e| e.document().path() == path);
-                if !already_open && path.is_file() {
-                    chosen = Some(path);
-                    break;
-                }
-            }
-            chosen
+            let (mut st, eds) = (
+                self.inner.closed_tabs.borrow_mut(),
+                self.inner.editors.borrow(),
+            );
+            std::iter::from_fn(|| st.pop())
+                .find(|p| !eds.iter().any(|e| e.document().path() == p) && p.is_file())
         };
         let Some(path) = next else {
             self.toast("No recently closed tab");
             return;
         };
-        let state = self.clone();
-        glib::spawn_future_local(async move {
-            if let Err(e) = state.open_file(&path).await {
-                state.toast(&e);
-            }
-        });
-    }
-
-    fn is_active(&self, editor: &Rc<Editor>) -> bool {
-        self.active_editor().is_some_and(|a| Rc::ptr_eq(&a, editor))
+        let s = self.clone();
+        self.spawn_toast(async move { s.open_file(&path).await.map(|_| ()) });
     }
 
     fn page_detached(self: &Rc<Self>, page: &adw::TabPage) {
         let child = page.child();
-        let editor = {
-            let mut editors = self.editors.borrow_mut();
-            let index = editors
-                .iter()
-                .position(|e| e.widget().upcast_ref::<gtk::Widget>() == &child);
-            index.map(|i| editors.remove(i))
+        let ed = {
+            let mut eds = self.inner.editors.borrow_mut();
+            eds.iter()
+                .position(|e| e.widget().upcast_ref::<gtk::Widget>() == &child)
+                .map(|i| eds.remove(i))
         };
-        if let Some(editor) = editor {
-            let closed_path = editor.document().path().to_path_buf();
+        if let Some(ed) = ed {
+            let p = ed.document().path().to_path_buf();
             {
-                let mut stack = self.closed_tabs.borrow_mut();
-                stack.retain(|p| p != &closed_path);
-                stack.push(closed_path);
-                if stack.len() > 20 {
-                    let excess = stack.len() - 20;
-                    stack.drain(0..excess);
+                let mut st = self.inner.closed_tabs.borrow_mut();
+                st.retain(|x| x != &p);
+                st.push(p);
+                if st.len() > 20 {
+                    let n = st.len() - 20;
+                    st.drain(0..n);
                 }
             }
-            find_bar::detach(self, &editor);
-            agent::inline::detach(self, &editor);
-            self.detach_m3(&editor);
-            spell::detach(self, &editor);
-            keys::detach(self, &editor);
-            typing::detach(self, &editor);
-            completion::detach(self, &editor);
-            review_ui::detach_editor(self, &editor);
-            diagnostics_panel::detach_editor(self, &editor);
-            highlight::detach(self, &editor);
-            editor.disable_vim();
-            let doc = editor.document();
-            self.workspace.release(doc);
-            // A document that left the workspace (its changes discarded with the tab) must not
-            // be written later by a stale Overwrite button.
-            let kept = self
-                .workspace
-                .get(doc.path())
-                .is_some_and(|d| Rc::ptr_eq(&d, doc));
-            if !kept || !doc.is_dirty() {
-                self.withdraw_overwrite(doc);
+            run_all! {
+                find_bar::detach(self, &ed); agent::inline::detach(self, &ed);
+                crate::recovery::detach(self, &ed); crate::autosave::detach(self, &ed);
+                git_gutter::detach(self, &ed); crate::editor::envtools::detach(self, &ed);
+                pairs::detach(self, &ed); math_preview::detach(self, &ed); annotations::detach(self, &ed);
+                labels::detach(self, &ed); hover::detach(self, &ed); goto::detach(self, &ed);
+                spell::detach(self, &ed); keys::detach(self, &ed); typing::detach(self, &ed);
+                completion::detach(self, &ed); review_ui::detach_editor(self, &ed);
+                diagnostics_panel::detach_editor(self, &ed); highlight::detach(self, &ed);
+                ed.disable_vim();
+                let doc = ed.document(); self.workspace.release(doc);
+                if !self.is_workspace_doc(doc) || !doc.is_dirty() { self.withdraw_overwrite(doc); }
+                ed.tab_closed(); self.trim_heap_soon();
             }
-            // Every hook is off the view: dropping the editor frees it (and its buffer).
-            editor.tab_closed();
-            self.trim_heap_soon();
         }
         self.refresh_tab_titles();
         self.refresh_status();
     }
 
-    // ----- saving and building -----
+    // ----- saving & overwrites -----
 
-    /// Saves the active document.
-    pub fn save_active(self: &Rc<Self>) {
-        if let Some(editor) = self.active_editor() {
-            self.save_document(editor.document());
-        }
-    }
-
-    /// Saves `doc` on behalf of the user (Ctrl+S, `:w`): errors become toasts and a successful
-    /// save starts a build when `build.on_save` is set.
-    pub fn save_document(self: &Rc<Self>, doc: &DocRef) {
-        self.user_save(doc, false);
-    }
-
-    /// [`WindowState::save_document`]; `overwrite` also writes a file another program changed
-    /// (`:w!`).
-    fn user_save(self: &Rc<Self>, doc: &DocRef, overwrite: bool) {
-        let (state, doc) = (self.clone(), doc.clone());
-        glib::spawn_future_local(async move {
-            let result = if overwrite {
-                doc.save_overwriting().await
-            } else {
-                doc.save().await
-            };
-            state.after_user_save(&doc, result);
-        });
-    }
-
-    /// Saves every dirty document on behalf of the user.
-    pub fn save_all(self: &Rc<Self>) {
-        self.save_all_then(|_| {});
-    }
-
-    /// Like [`WindowState::save_all`], then runs `then` if every save succeeded.
-    fn save_all_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
-        let state = self.clone();
-        let saves = self.workspace.save_all_dirty();
-        glib::spawn_future_local(async move {
-            match saves.await {
-                Ok(()) => {
-                    state.after_saves();
-                    then(&state);
-                }
-                Err(failures) => state.report_save_failures(failures),
-            }
-        });
-    }
-
-    /// Reports saves the user asked for that failed; a file another program changed gets the
-    /// Overwrite toast, as Ctrl+S gives it.
     fn report_save_failures(self: &Rc<Self>, failures: Vec<(PathBuf, SaveError)>) {
         for (path, e) in failures {
             match (&e, self.workspace.get(&path)) {
-                (SaveError::ExternallyModified, Some(doc)) => self.offer_overwrite(&doc),
-                (_, Some(doc)) if !doc.unwritable_chars().is_empty() => {
-                    self.offer_utf8(&doc, &e);
-                }
+                (SaveError::ExternallyModified, Some(d)) => self.offer_overwrite(&d),
+                (_, Some(d)) if !d.unwritable_chars().is_empty() => self.offer_utf8(&d, &e),
                 _ => self.toast(&format!("Could not save {}: {e}", path.display())),
             }
         }
     }
 
-    /// Saves the documents `docs` on behalf of the user, concurrently, as
-    /// [`WindowState::save_document`] saves one, but with one build (`build.on_save`) once they
-    /// are all written, if any of them was: a build per document would run latexmk again for
-    /// nothing, and its save of the documents still being written would write them twice.
-    pub fn save_documents(self: &Rc<Self>, docs: &[DocRef]) {
-        let saves: Vec<_> = docs.iter().map(|doc| (doc.clone(), doc.save())).collect();
-        let state = self.clone();
-        glib::spawn_future_local(async move {
-            let mut saved = false;
-            for (doc, save) in saves {
-                let result = save.await;
-                saved |= state.report_user_save(&doc, result);
-            }
-            if saved {
-                state.after_saves();
-            }
-        });
-    }
-
-    fn after_user_save(self: &Rc<Self>, doc: &DocRef, result: Result<(), SaveError>) {
-        if self.report_user_save(doc, result) {
-            self.after_saves();
-        }
-    }
-
-    /// Handles the result of a save the user asked for: a refused save offers to overwrite, a
-    /// failed one is toasted. Returns whether `doc` was saved.
-    fn report_user_save(self: &Rc<Self>, doc: &DocRef, result: Result<(), SaveError>) -> bool {
-        match result {
+    fn report_user_save(self: &Rc<Self>, doc: &DocRef, res: Result<(), SaveError>) -> bool {
+        match res {
             Ok(()) => {
                 self.withdraw_overwrite(doc);
                 true
@@ -1215,760 +561,290 @@ impl WindowState {
                 self.offer_overwrite(doc);
                 false
             }
+            Err(e) if doc.unwritable_chars().is_empty() => {
+                self.toast(&format!("Could not save “{}”: {e}", doc.display_name()));
+                false
+            }
             Err(e) => {
-                if doc.unwritable_chars().is_empty() {
-                    self.toast(&format!("Could not save “{}”: {e}", doc.display_name()));
-                } else {
-                    self.offer_utf8(doc, &e);
-                }
+                self.offer_utf8(doc, &e);
                 false
             }
         }
     }
 
-    /// Says that `doc` could not be saved because its file's encoding (Latin-1, say) cannot hold
-    /// a character typed into it, with a button that saves the file as UTF-8 instead: the one
-    /// way to keep the character. The document is a UTF-8 one from then on. The toast does not
-    /// keep the document alive, and its button saves only the document the workspace still has
-    /// for that path.
     fn offer_utf8(self: &Rc<Self>, doc: &DocRef, e: &SaveError) {
-        let toast = adw::Toast::builder()
-            .title(format!("Could not save “{}”: {e}", doc.display_name()))
-            .use_markup(false)
-            .button_label("Save as _UTF-8")
-            .timeout(15)
-            .build();
-        let (state, weak_doc) = (Rc::downgrade(self), Rc::downgrade(doc));
-        toast.connect_button_clicked(move |_| {
-            let (Some(state), Some(doc)) = (state.upgrade(), weak_doc.upgrade()) else {
-                return;
-            };
-            let current = state
-                .workspace
-                .get(doc.path())
-                .is_some_and(|d| Rc::ptr_eq(&d, &doc));
-            if !current {
-                return;
-            }
-            // Still needed: the characters may have been taken out again meanwhile.
+        let toast = toast_btn(
+            &format!("Could not save “{}”: {e}", doc.display_name()),
+            "Save as _UTF-8",
+            15,
+        );
+        let wd = Rc::downgrade(doc);
+        toast.connect_button_clicked(weak_cb!(self, |s, _t| {
+            let Some(doc) = wd.upgrade().filter(|d| s.is_workspace_doc(d)) else { return };
             let was = doc.charset().filter(|_| !doc.unwritable_chars().is_empty());
-            if was.is_some() {
-                doc.convert_to_utf8();
-            }
+            if was.is_some() { doc.convert_to_utf8(); }
             glib::spawn_future_local(async move {
-                let result = doc.save().await;
-                if state.report_user_save(&doc, result) {
-                    if let Some(was) = was {
-                        state.toast(&format!(
-                            "“{}” is now saved as UTF-8 (it was {was}). If it loads inputenc \
-                             for that encoding, change its option to utf8.",
-                            doc.display_name()
-                        ));
+                if s.report_user_save(&doc, doc.save().await) {
+                    if let Some(w) = was {
+                        s.toast(&format!("“{}” is now saved as UTF-8 (it was {w}). If it loads inputenc for that encoding, change its option to utf8.", doc.display_name()));
                     }
-                    state.after_saves();
+                    s.after_saves();
                 }
             });
-        });
+        }));
         self.toasts.add_toast(toast);
     }
 
-    fn after_saves(&self) {
-        let auto_build = self.build.get().map_or(
-            self.config.build.on_save,
-            BuildController::auto_build_enabled,
-        );
-        if auto_build {
-            self.request_build(Reason::Save);
-        }
-    }
-
-    /// Says that `doc` changed on disk and could not be saved, with an Overwrite button.
-    pub fn offer_overwrite(self: &Rc<Self>, doc: &DocRef) {
-        self.offer_overwrite_with(doc, None);
-    }
-
-    /// Like [`WindowState::offer_overwrite`], for a build whose save of `doc` was refused: once
-    /// the file is overwritten, the build is requested again for `reason`.
-    pub fn offer_overwrite_and_build(self: &Rc<Self>, doc: &DocRef, reason: Reason) {
-        self.offer_overwrite_with(doc, Some(reason));
-    }
-
-    /// Shows the Overwrite toast for `doc`, or updates the one already offered for it (which then
-    /// also builds once overwritten, when `rebuild` is set): repeated refused saves and builds
-    /// leave one toast per document, not a queue of them.
-    ///
-    /// The toast does not keep the document alive, and is withdrawn when the document is saved,
-    /// reloaded or discarded, or leaves the workspace with its tab. Its button writes only the
-    /// document the workspace still has for that path, and only while it has unsaved changes.
     fn offer_overwrite_with(self: &Rc<Self>, doc: &DocRef, rebuild: Option<Reason>) {
         let path = doc.path().to_path_buf();
-        if let Some(offer) = self.overwrite_offers.borrow().get(&path)
-            && std::ptr::eq(offer.doc.as_ptr(), Rc::as_ptr(doc))
+        if let Some(o) = self.inner.overwrite_offers.borrow().get(&path)
+            && std::ptr::eq(o.doc.as_ptr(), Rc::as_ptr(doc))
         {
             if rebuild.is_some() {
-                offer.rebuild.set(rebuild);
+                o.rebuild.set(rebuild);
             }
             return;
         }
         self.withdraw_overwrite_at(&path);
-        let toast = adw::Toast::builder()
-            .title(format!(
-                "“{}” was changed by another program",
-                doc.display_name()
-            ))
-            .use_markup(false)
-            .button_label("_Overwrite")
-            .timeout(0)
-            .build();
-        let rebuild = Rc::new(Cell::new(rebuild));
-        let (state, weak_doc, reason) = (Rc::downgrade(self), Rc::downgrade(doc), rebuild.clone());
-        toast.connect_button_clicked(move |_| {
-            let (Some(state), Some(doc)) = (state.upgrade(), weak_doc.upgrade()) else {
+        let toast = toast_btn(
+            &format!("“{}” was changed by another program", doc.display_name()),
+            "_Overwrite",
+            0,
+        );
+        let rb = Rc::new(Cell::new(rebuild));
+        let (wd, r) = (Rc::downgrade(doc), rb.clone());
+        toast.connect_button_clicked(weak_cb!(self, |s, _t| {
+            let Some(doc) = wd
+                .upgrade()
+                .filter(|d| s.is_workspace_doc(d) && d.is_dirty())
+            else {
                 return;
             };
-            let current = state
-                .workspace
-                .get(doc.path())
-                .is_some_and(|d| Rc::ptr_eq(&d, &doc));
-            if !current || !doc.is_dirty() {
-                tracing::info!(
-                    "not overwriting {}: its unsaved changes are gone",
-                    doc.path().display()
-                );
-                return;
-            }
-            let rebuild = reason.get();
+            let rebuild = r.get();
             glib::spawn_future_local(async move {
-                let result = doc.save_overwriting().await;
-                match (result, rebuild) {
-                    (Ok(()), Some(reason)) => state.request_build(reason),
+                match (doc.save_overwriting().await, rebuild) {
+                    (Ok(()), Some(reason)) => s.request_build(reason),
                     (Err(SaveError::ExternallyModified), Some(_)) => {
-                        state.offer_overwrite_with(&doc, rebuild);
+                        s.offer_overwrite_with(&doc, rebuild)
                     }
-                    (result, _) => state.after_user_save(&doc, result),
+                    (res, _) => s.after_user_save(&doc, res),
                 }
             });
-        });
-        let (state, key) = (Rc::downgrade(self), path.clone());
-        toast.connect_dismissed(move |toast| {
-            if let Some(state) = state.upgrade() {
-                let mut offers = state.overwrite_offers.borrow_mut();
-                if offers.get(&key).is_some_and(|o| &o.toast == toast) {
-                    offers.remove(&key);
-                }
+        }));
+        let key = path.clone();
+        toast.connect_dismissed(weak_cb!(self, |s, t| {
+            let mut m = s.inner.overwrite_offers.borrow_mut();
+            if m.get(&key).is_some_and(|o| &o.toast == t) {
+                m.remove(&key);
             }
-        });
-        self.overwrite_offers.borrow_mut().insert(
+        }));
+        self.inner.overwrite_offers.borrow_mut().insert(
             path,
             OverwriteOffer {
                 toast: toast.clone(),
                 doc: Rc::downgrade(doc),
-                rebuild,
+                rebuild: rb,
             },
         );
         self.toasts.add_toast(toast);
     }
 
-    /// Withdraws the Overwrite toast offered for `doc`, if any.
-    fn withdraw_overwrite(&self, doc: &Document) {
-        let offered = self
-            .overwrite_offers
-            .borrow()
-            .get(doc.path())
-            .is_some_and(|o| std::ptr::eq(o.doc.as_ptr(), doc));
-        if offered {
-            self.withdraw_overwrite_at(doc.path());
-        }
-    }
+    // ----- settings & Vim -----
 
-    /// Withdraws the Overwrite toast offered for the document at `path`, if any.
-    fn withdraw_overwrite_at(&self, path: &Path) {
-        let offer = self.overwrite_offers.borrow_mut().remove(path);
-        // Dismissed outside the borrow: `dismissed` handlers run right away.
-        if let Some(offer) = offer {
-            offer.toast.dismiss();
-        }
-    }
-
-    /// Passes a build request to the build controller.
-    pub fn request_build(&self, reason: Reason) {
-        if let Some(build) = self.build.get() {
-            build.request(reason);
-        }
-    }
-
-    /// Shows a short message (plain text).
-    pub fn toast(&self, message: &str) {
-        let toast = adw::Toast::builder()
-            .title(message)
-            .use_markup(false)
-            .build();
-        self.toasts.add_toast(toast);
-    }
-
-    // ----- settings (live reload) -----
-
-    /// Makes `config` the window's configuration (a reload of `config.toml`): applies what the
-    /// shell derives from it (accelerators, editor font, style schemes, soft wrap, the scanner's
-    /// math environments), then runs the [`WindowState::connect_config_changed`] callbacks with
-    /// [`ConfigFile::Config`]. Nothing happens when nothing changed. `editor.vim` applies to new
-    /// windows only (the toggle is the user's).
     pub fn set_config(self: &Rc<Self>, config: Rc<Config>) {
         let old = self.config.get();
         if *old == *config {
             return;
         }
         self.config.set(config.clone());
-        if old.keys != config.keys {
-            crate::app::reapply_accels(&self.app, &old.keys, &config.keys);
-        }
-        let (was, now) = (&old.editor, &config.editor);
-        if was.font != now.font
-            && let Some(display) = gtk::gdk::Display::default()
-        {
-            editor::install_css(&display, now);
-        }
-        if was.scheme_light != now.scheme_light || was.scheme_dark != now.scheme_dark {
-            let scheme = editor::style_scheme(now, adw::StyleManager::default().is_dark());
-            for editor in self.editors() {
-                editor.set_style_scheme(scheme.as_ref());
-            }
-        }
-        if was.wrap != now.wrap {
-            let mode = if now.wrap {
-                gtk::WrapMode::WordChar
-            } else {
-                gtk::WrapMode::None
-            };
-            for editor in self.editors() {
-                editor.view().set_wrap_mode(mode);
-            }
-        }
-        if was.line_spacing != now.line_spacing
-            || was.show_right_margin != now.show_right_margin
-            || was.right_margin_position != now.right_margin_position
-        {
-            for editor in self.editors() {
-                editor.view().apply_editor_layout(
-                    now.line_spacing,
-                    now.show_right_margin,
-                    now.right_margin_position,
-                );
-            }
-        }
-        if was.math_envs != now.math_envs {
-            self.workspace
-                .set_scan_config(settings::scan_config(&config.editor));
-        }
-        if old.pdf.thumbnails != config.pdf.thumbnails {
-            self.pdf_sidebar
-                .split
-                .set_show_sidebar(config.pdf.thumbnails);
-        }
-        if old.build.on_save != config.build.on_save
-            && let Some(build) = self.build.get()
-        {
-            build.set_auto_build(config.build.on_save);
-        }
-        if old.spell != config.spell {
-            self.refresh_spell_status();
-        }
-        if old.session.restore && !config.session.restore {
-            self.cancel_session_save();
-        }
-        self.notify_config_changed(ConfigFile::Config);
-    }
-
-    /// The snippets: the defaults merged with the user's `snippets.toml`.
-    pub fn snippets(&self) -> Rc<SnippetSet> {
-        self.snippets
-            .borrow_mut()
-            .get_or_insert_with(|| Rc::new(SnippetSet::defaults()))
-            .clone()
-    }
-
-    /// Replaces the snippets (a reload of `snippets.toml`) and runs the config-changed callbacks
-    /// with [`ConfigFile::Snippets`].
-    pub fn set_snippets(self: &Rc<Self>, snippets: Rc<SnippetSet>) {
-        self.snippets.replace(Some(snippets));
-        self.notify_config_changed(ConfigFile::Snippets);
-    }
-
-    /// The quick-action templates: the defaults merged with the user's `prompts.toml`.
-    pub fn prompts(&self) -> Rc<Vec<PromptTemplate>> {
-        self.prompts
-            .borrow_mut()
-            .get_or_insert_with(|| Rc::new(lemma_config::default_prompts()))
-            .clone()
-    }
-
-    /// Replaces the templates (a reload of `prompts.toml`) and runs the config-changed callbacks
-    /// with [`ConfigFile::Prompts`].
-    pub fn set_prompts(self: &Rc<Self>, prompts: Rc<Vec<PromptTemplate>>) {
-        if self.prompts.borrow().as_ref() == Some(&prompts) {
-            return;
-        }
-        self.prompts.replace(Some(prompts));
-        self.notify_config_changed(ConfigFile::Prompts);
-    }
-
-    /// Calls `f(state, file)` after `file` was reloaded and its new values are in place
-    /// (`state.config`, [`WindowState::snippets`], [`WindowState::prompts`]).
-    pub fn connect_config_changed(
-        &self,
-        f: impl Fn(&Rc<WindowState>, ConfigFile) + 'static,
-    ) -> HookId {
-        self.config_hooks.add(Rc::new(f))
-    }
-
-    /// Calls `f(state)` after the project root moved (the first document opened in an empty
-    /// window decides it); `state.workspace.root()` is the new root.
-    pub fn connect_root_changed(&self, f: impl Fn(&Rc<WindowState>) + 'static) -> HookId {
-        self.root_hooks.add(Rc::new(f))
-    }
-
-    /// Removes a callback added by [`WindowState::connect_config_changed`] or
-    /// [`WindowState::connect_root_changed`].
-    pub fn disconnect(&self, id: HookId) {
-        let _ = self.config_hooks.remove(id) || self.root_hooks.remove(id);
-    }
-
-    fn notify_config_changed(self: &Rc<Self>, file: ConfigFile) {
-        for f in self.config_hooks.snapshot() {
-            f(self, file);
+        let ((was, now), eds) = ((&old.editor, &config.editor), self.editors());
+        run_all! {
+            if old.keys != config.keys { crate::app::reapply_accels(&self.app, &old.keys, &config.keys); }
+            if was.font != now.font && let Some(d) = gtk::gdk::Display::default() { editor::install_css(&d, now); }
+            if (&was.scheme_light, &was.scheme_dark) != (&now.scheme_light, &now.scheme_dark) { let sc = editor::style_scheme(now, adw::StyleManager::default().is_dark()); eds.iter().for_each(|e| e.set_style_scheme(sc.as_ref())); }
+            if was.wrap != now.wrap { let m = if now.wrap { gtk::WrapMode::WordChar } else { gtk::WrapMode::None }; eds.iter().for_each(|e| e.view().set_wrap_mode(m)); }
+            if (was.line_spacing, was.show_right_margin, was.right_margin_position) != (now.line_spacing, now.show_right_margin, now.right_margin_position) { eds.iter().for_each(|e| e.view().apply_editor_layout(now.line_spacing, now.show_right_margin, now.right_margin_position)); }
+            if was.math_envs != now.math_envs { self.workspace.set_scan_config(settings::scan_config(now)); }
+            if old.pdf.thumbnails != config.pdf.thumbnails { self.pdf_sidebar.split.set_show_sidebar(config.pdf.thumbnails); }
+            if old.build.on_save != config.build.on_save && let Some(b) = self.build.get() { b.set_auto_build(config.build.on_save); }
+            if old.spell != config.spell { self.refresh_spell_status(); }
+            if old.session.restore && !config.session.restore { self.cancel_session_save(); }
+            self.notify_config_changed(ConfigFile::Config);
         }
     }
 
-    // ----- memory -----
-
-    /// Gives memory back (ARCHITECTURE §7): the PDF view keeps only the textures of the pages on
-    /// screen, the PDF thread frees its SyncTeX scanner (and trims its own heap after that), and
-    /// the allocator returns its free pages to the system. Runs by itself once the window has been
-    /// in the background for [`INACTIVE_TRIM_DELAY`]; hiding the PDF pane trims both PDF caches
-    /// too. A PDF in a window of its own that is active (read while this one is in the
-    /// background) keeps them.
-    pub fn trim_memory(&self) {
-        let pdf_in_use = crate::pdf::detach::window(self).is_some_and(|w| w.is_active());
-        if let Some(pdf) = self.pdf.get()
-            && !pdf_in_use
-        {
-            pdf.view().trim_cache();
-            pdf.trim();
+    fn enable_vim_on(self: &Rc<Self>, ed: &Rc<Editor>) {
+        let Some(im) = ed.enable_vim() else { return };
+        run_all! {
+            for p in ["command-bar-text", "command-text"] { im.connect_notify_local(Some(p), ed_cb!(self, ed, |s, e, _i, _p| if s.is_active(&e) { s.refresh_vim_status(); })); }
+            im.connect_write(ed_cb!(self, ed, |s, e, _i, _v, p| s.vim_write(&e, p, false)));
+            im.connect_edit(ed_cb!(self, ed, |s, e, _i, _v, p| s.vim_edit(&e, p)));
+            let (st, ew) = (Rc::downgrade(self), Rc::downgrade(ed));
+            im.connect_execute_command(move |_, cmd| st.upgrade().zip(ew.upgrade()).is_some_and(|(s, e)| s.vim_execute(&e, cmd)));
         }
-        crate::heap::trim();
     }
 
-    /// Gives the heap's free pages back to the system a moment from now (once for any number of
-    /// calls meanwhile): a closed tab frees its document's buffer, which for a large file is
-    /// many MiB that glibc would otherwise keep.
-    fn trim_heap_soon(self: &Rc<Self>) {
-        if self.heap_trim.borrow().is_some() {
-            return;
-        }
-        let state = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(self.closed_tab_trim_delay.get(), move || {
-            if let Some(state) = state.upgrade() {
-                state.heap_trim.take();
-            }
-            crate::heap::trim();
-        });
-        self.heap_trim.replace(Some(timer));
-    }
-
-    /// Changes how long after a tab closes the allocator gives freed memory back to the system
-    /// ([`CLOSED_TAB_TRIM_DELAY`] by default; tests shorten it).
-    pub fn set_closed_tab_trim_delay(&self, delay: Duration) {
-        self.closed_tab_trim_delay.set(delay);
-    }
-
-    /// Changes how long the window must stay in the background before
-    /// [`WindowState::trim_memory`] runs ([`INACTIVE_TRIM_DELAY`] by default; tests shorten it).
-    pub fn set_trim_delay(&self, delay: Duration) {
-        self.trim_delay.set(delay);
-    }
-
-    /// The window became active (the timer stops) or inactive (it starts).
-    fn activity_changed(self: &Rc<Self>, active: bool) {
-        if let Some(timer) = self.trim_timer.take() {
-            timer.remove();
-        }
-        if active {
-            return;
-        }
-        let state = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(self.trim_delay.get(), move || {
-            if let Some(state) = state.upgrade() {
-                state.trim_timer.take();
-                tracing::debug!("the window is in the background; giving memory back");
-                state.trim_memory();
-            }
-        });
-        self.trim_timer.replace(Some(timer));
-    }
-
-    // ----- desktop integration -----
-
-    /// True when the window has the keyboard focus (or what [`WindowState::set_focus_override`]
-    /// says, in tests).
-    pub fn window_focused(&self) -> bool {
-        self.focus_override
-            .get()
-            .unwrap_or_else(|| self.window.is_active())
-    }
-
-    /// Makes [`WindowState::window_focused`] report `focused` (`None` = the real focus). For
-    /// tests of focus-dependent behaviour (the turn-end notification).
-    pub fn set_focus_override(&self, focused: Option<bool>) {
-        self.focus_override.set(focused);
-    }
-
-    /// Sends a desktop notification with the id `id` (a new one replaces the previous one with
-    /// the same id). Runs that quit by themselves and offscreen (Broadway) runs never send one to
-    /// the desktop; a hook set with [`WindowState::set_notification_hook`] gets it instead.
-    pub fn send_notification(&self, id: &str, notification: &gio::Notification) {
-        if let Some(hook) = self.notification_hook.borrow().as_ref() {
-            hook(id, notification);
-            return;
-        }
-        if self.scripted || offscreen() {
-            tracing::info!("not sending notification {id:?} from an offscreen or scripted run");
-            return;
-        }
-        self.app.send_notification(Some(id), notification);
-    }
-
-    /// Routes [`WindowState::send_notification`] to `hook` (tests); `None` restores the desktop.
-    pub fn set_notification_hook(&self, hook: Option<Box<NotificationHook>>) {
-        self.notification_hook.replace(hook);
-    }
-
-    // ----- Vim -----
-
-    /// True while Vim emulation is on.
-    pub fn vim_enabled(&self) -> bool {
-        self.vim_enabled.get()
-    }
-
-    /// Turns Vim emulation on or off in every editor (and updates the `win.toggle-vim` state).
-    pub fn set_vim_enabled(self: &Rc<Self>, on: bool) {
-        self.vim_enabled.set(on);
-        if let Some(action) = self
-            .window
-            .lookup_action("toggle-vim")
-            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_state(&on.into());
-        }
-        for editor in self.editors() {
-            if on {
-                self.enable_vim_on(&editor);
-            } else {
-                editor.disable_vim();
-            }
-        }
-        self.refresh_vim_status();
-        self.refresh_editor_actions();
-    }
-
-    fn enable_vim_on(self: &Rc<Self>, editor: &Rc<Editor>) {
-        let Some(im) = editor.enable_vim() else {
-            return;
-        };
-        for property in ["command-bar-text", "command-text"] {
-            let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-            im.connect_notify_local(Some(property), move |_, _| {
-                if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade())
-                    && state.is_active(&ed)
-                {
-                    state.refresh_vim_status();
-                }
-            });
-        }
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        im.connect_write(move |_, _, path| {
-            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade()) {
-                state.vim_write(&ed, path, false);
-            }
-        });
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        im.connect_edit(move |_, _, path| {
-            if let (Some(state), Some(ed)) = (state.upgrade(), ed.upgrade()) {
-                state.vim_edit(&ed, path);
-            }
-        });
-        let (state, ed) = (Rc::downgrade(self), Rc::downgrade(editor));
-        im.connect_execute_command(move |_, command| match (state.upgrade(), ed.upgrade()) {
-            (Some(state), Some(ed)) => state.vim_execute(&ed, command),
-            _ => false,
-        });
-    }
-
-    /// VimIMContext's `write` signal (`:w [path]`), and `:w! [path]` (`overwrite`, which also
-    /// writes a file another program changed, or a `path` that exists). A `path` that is not
-    /// the document's own gets a copy of the text (`file_commands::write_copy`).
-    fn vim_write(self: &Rc<Self>, editor: &Rc<Editor>, path: Option<&str>, overwrite: bool) {
+    fn vim_write(self: &Rc<Self>, ed: &Rc<Editor>, path: Option<&str>, ow: bool) {
         if let Some(why) = path.and_then(vim::unsupported_file_name) {
             self.toast(why);
             return;
         }
-        let doc = editor.document();
-        let Some(target) = self.other_file(doc, path) else {
-            self.user_save(doc, overwrite);
+        let doc = ed.document();
+        let Some(t) = self.other_file(doc, path) else {
+            self.user_save(doc, ow);
             return;
         };
-        let (state, doc) = (self.clone(), doc.clone());
-        glib::spawn_future_local(async move {
-            if let Err(e) = file_commands::write_copy(&state, &doc, &target, overwrite).await {
-                state.toast(&e);
-            }
-        });
+        let (s, d) = (self.clone(), doc.clone());
+        self.spawn_toast(async move { file_commands::write_copy(&s, &d, &t, ow).await });
     }
 
-    /// The file an ex command's `path` names (relative to the project root), when it is not
-    /// `doc`'s own.
-    fn other_file(&self, doc: &Document, path: Option<&str>) -> Option<PathBuf> {
-        let path = path.filter(|p| !p.is_empty())?;
-        let target = normalize(&self.workspace.root().path().join(path));
-        (target != doc.path()).then_some(target)
-    }
-
-    /// VimIMContext's `edit` signal: `:e path` opens `path`, relative to the project root; `:e`
-    /// alone reloads the file from disk unless it has unsaved changes (`:e!` discards them, see
-    /// [`WindowState::revert`]).
-    fn vim_edit(self: &Rc<Self>, editor: &Rc<Editor>, path: Option<&str>) {
+    fn vim_edit(self: &Rc<Self>, ed: &Rc<Editor>, path: Option<&str>) {
         let Some(path) = path.filter(|p| !p.is_empty()) else {
-            if editor.document().is_dirty() {
+            if ed.document().is_dirty() {
                 self.toast("No write since last change (add ! to discard the changes)");
             } else {
-                self.revert(editor.document());
+                self.revert(ed.document());
             }
             return;
         };
-        let path = self.workspace.root().path().join(path);
-        let state = self.clone();
-        glib::spawn_future_local(async move {
-            if let Err(e) = state.open_user_file(&path).await {
-                state.toast(&e);
-            }
-        });
+        let (s, p) = (self.clone(), self.workspace.root().path().join(path));
+        self.spawn_toast(async move { s.open_user_file(&p).await.map(|_| ()) });
     }
 
-    /// Replaces `doc`'s text with the file on disk (`:e!`), as one undoable change; unsaved
-    /// changes are lost.
-    pub fn revert(self: &Rc<Self>, doc: &DocRef) {
-        let (state, doc) = (Rc::downgrade(self), doc.clone());
-        glib::spawn_future_local(async move {
-            if let Err(e) = doc.reload().await
-                && let Some(state) = state.upgrade()
-            {
-                state.toast(&e);
-            }
-        });
-    }
-
-    /// VimIMContext's `execute-command` signal, which sees every ex command before Vim runs it.
-    /// The review controller gets the first look; then the file and tab commands GtkSourceView
-    /// does not implement (`:wq`, `:wa`, `:sav`, `:q`, `:qa`, …) are handled here. Returns true
-    /// when the command was handled.
-    ///
-    /// Runs inside the Vim context's key handling: nothing here may close the editor
-    /// synchronously.
-    fn vim_execute(self: &Rc<Self>, editor: &Rc<Editor>, command: &str) -> bool {
-        if review_ui::ex_command(self, editor, command) || keys::ex_command(self, editor, command) {
+    fn vim_execute(self: &Rc<Self>, ed: &Rc<Editor>, command: &str) -> bool {
+        if review_ui::ex_command(self, ed, command)
+            || keys::ex_command(self, ed, command)
+            || vim::substitute::execute(ed, command)
+        {
             return true;
         }
-        // GtkSourceView's `:s` scans the buffer again for every match it replaces.
-        if vim::substitute::execute(editor, command) {
-            return true;
-        }
-        let Some(command) = parse_file_command(command) else {
+        let Some(cmd) = parse_file_command(command) else {
             return false;
         };
-        match command {
-            // Vim emits `write` for these (see `vim_write`).
-            FileCommand::Write {
+        use FileCommand::*;
+        match cmd {
+            Write {
                 quit: false,
                 force: false,
                 ..
-            } => false,
-            // Vim does not know `:w!`.
-            FileCommand::Write {
+            }
+            | Edit { force: false, .. } => return false,
+            Write {
                 path,
                 quit: false,
                 force: true,
-            } => {
-                self.vim_write(editor, path.as_deref(), true);
-                true
-            }
-            FileCommand::Write {
+            } => self.vim_write(ed, path.as_deref(), true),
+            Write {
                 path,
                 quit: true,
                 force,
-            } => {
-                if let Some(why) = path.as_deref().and_then(vim::unsupported_file_name) {
-                    self.toast(why);
-                    return true;
-                }
-                // `:wq path` writes a copy, then closes as `:q` does (`:wq!` as `:q!`).
-                let copy = self.other_file(editor.document(), path.as_deref());
-                let discard = copy.is_some() && force;
-                // The editor may close (and go) while the save runs.
-                let (state, doc, editor) = (
-                    self.clone(),
-                    editor.document().clone(),
-                    Rc::downgrade(editor),
-                );
-                glib::spawn_future_local(async move {
-                    let written = match copy {
-                        Some(target) => {
-                            let result =
-                                file_commands::write_copy(&state, &doc, &target, force).await;
-                            if let Err(e) = &result {
-                                state.toast(e);
-                            }
-                            result.is_ok()
-                        }
-                        None => {
-                            let result = if force {
-                                doc.save_overwriting().await
-                            } else {
-                                doc.save().await
-                            };
-                            let saved = result.is_ok();
-                            state.after_user_save(&doc, result);
-                            saved
-                        }
-                    };
-                    if written && let Some(editor) = editor.upgrade() {
-                        state.close_editor(&editor, discard);
-                    }
-                });
-                true
-            }
-            FileCommand::SaveAs { path: None, .. } => {
-                self.toast("Argument required: :saveas needs a file name");
-                true
-            }
-            FileCommand::SaveAs {
-                path: Some(path),
+            } => self.vim_write_quit(ed, path.as_deref(), force),
+            SaveAs { path: None, .. } => self.toast("Argument required: :saveas needs a file name"),
+            SaveAs {
+                path: Some(p),
                 force,
-            } => {
-                if let Some(why) = vim::unsupported_file_name(&path) {
-                    self.toast(why);
-                    return true;
+            } => match vim::unsupported_file_name(&p) {
+                Some(why) => self.toast(why),
+                None => {
+                    let (s, e, p) = (
+                        self.clone(),
+                        ed.clone(),
+                        self.workspace.root().path().join(p),
+                    );
+                    self.spawn_toast(
+                        async move { file_commands::save_as(&s, &e, &p, force).await },
+                    );
                 }
-                let path = self.workspace.root().path().join(path);
-                let (state, editor) = (self.clone(), editor.clone());
-                // The old tab closes once the file is written, long after this key.
-                glib::spawn_future_local(async move {
-                    if let Err(e) = file_commands::save_as(&state, &editor, &path, force).await {
-                        state.toast(&e);
-                    }
-                });
-                true
-            }
-            // Vim emits `edit` for these (see `vim_edit`).
-            FileCommand::Edit { force: false, .. } => false,
-            // Vim does not know `:e!`: it reloads the file, discarding unsaved changes.
-            FileCommand::Edit {
+            },
+            Edit {
                 path: None,
                 force: true,
-            } => {
-                self.revert(editor.document());
-                true
-            }
-            FileCommand::Edit {
-                path: Some(path),
+            } => self.revert(ed.document()),
+            Edit {
+                path: Some(p),
                 force: true,
-            } => {
-                self.vim_edit(editor, Some(&path));
-                true
+            } => self.vim_edit(ed, Some(&p)),
+            WriteAll { quit } => self.save_all_then(move |s| {
+                if quit {
+                    s.window.close();
+                }
+            }),
+            Quit { force } => {
+                glib::idle_add_local_once(ed_cb!(self, ed, |s, e| s.close_editor(&e, force)));
             }
-            FileCommand::WriteAll { quit } => {
-                self.save_all_then(move |state| {
-                    if quit {
-                        state.window.close();
+            QuitAll { force } => {
+                glib::idle_add_local_once(weak_cb!(self, |s| {
+                    if force {
+                        s.workspace
+                            .dirty_documents()
+                            .iter()
+                            .for_each(|d| crate::recovery::discard(&s, d));
+                        s.inner.close_confirmed.set(true);
                     }
-                });
-                true
-            }
-            // Closing runs from an idle callback: dropping the editor detaches its Vim context,
-            // which must not happen while that context is still dispatching this key.
-            FileCommand::Quit { force } => {
-                let (state, editor) = (Rc::downgrade(self), Rc::downgrade(editor));
-                glib::idle_add_local_once(move || {
-                    if let (Some(state), Some(editor)) = (state.upgrade(), editor.upgrade()) {
-                        state.close_editor(&editor, force);
-                    }
-                });
-                true
-            }
-            FileCommand::QuitAll { force } => {
-                let state = Rc::downgrade(self);
-                glib::idle_add_local_once(move || {
-                    if let Some(state) = state.upgrade() {
-                        if force {
-                            // `:qa!` throws the unsaved changes away, their copies too.
-                            for doc in state.workspace.dirty_documents() {
-                                crate::recovery::discard(&state, &doc);
-                            }
-                            state.close_confirmed.set(true);
-                        }
-                        state.window.close();
-                    }
-                });
-                true
+                    s.window.close();
+                }));
             }
         }
+        true
     }
 
-    /// Closes `editor`'s tab: asks about unsaved changes, unless `discard` is set. Nothing
-    /// happens once its tab is closed.
-    ///
-    /// Discarding the changes of a document under review first reloads it from disk (see
-    /// `WindowState::discard_changes`), so the tab closes a moment later.
-    pub fn close_editor(self: &Rc<Self>, editor: &Editor, discard: bool) {
-        let Some(page) = self.page_of(editor) else {
+    fn vim_write_quit(self: &Rc<Self>, ed: &Rc<Editor>, path: Option<&str>, force: bool) {
+        if let Some(why) = path.and_then(vim::unsupported_file_name) {
+            self.toast(why);
             return;
-        };
-        let doc = editor.document();
-        if discard && doc.review.borrow().is_some() && doc.is_dirty() {
-            let Some(editor) = self.editor_for_widget(editor.widget().upcast_ref()) else {
+        }
+        let copy = self.other_file(ed.document(), path);
+        let (discard, s, doc, ew) = (
+            copy.is_some() && force,
+            self.clone(),
+            ed.document().clone(),
+            Rc::downgrade(ed),
+        );
+        glib::spawn_future_local(async move {
+            let ok = match copy {
+                Some(t) => file_commands::write_copy(&s, &doc, &t, force)
+                    .await
+                    .inspect_err(|e| s.toast(e))
+                    .is_ok(),
+                None => {
+                    let r = if force {
+                        doc.save_overwriting().await
+                    } else {
+                        doc.save().await
+                    };
+                    let ok = r.is_ok();
+                    s.after_user_save(&doc, r);
+                    ok
+                }
+            };
+            if ok && let Some(e) = ew.upgrade() {
+                s.close_editor(&e, discard);
+            }
+        });
+    }
+
+    pub fn close_editor(self: &Rc<Self>, ed: &Editor, discard: bool) {
+        let Some(page) = self.page_of(ed) else { return };
+        if discard && ed.document().review.borrow().is_some() && ed.document().is_dirty() {
+            let Some(ed) = self.editor_for_widget(ed.widget().upcast_ref()) else {
                 return;
             };
-            let state = self.clone();
+            let s = self.clone();
             glib::spawn_future_local(async move {
-                state.discard_changes(editor.document()).await;
-                editor.buffer().set_modified(false);
-                if let Some(page) = state.page_of(&editor) {
-                    state.tab_view.close_page(&page);
+                s.discard_changes(ed.document()).await;
+                ed.buffer().set_modified(false);
+                if let Some(p) = s.page_of(&ed) {
+                    s.tab_view.close_page(&p);
                 }
             });
             return;
         }
         if discard {
-            editor.buffer().set_modified(false);
+            ed.buffer().set_modified(false);
         }
         self.tab_view.close_page(&page);
     }
 
-    /// Moves `new`'s tab to where `old`'s is, selects it and closes `old`, discarding its unsaved
-    /// changes (Save As: `new` shows the file `old` was saved as). With `old`'s tab closed
-    /// already, `new` is only selected.
-    pub fn replace_tab(self: &Rc<Self>, old: &Editor, new: &Editor) {
-        if let (Some(old_page), Some(new_page)) = (self.page_of(old), self.page_of(new)) {
-            let at = self.tab_view.page_position(&old_page);
-            self.tab_view.reorder_page(&new_page, at);
-        }
-        self.select_editor(new);
-        self.close_editor(old, true);
-    }
-
-    /// Throws away the unsaved changes of `doc`, whose tab is about to close. A document under
-    /// review stays in the workspace as a closed document (with the buffer's text) after its tab
-    /// closes, and every reject, agent edit or build saves it; so its text goes back to the file
-    /// on disk first. If the file cannot be read, the review is dropped instead (the document
-    /// then leaves the workspace with its tab). Other documents need nothing: they leave.
     async fn discard_changes(&self, doc: &DocRef) {
         if doc.review.borrow().is_none() || !doc.is_dirty() {
             return;
@@ -1989,380 +865,242 @@ impl WindowState {
 
     // ----- status -----
 
-    /// Updates the window title and every status-bar field from the active editor.
     pub fn refresh_status(&self) {
-        let Some(editor) = self.active_editor() else {
-            self.set_action_enabled("save", false);
-            self.header.save_button.remove_css_class("accent");
-            self.header.title.set_title("Lemma");
-            self.header.title.set_subtitle(&self.root_display());
-            self.window.set_title(Some("Lemma"));
-            self.status.file.set_text("");
-            self.status.position.set_text("");
-            self.status.selection.set_visible(false);
-            self.status.latex_context.set_visible(false);
-            self.status.spell_language.set_visible(false);
-            self.refresh_vim_status();
+        let Some(ed) = self.active_editor() else {
+            run_all! {
+                self.set_action_enabled("save", false); self.header.save_button.remove_css_class("accent");
+                set! { &self.header.title; set_title("Lemma"), set_subtitle(&self.root_display()) };
+                self.window.set_title(Some("Lemma"));
+                self.status.file.set_text(""); self.status.position.set_text("");
+                self.inner.status_cache.pos.set(None); self.inner.status_cache.sel.set((0, 0));
+                self.inner.status_cache.ctx_idle.cancel();
+                self.status.selection.set_visible(false); self.status.spell_language.set_visible(false);
+                self.apply_latex_context(None); self.refresh_vim_status();
+            }
             return;
         };
-        self.set_action_enabled("save", true);
-        let doc = editor.document();
-        let is_dirty = doc.is_dirty();
-        if is_dirty {
-            self.header.save_button.add_css_class("accent");
-        } else {
-            self.header.save_button.remove_css_class("accent");
-        }
-        let dirty = if is_dirty { " •" } else { "" };
-        let root = self.workspace.root();
-        let relative = root
-            .relative(doc.path())
-            .unwrap_or_else(|| doc.path())
-            .display()
-            .to_string();
-        drop(root);
-        self.status.file.set_text(&format!("{relative}{dirty}"));
-        let name = doc.display_name();
-        self.header.title.set_title(&format!("{name}{dirty}"));
-        self.header.title.set_subtitle(&self.root_display());
-        self.window.set_title(Some(&format!("{name} – Lemma")));
-        self.refresh_position(&editor);
-        self.refresh_spell_status();
-        self.refresh_vim_status();
-    }
-
-    fn refresh_position(&self, editor: &Editor) {
-        let (line, col) = editor.cursor_position();
-        self.status
-            .position
-            .set_text(&format!("Ln {line}, Col {col}"));
-        if let Some((start, end)) = editor.buffer().selection_bounds() {
-            let chars = (end.offset() - start.offset()).unsigned_abs();
-            let start_line = start.line();
-            let mut end_line = end.line();
-            if end.starts_line() && end_line > start_line {
-                end_line -= 1;
-            }
-            let lines = (end_line - start_line + 1).max(1);
-            if lines > 1 {
-                self.status.selection.set_text(&format!("{lines} lines"));
-                self.status
-                    .selection
-                    .set_tooltip_text(Some(&format!("{lines} lines, {chars} characters selected")));
-                self.status.selection.set_visible(true);
-            } else if chars > 0 {
-                self.status.selection.set_text(&format!("{chars} sel"));
-                self.status
-                    .selection
-                    .set_tooltip_text(Some(&format!("{chars} characters selected")));
-                self.status.selection.set_visible(true);
-            } else {
-                self.status.selection.set_visible(false);
-            }
-        } else {
-            self.status.selection.set_visible(false);
-        }
-        if let Some((ctx, has_env)) = latex_context_info(editor) {
-            self.status.latex_context.set_text(&ctx);
-            if has_env {
-                self.status
-                    .latex_context
-                    .add_css_class("lemma-status-clickable");
-                self.status
-                    .latex_context
-                    .set_cursor_from_name(Some("pointer"));
-                self.status
-                    .latex_context
-                    .set_tooltip_text(Some("Click to change environment (Ctrl+Shift+E)"));
-            } else {
-                self.status
-                    .latex_context
-                    .remove_css_class("lemma-status-clickable");
-                self.status.latex_context.set_cursor_from_name(None);
-                self.status.latex_context.set_tooltip_text(None);
-            }
-            self.status.latex_context.set_visible(true);
-        } else {
-            self.status.latex_context.set_visible(false);
+        let (doc, is_dirty) = (ed.document(), ed.document().is_dirty());
+        let (dirty, name) = (if is_dirty { " •" } else { "" }, doc.display_name());
+        run_all! {
+            self.set_action_enabled("save", true);
+            if is_dirty { self.header.save_button.add_css_class("accent"); } else { self.header.save_button.remove_css_class("accent"); }
+            self.status.file.set_text(&format!("{}{dirty}", self.relative_path(doc.path())));
+            set! { &self.header.title; set_title(&format!("{name}{dirty}")), set_subtitle(&self.root_display()) };
+            self.window.set_title(Some(&format!("{name} – Lemma")));
+            self.refresh_position(&ed); self.apply_latex_context(latex_context_info(&ed));
+            self.refresh_spell_status(); self.refresh_vim_status();
         }
     }
 
-    /// Updates the clickable spell-checking language indicator in the status bar.
+    fn refresh_position(&self, ed: &Editor) {
+        let sc = &self.inner.status_cache;
+        let pos = ed.cursor_position();
+        if sc.pos.get() != Some(pos) {
+            sc.pos.set(Some(pos));
+            self.status
+                .position
+                .set_text(&format!("Ln {}, Col {}", pos.0, pos.1));
+        }
+        let sel = ed.buffer().selection_bounds().map_or((0, 0), |(s, e)| {
+            let chars = (e.offset() - s.offset()).unsigned_abs();
+            let lines = (e.line() - i32::from(e.starts_line() && e.line() > s.line()) - s.line()
+                + 1)
+            .max(1);
+            if lines > 1 || chars > 0 {
+                (lines, chars)
+            } else {
+                (0, 0)
+            }
+        });
+        if sc.sel.get() != sel {
+            sc.sel.set(sel);
+            match sel {
+                (l, c) if l > 1 => {
+                    set! { &self.status.selection; set_text(&format!("{l} lines")), set_tooltip_text(Some(&format!("{l} lines, {c} characters selected"))), set_visible(true) };
+                }
+                (_, c) if c > 0 => {
+                    set! { &self.status.selection; set_text(&format!("{c} sel")), set_tooltip_text(Some(&format!("{c} characters selected"))), set_visible(true) };
+                }
+                _ => self.status.selection.set_visible(false),
+            }
+        }
+    }
+
+    fn apply_latex_context(&self, next: Option<(String, bool)>) {
+        let mut cached = self.inner.status_cache.latex_ctx.borrow_mut();
+        if *cached == next {
+            return;
+        }
+        let lbl = &self.status.latex_context;
+        match &next {
+            Some((ctx, has_env)) => {
+                if cached.as_ref().map(|c| c.0.as_str()) != Some(ctx.as_str()) {
+                    lbl.set_text(ctx);
+                }
+                if cached.as_ref().map(|c| c.1) != Some(*has_env) {
+                    if *has_env {
+                        set! { lbl; add_css_class("lemma-status-clickable"), set_cursor_from_name(Some("pointer")), set_tooltip_text(Some("Click to change environment (Ctrl+Shift+E)")) };
+                    } else {
+                        set! { lbl; remove_css_class("lemma-status-clickable"), set_cursor_from_name(None), set_tooltip_text(None) };
+                    }
+                }
+                if cached.is_none() {
+                    lbl.set_visible(true);
+                }
+            }
+            None => lbl.set_visible(false),
+        }
+        *cached = next;
+    }
+
     fn refresh_spell_status(&self) {
         if self.active_editor().is_none() {
             self.status.spell_language.set_visible(false);
             return;
         }
-        let enabled = self
-            .window
-            .action_state(spell::TOGGLE_ACTION)
-            .and_then(|v| v.get::<bool>())
-            .unwrap_or(self.config.spell.enabled);
-        if enabled {
-            let lang = self.config.spell.language.as_str();
-            let shown = if lang.is_empty() { "Default" } else { lang };
-            self.status.spell_language.set_text(shown);
-            self.status
-                .spell_language
-                .set_tooltip_text(Some(&format!("Spell Checking ({shown}) — Click to change")));
+        let (text, tip) = if self.spell_enabled() {
+            let s = match self.config.spell.language.as_str() {
+                "" => "Default",
+                l => l,
+            };
+            (s, format!("Spell Checking ({s}) — Click to change"))
         } else {
-            self.status.spell_language.set_text("Spell Off");
-            self.status
-                .spell_language
-                .set_tooltip_text(Some("Spell Checking Off — Click to configure"));
-        }
-        self.status.spell_language.set_visible(true);
+            (
+                "Spell Off",
+                "Spell Checking Off — Click to configure".into(),
+            )
+        };
+        set! { &self.status.spell_language; set_text(text), set_tooltip_text(Some(&tip)), set_visible(true) };
     }
 
-    /// Opens a popover anchored to `status.spell_language` listing installed spell dictionaries
-    /// and a toggle for spell checking. Dictionaries are queried lazily on click.
     fn show_spell_language_popover(self: &Rc<Self>) {
-        let enabled = self
-            .window
-            .action_state(spell::TOGGLE_ACTION)
-            .and_then(|v| v.get::<bool>())
-            .unwrap_or(self.config.spell.enabled);
-        let current = self.config.spell.language.clone();
-
-        let provider = libspelling::Provider::default();
-        let model = provider.list_languages();
-        let mut languages: Vec<(String, String)> = (0..model.n_items())
+        let (enabled, current) = (self.spell_enabled(), self.config.spell.language.clone());
+        let model = libspelling::Provider::default().list_languages();
+        let mut langs: Vec<_> = (0..model.n_items())
             .filter_map(|i| model.item(i).and_downcast::<libspelling::Language>())
             .filter_map(|l| {
-                let code = l.code()?.to_string();
-                let name = l.name().map_or_else(|| code.clone(), |n| n.to_string());
-                Some((name, code))
+                let c = l.code()?.to_string();
+                Some((l.name().map_or_else(|| c.clone(), |n| n.to_string()), c))
             })
             .collect();
-        languages.sort();
-        languages.dedup_by(|a, b| a.1 == b.1);
+        langs.sort();
+        langs.dedup_by(|a, b| a.1 == b.1);
 
-        let popover = gtk::Popover::builder()
-            .has_arrow(true)
-            .position(gtk::PositionType::Top)
-            .build();
-        let container = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(6)
-            .margin_end(6)
-            .width_request(220)
-            .build();
-
-        let toggle_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
-            .margin_start(6)
-            .margin_end(6)
-            .build();
-        let toggle_label = gtk::Label::builder()
-            .label("Check Spelling")
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        let toggle_switch = gtk::Switch::builder()
-            .active(enabled)
-            .valign(gtk::Align::Center)
-            .build();
-        toggle_switch.update_property(&[gtk::accessible::Property::Label("Check Spelling")]);
-        let weak_state = Rc::downgrade(self);
-        let weak_pop = popover.downgrade();
-        toggle_switch.connect_state_set(move |_, active| {
-            if let Some(state) = weak_state.upgrade() {
-                if state.window.lookup_action(spell::TOGGLE_ACTION).is_some() {
-                    let cur = state
-                        .window
-                        .action_state(spell::TOGGLE_ACTION)
-                        .and_then(|v| v.get::<bool>())
-                        .unwrap_or(!active);
-                    if cur != active {
+        let popover =
+            set! { gtk::Popover::new(); set_has_arrow(true), set_position(gtk::PositionType::Top) };
+        let box_v = set! { gtk::Box::new(gtk::Orientation::Vertical, 6); set_margin_top(6), set_margin_bottom(6), set_margin_start(6), set_margin_end(6), set_width_request(220) };
+        let sw = set! { gtk::Switch::new(); set_active(enabled), set_valign(gtk::Align::Center) };
+        sw.update_property(&[gtk::accessible::Property::Label("Check Spelling")]);
+        let (ws, wp) = (Rc::downgrade(self), popover.downgrade());
+        sw.connect_state_set(move |_, on| {
+            if let Some(s) = ws.upgrade() {
+                if s.window.lookup_action(spell::TOGGLE_ACTION).is_some() {
+                    if s.spell_enabled() != on {
                         let _ = WidgetExt::activate_action(
-                            &state.window,
+                            &s.window,
                             &format!("win.{}", spell::TOGGLE_ACTION),
                             None,
                         );
                     }
                 } else {
-                    let res = state.edit_config_file(|text| {
-                        lemma_config::set_value(
-                            text,
-                            "spell",
-                            "enabled",
-                            lemma_config::ConfigValue::Bool(active),
-                        )
-                    });
-                    if res.is_err() {
-                        let mut cfg = (*state.config.get()).clone();
-                        cfg.spell.enabled = active;
-                        state.set_config(Rc::new(cfg));
-                    }
+                    s.update_spell_config(None, on);
                 }
-                state.refresh_spell_status();
+                s.refresh_spell_status();
             }
-            if let Some(pop) = weak_pop.upgrade() {
-                pop.popdown();
+            if let Some(p) = wp.upgrade() {
+                p.popdown();
             }
             glib::Propagation::Proceed
         });
-        toggle_row.append(&toggle_label);
-        toggle_row.append(&toggle_switch);
-        container.append(&toggle_row);
-        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        if languages.is_empty() {
-            let empty = gtk::Label::builder()
-                .label("No dictionaries installed")
-                .css_classes(["dim-label", "caption"])
-                .margin_top(6)
-                .margin_bottom(6)
-                .build();
-            container.append(&empty);
+        let hdr = set! { gtk::Box::new(gtk::Orientation::Horizontal, 12); set_margin_start(6), set_margin_end(6), append(&set! { gtk::Label::new(Some("Check Spelling")); set_xalign(0.0), set_hexpand(true) }), append(&sw) };
+        set! { &box_v; append(&hdr), append(&gtk::Separator::new(gtk::Orientation::Horizontal)) };
+        if langs.is_empty() {
+            box_v.append(&set! { gtk::Label::new(Some("No dictionaries installed")); add_css_class("dim-label"), add_css_class("caption"), set_margin_top(6), set_margin_bottom(6) });
         } else {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["navigation-sidebar"])
-                .build();
-            for (name, code) in languages {
-                let row_box = gtk::Box::builder()
-                    .orientation(gtk::Orientation::Horizontal)
-                    .spacing(8)
-                    .margin_top(4)
-                    .margin_bottom(4)
-                    .margin_start(6)
-                    .margin_end(6)
-                    .build();
-                let name_lbl = gtk::Label::builder()
-                    .label(&name)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(pango::EllipsizeMode::End)
-                    .build();
-                let code_lbl = gtk::Label::builder()
-                    .label(&code)
-                    .css_classes(["caption", "dim-label"])
-                    .build();
-                row_box.append(&name_lbl);
-                row_box.append(&code_lbl);
+            let list = set! { gtk::ListBox::new(); set_selection_mode(gtk::SelectionMode::None), add_css_class("navigation-sidebar") };
+            for (name, code) in langs {
+                let rb = set! { gtk::Box::new(gtk::Orientation::Horizontal, 8); set_margin_top(4), set_margin_bottom(4), set_margin_start(6), set_margin_end(6), append(&set! { gtk::Label::new(Some(&name)); set_xalign(0.0), set_hexpand(true), set_ellipsize(pango::EllipsizeMode::End) }), append(&set! { gtk::Label::new(Some(&code)); add_css_class("caption"), add_css_class("dim-label") }) };
                 if code == current {
-                    let check = gtk::Image::from_icon_name("object-select-symbolic");
-                    row_box.append(&check);
+                    rb.append(&gtk::Image::from_icon_name("object-select-symbolic"));
                 }
-                let row = gtk::ListBoxRow::builder()
-                    .activatable(true)
-                    .child(&row_box)
-                    .build();
-                let weak_state = Rc::downgrade(self);
-                let weak_pop = popover.downgrade();
-                let chosen = code;
-                let click = gtk::GestureClick::new();
-                click.set_button(gtk::gdk::BUTTON_PRIMARY);
-                click.connect_released(move |_, n_press, _, _| {
-                    if n_press != 1 {
-                        return;
+                let row =
+                    set! { gtk::ListBoxRow::new(); set_activatable(true), set_child(Some(&rb)) };
+                let (wp, chosen) = (popover.downgrade(), code);
+                let click = set! { gtk::GestureClick::new(); set_button(gtk::gdk::BUTTON_PRIMARY) };
+                click.connect_released(weak_cb!(self, |s, _g, n, _x, _y| if n == 1 {
+                    s.update_spell_config(Some(&chosen), true);
+                    s.refresh_spell_status();
+                    if let Some(p) = wp.upgrade() {
+                        p.popdown();
                     }
-                    if let Some(state) = weak_state.upgrade() {
-                        state.apply_spell_language(&chosen);
-                    }
-                    if let Some(pop) = weak_pop.upgrade() {
-                        pop.popdown();
-                    }
-                });
+                }));
                 row.add_controller(click);
                 list.append(&row);
             }
-            let scroller = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .propagate_natural_height(true)
-                .max_content_height(240)
-                .child(&list)
-                .build();
-            container.append(&scroller);
+            box_v.append(&set! { gtk::ScrolledWindow::new(); set_hscrollbar_policy(gtk::PolicyType::Never), set_propagate_natural_height(true), set_max_content_height(240), set_child(Some(&list)) });
         }
-
-        popover.set_child(Some(&container));
-        popover.set_parent(&self.status.spell_language);
+        set! { &popover; set_child(Some(&box_v)), set_parent(&self.status.spell_language) };
         popover.connect_closed(|p| p.unparent());
         popover.popup();
     }
 
-    fn apply_spell_language(self: &Rc<Self>, code: &str) {
+    fn update_spell_config(self: &Rc<Self>, language: Option<&str>, enabled: bool) {
+        use lemma_config::{ConfigValue, set_value};
         let saved = self.edit_config_file(|text| {
-            let text = lemma_config::set_value(
-                text,
-                "spell",
-                "language",
-                lemma_config::ConfigValue::Str(code),
-            )?;
-            lemma_config::set_value(
-                &text,
-                "spell",
-                "enabled",
-                lemma_config::ConfigValue::Bool(true),
-            )
+            let t = match language {
+                Some(c) => set_value(text, "spell", "language", ConfigValue::Str(c))?,
+                None => text.into(),
+            };
+            set_value(&t, "spell", "enabled", ConfigValue::Bool(enabled))
         });
         if saved.is_err() {
             let mut cfg = (*self.config.get()).clone();
-            cfg.spell.language = code.to_owned();
-            cfg.spell.enabled = true;
+            if let Some(c) = language {
+                cfg.spell.language = c.into();
+            }
+            cfg.spell.enabled = enabled;
             self.set_config(Rc::new(cfg));
         }
-        self.refresh_spell_status();
     }
 
-    /// Toggles Focus / Zen Mode (`win.toggle-focus-mode`), collapsing sidebar, PDF preview and
-    /// agent panel while remembering their exact prior visibility to restore on toggle-off.
     pub fn set_focus_mode(&self, on: bool) {
-        if on {
-            if self.focus_saved_panes.get().is_some() {
+        let (sb, pdf, ag) = if on {
+            if self.inner.focus_saved_panes.get().is_some() {
                 return;
             }
-            self.focus_saved_panes.set(Some((
+            self.inner.focus_saved_panes.set(Some((
                 self.sidebar.split.shows_sidebar(),
                 self.pdf_pane.is_visible(),
                 self.agent.split.shows_sidebar(),
             )));
-            self.sidebar.split.set_show_sidebar(false);
-            self.pdf_pane.set_visible(false);
-            self.agent.split.set_show_sidebar(false);
+            (false, false, false)
         } else {
-            let Some((sidebar, pdf, agent)) = self.focus_saved_panes.take() else {
+            let Some(p) = self.inner.focus_saved_panes.take() else {
                 return;
             };
-            self.sidebar.split.set_show_sidebar(sidebar);
-            self.pdf_pane.set_visible(pdf);
-            self.agent.split.set_show_sidebar(agent);
-        }
-        if let Some(action) = self
-            .window
-            .lookup_action("toggle-focus-mode")
-            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_state(&on.into());
-        }
-        if let Some(editor) = self.active_editor() {
-            editor.view().grab_focus();
+            p
+        };
+        run_all! {
+            self.sidebar.split.set_show_sidebar(sb); self.pdf_pane.set_visible(pdf);
+            self.agent.split.set_show_sidebar(ag); self.set_action_state("toggle-focus-mode", on);
+            if let Some(ed) = self.active_editor() { ed.view().grab_focus(); }
         }
     }
 
     fn refresh_vim_status(&self) {
-        let status = self.active_editor().and_then(|e| e.vim_status());
         let mode = &self.status.mode;
-        mode.remove_css_class("insert");
-        mode.remove_css_class("visual");
-        match status {
-            Some(status) => {
-                mode.set_visible(true);
-                mode.set_text(status.mode.label());
-                match status.mode {
+        set! { mode; remove_css_class("insert"), remove_css_class("visual") };
+        match self.active_editor().and_then(|e| e.vim_status()) {
+            Some(st) => {
+                set! { mode; set_visible(true), set_text(st.mode.label()) };
+                match st.mode {
                     VimMode::Insert | VimMode::Replace => mode.add_css_class("insert"),
                     VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock => {
-                        mode.add_css_class("visual");
+                        mode.add_css_class("visual")
                     }
-                    VimMode::Normal | VimMode::CommandLine => {}
+                    _ => {}
                 }
-                self.status.vim_command.set_text(&status.command);
+                self.status.vim_command.set_text(&st.command);
             }
             None => {
                 mode.set_visible(false);
@@ -2371,483 +1109,100 @@ impl WindowState {
         }
     }
 
-    /// The project root for display, with the home directory shown as `~`.
-    fn root_display(&self) -> String {
-        crate::fsutil::tilde_path(self.workspace.root().path())
-    }
-
-    // ----- actions and signals -----
+    // ----- actions & signals -----
 
     fn install_actions(self: &Rc<Self>) {
-        let window = &self.window;
-        let simple = |name: &str, run: fn(&Rc<WindowState>)| {
-            let action = gio::SimpleAction::new(name, None);
-            let state = Rc::downgrade(self);
-            action.connect_activate(move |_, _| {
-                if let Some(state) = state.upgrade() {
-                    run(&state);
-                }
-            });
-            window.add_action(&action);
+        macro_rules! simple {
+            ($($n:literal => $f:expr),* $(,)?) => {
+                $(add_action(&self.window, $n, weak_cb!(self, |s| { let f: fn(&Rc<WindowState>) = $f; f(&s); }));)*
+            };
+        }
+        simple! {
+            "save" => |s| s.save_active(), "save-all" => |s| s.save_all(),
+            "new-file" => file_commands::new_file_dialog, "save-as" => file_commands::save_as_dialog,
+            "close-tab" => |s| if let Some(p) = s.tab_view.selected_page() { s.tab_view.close_page(&p); },
+            "close-other-tabs" => |s| s.close_other_tabs(), "reopen-closed-tab" => |s| s.reopen_closed_tab(),
+            "next-tab" => |s| s.step_tab(true), "prev-tab" => |s| s.step_tab(false),
+            "build" => |s| s.request_build(Reason::Manual), "command-palette" => palette::show,
+            "quick-open" => quick_open::show, "project-search" => search_panel::show,
+            "shortcuts" => shortcuts::show, "preferences" => prefs::show, "pdf-search" => pdf::search::show,
+            "goto-definition" => |s| { goto::goto_definition(s); }, "goto-back" => |s| { goto::back(s); },
+            "goto-forward" => |s| { goto::forward(s); }, "show-hover" => |s| { hover::show_at_cursor(s); },
+            "find-references" => labels::find_references, "rename-label" => labels::rename_label,
+            "jump-pair" => pairs::jump, "history" => history_ui::show, "word-count" => wordcount::show,
+            "find" => find_bar::show, "find-replace" => find_bar::show_replace,
+            "find-next" => |s| find_bar::step(s, true), "find-prev" => |s| find_bar::step(s, false),
+            "goto-line" => quick_open::show_goto_line,
+        }
+        let stateful = |n, init: bool, f: fn(&Rc<WindowState>, &gio::SimpleAction)| {
+            let a = gio::SimpleAction::new_stateful(n, None, &init.into());
+            a.connect_activate(weak_cb!(self, |s, act, _p| f(&s, act)));
+            self.window.add_action(&a);
         };
-        simple("save", |s| s.save_active());
-        simple("save-all", |s| s.save_all());
-        simple("new-file", file_commands::new_file_dialog);
-        simple("save-as", file_commands::save_as_dialog);
-        simple("close-tab", |s| {
-            if let Some(page) = s.tab_view.selected_page() {
-                s.tab_view.close_page(&page);
-            }
-        });
-        simple("close-other-tabs", |s| s.close_other_tabs());
-        simple("reopen-closed-tab", |s| s.reopen_closed_tab());
-        simple("next-tab", |s| s.step_tab(true));
-        simple("prev-tab", |s| s.step_tab(false));
-        simple("build", |s| s.request_build(Reason::Manual));
-
-        let vim = gio::SimpleAction::new_stateful("toggle-vim", None, &self.vim_enabled().into());
-        let state = Rc::downgrade(self);
-        vim.connect_activate(move |_, _| {
-            if let Some(state) = state.upgrade() {
-                state.set_vim_enabled(!state.vim_enabled());
-            }
-        });
-        window.add_action(&vim);
-
-        window.add_action(&gio::PropertyAction::new(
-            "toggle-sidebar",
-            &self.sidebar.split,
-            "show-sidebar",
-        ));
-        window.add_action(&gio::PropertyAction::new(
-            "toggle-pdf",
-            &self.pdf_pane,
-            "visible",
-        ));
-        window.add_action(&gio::PropertyAction::new(
-            "toggle-agent",
-            &self.agent.split,
-            "show-sidebar",
-        ));
-
-        let focus_mode = gio::SimpleAction::new_stateful("toggle-focus-mode", None, &false.into());
-        let state = Rc::downgrade(self);
-        focus_mode.connect_activate(move |_, _| {
-            if let Some(state) = state.upgrade() {
-                state.set_focus_mode(state.focus_saved_panes.get().is_none());
-            }
-        });
-        window.add_action(&focus_mode);
-        crate::app::describe_action(
-            "win.toggle-focus-mode",
-            "Focus Mode",
-            crate::app::ShortcutGroup::General,
-            None,
-        );
-        crate::app::set_default_accels(self, &[("win.toggle-focus-mode", &["<Control><Alt>f"])]);
+        run_all! {
+            stateful("toggle-vim", self.vim_enabled(), |s, _| s.set_vim_enabled(!s.vim_enabled()));
+            stateful("toggle-focus-mode", false, |s, _| s.set_focus_mode(s.inner.focus_saved_panes.get().is_none()));
+            stateful("pdf-detach", false, |s, a| { let w = !a.state().and_then(|v| v.get::<bool>()).unwrap_or(false); a.set_state(&pdf::detach::set_detached(s, w).into()); });
+            self.window.add_action(&gio::PropertyAction::new("toggle-sidebar", &self.sidebar.split, "show-sidebar"));
+            self.window.add_action(&gio::PropertyAction::new("toggle-pdf", &self.pdf_pane, "visible"));
+            self.window.add_action(&gio::PropertyAction::new("toggle-agent", &self.agent.split, "show-sidebar"));
+            self.window.add_action(&gio::PropertyAction::new("toggle-pdf-sidebar", &self.pdf_sidebar.split, "show-sidebar"));
+            crate::app::describe_action("win.toggle-focus-mode", "Focus Mode", crate::app::ShortcutGroup::General, None);
+            crate::app::set_default_accels(self, &[("win.toggle-focus-mode", &["<Control><Alt>f"])]);
+            self.set_action_enabled(PDF_SEARCH_ACTION, false); self.refresh_editor_actions();
+            self.window.connect_focus_widget_notify(weak_cb!(self, |s, w| s.focus_moved(gtk::prelude::GtkWindowExt::focus(w).as_ref())));
+        }
     }
 
-    /// Installs the right-click context menu on `tab_view` and its `"tab"` action group.
     fn install_tab_context_menu(self: &Rc<Self>) {
-        let target: Rc<RefCell<Option<glib::WeakRef<adw::TabPage>>>> = Rc::new(RefCell::new(None));
+        let target: Rc<RefCell<Option<glib::WeakRef<adw::TabPage>>>> = Rc::default();
         let group = gio::SimpleActionGroup::new();
-
-        let add = |name: &str, f: fn(&Rc<WindowState>, &adw::TabPage)| -> gio::SimpleAction {
-            let action = gio::SimpleAction::new(name, None);
-            let (state, target) = (Rc::downgrade(self), target.clone());
-            action.connect_activate(move |_, _| {
-                if let Some(state) = state.upgrade()
-                    && let Some(page) = target.borrow().as_ref().and_then(|w| w.upgrade())
-                {
-                    f(&state, &page);
-                }
-            });
-            group.add_action(&action);
-            action
-        };
-
-        let save = add("save", |state, page| {
-            if let Some(editor) = state.editor_for_widget(&page.child()) {
-                state.save_document(editor.document());
-            }
-        });
-        let reopen_closed = add("reopen-closed", |state, _| {
-            state.reopen_closed_tab();
-        });
-        let toggle_pin = add("toggle-pin", |state, page| {
-            state.tab_view.set_page_pinned(page, !page.is_pinned());
-        });
-        let close = add("close", |state, page| {
-            if !page.is_pinned() {
-                state.tab_view.close_page(page);
-            }
-        });
-        let close_others = add("close-others", |state, page| {
-            let others: Vec<adw::TabPage> = (0..state.tab_view.n_pages())
-                .map(|i| state.tab_view.nth_page(i))
-                .filter(|p| p != page && !p.is_pinned())
-                .collect();
-            for p in others {
-                state.tab_view.close_page(&p);
-            }
-        });
-        let close_right = add("close-right", |state, page| {
-            let pos = state.tab_view.page_position(page);
-            let right: Vec<adw::TabPage> = ((pos + 1)..state.tab_view.n_pages())
-                .map(|i| state.tab_view.nth_page(i))
-                .filter(|p| !p.is_pinned())
-                .collect();
-            for p in right {
-                state.tab_view.close_page(&p);
-            }
-        });
-        let copy_path = add("copy-relative-path", |state, page| {
-            let Some(editor) = state.editor_for_widget(&page.child()) else {
-                return;
+        macro_rules! tab_acts {
+            ($($n:literal => $f:expr),* $(,)?) => {
+                [$( { let t = target.clone(); add_action(&group, $n, weak_cb!(self, |s| { let p = t.borrow().as_ref().and_then(|w| w.upgrade()); if let Some(p) = p { let f: fn(&Rc<WindowState>, &adw::TabPage) = $f; f(&s, &p); } })) } ),*]
             };
-            let doc = editor.document();
-            let root = state.workspace.root();
-            let relative = root
-                .relative(doc.path())
-                .unwrap_or_else(|| doc.path())
-                .display()
-                .to_string();
-            drop(root);
-            state.window.clipboard().set_text(&relative);
-            state.toast(&format!("Copied “{relative}”"));
-        });
-
+        }
+        let acts = tab_acts! {
+            "save" => |s, p| if let Some(e) = s.editor_for_widget(&p.child()) { s.save_document(e.document()); },
+            "reopen-closed" => |s, _| s.reopen_closed_tab(),
+            "toggle-pin" => |s, p| s.tab_view.set_page_pinned(p, !p.is_pinned()),
+            "close" => |s, p| if !p.is_pinned() { s.tab_view.close_page(p); },
+            "close-others" => |s, p| s.close_pages(|q| q != p && !q.is_pinned()),
+            "close-right" => |s, p| { let pos = s.tab_view.page_position(p); s.close_pages(|q| s.tab_view.page_position(q) > pos && !q.is_pinned()); },
+            "copy-relative-path" => |s, p| if let Some(e) = s.editor_for_widget(&p.child()) { let r = s.relative_path(e.document().path()); s.window.clipboard().set_text(&r); s.toast(&format!("Copied “{r}”")); },
+        };
         self.window.insert_action_group("tab", Some(&group));
-
         let menu = gio::Menu::new();
-        let file_section = gio::Menu::new();
-        file_section.append(Some("_Save"), Some("tab.save"));
-        menu.append_section(None, &file_section);
-        let pin_section = gio::Menu::new();
-        pin_section.append(Some("_Pin Tab"), Some("tab.toggle-pin"));
-        menu.append_section(None, &pin_section);
-        let path_section = gio::Menu::new();
-        path_section.append(Some("Copy Relative _Path"), Some("tab.copy-relative-path"));
-        menu.append_section(None, &path_section);
-        let close_section = gio::Menu::new();
-        close_section.append(Some("_Close Tab"), Some("tab.close"));
-        close_section.append(Some("Close _Other Tabs"), Some("tab.close-others"));
-        close_section.append(Some("Close Tabs to the _Right"), Some("tab.close-right"));
-        close_section.append(Some("Reopen _Closed Tab"), Some("tab.reopen-closed"));
-        menu.append_section(None, &close_section);
+        let sec = |items: &[(&str, &str)]| {
+            let m = gio::Menu::new();
+            items.iter().for_each(|&(l, a)| m.append(Some(l), Some(a)));
+            menu.append_section(None, &m);
+            m
+        };
+        sec(&[("_Save", "tab.save")]);
+        let pin_sec = sec(&[("_Pin Tab", "tab.toggle-pin")]);
+        sec(&[("Copy Relative _Path", "tab.copy-relative-path")]);
+        sec(&[
+            ("_Close Tab", "tab.close"),
+            ("Close _Other Tabs", "tab.close-others"),
+            ("Close Tabs to the _Right", "tab.close-right"),
+            ("Reopen _Closed Tab", "tab.reopen-closed"),
+        ]);
         self.tab_view.set_menu_model(Some(&menu));
-
-        let state = Rc::downgrade(self);
-        self.tab_view.connect_setup_menu(move |view, page| {
-            let Some(page) = page else {
-                return;
-            };
+        self.tab_view.connect_setup_menu(weak_cb!(self, |s, v, page| {
+            let Some(page) = page else { return };
             target.replace(Some(page.downgrade()));
-            let pinned = page.is_pinned();
-            pin_section.remove_all();
-            pin_section.append(
-                Some(if pinned { "Un_pin Tab" } else { "_Pin Tab" }),
-                Some("tab.toggle-pin"),
-            );
-            toggle_pin.set_enabled(true);
-            close.set_enabled(!pinned);
-            let n = view.n_pages();
-            let pos = view.page_position(page);
-            let has_other_unpinned = (0..n)
-                .map(|i| view.nth_page(i))
-                .any(|p| &p != page && !p.is_pinned());
-            let has_right_unpinned = ((pos + 1)..n)
-                .map(|i| view.nth_page(i))
-                .any(|p| !p.is_pinned());
-            close_others.set_enabled(has_other_unpinned);
-            close_right.set_enabled(has_right_unpinned);
-            let (has_editor, has_closed) = state.upgrade().map_or((false, false), |s| {
-                (
-                    s.editor_for_widget(&page.child()).is_some(),
-                    !s.closed_tabs.borrow().is_empty(),
-                )
-            });
-            save.set_enabled(has_editor);
-            copy_path.set_enabled(has_editor);
-            reopen_closed.set_enabled(has_closed);
-        });
+            let (pinned, n, pos, has_ed) = (page.is_pinned(), v.n_pages(), v.page_position(page), s.editor_for_widget(&page.child()).is_some());
+            set! { &pin_sec; remove_all(), append(Some(if pinned { "Un_pin Tab" } else { "_Pin Tab" }), Some("tab.toggle-pin")) };
+            let flags = [
+                has_ed, !s.inner.closed_tabs.borrow().is_empty(), true, !pinned,
+                (0..n).map(|i| v.nth_page(i)).any(|p| &p != page && !p.is_pinned()),
+                ((pos + 1)..n).map(|i| v.nth_page(i)).any(|p| !p.is_pinned()), has_ed,
+            ];
+            acts.iter().zip(flags).for_each(|(a, on)| a.set_enabled(on));
+        }));
     }
 
-    /// The M3 actions (WP3.0). Each runs its module's function, so the modules fill them in
-    /// without touching the shell; their default accelerators are in `app::DEFAULT_ACCELS`.
-    fn install_m3_actions(self: &Rc<Self>) {
-        let window = &self.window;
-        let simple = |name: &str, run: fn(&Rc<WindowState>)| {
-            let action = gio::SimpleAction::new(name, None);
-            let state = Rc::downgrade(self);
-            action.connect_activate(move |_, _| {
-                if let Some(state) = state.upgrade() {
-                    run(&state);
-                }
-            });
-            window.add_action(&action);
-        };
-        simple("command-palette", palette::show);
-        simple("quick-open", quick_open::show);
-        simple("project-search", search_panel::show);
-        simple("shortcuts", shortcuts::show);
-        simple("preferences", prefs::show);
-        simple("pdf-search", pdf::search::show);
-        simple("goto-definition", |s| {
-            goto::goto_definition(s);
-        });
-        simple("goto-back", |s| {
-            goto::back(s);
-        });
-        simple("goto-forward", |s| {
-            goto::forward(s);
-        });
-        simple("show-hover", |s| {
-            hover::show_at_cursor(s);
-        });
-        simple("find-references", labels::find_references);
-        simple("rename-label", labels::rename_label);
-        simple("jump-pair", pairs::jump);
-        simple("history", history_ui::show);
-        simple("word-count", wordcount::show);
-        // Find and replace in the current file.
-        simple("find", find_bar::show);
-        simple("find-replace", find_bar::show_replace);
-        simple("find-next", |s| find_bar::step(s, true));
-        simple("find-prev", |s| find_bar::step(s, false));
-        simple("goto-line", quick_open::show_goto_line);
-
-        let detach = gio::SimpleAction::new_stateful("pdf-detach", None, &false.into());
-        let state = Rc::downgrade(self);
-        detach.connect_activate(move |action, _| {
-            if let Some(state) = state.upgrade() {
-                let wanted = !action
-                    .state()
-                    .and_then(|v| v.get::<bool>())
-                    .unwrap_or(false);
-                let detached = pdf::detach::set_detached(&state, wanted);
-                action.set_state(&detached.into());
-            }
-        });
-        window.add_action(&detach);
-        window.add_action(&gio::PropertyAction::new(
-            "toggle-pdf-sidebar",
-            &self.pdf_sidebar.split,
-            "show-sidebar",
-        ));
-        // Ctrl+F searches the PDF only while it has the focus, and finds in the file only while
-        // an editor or the find bar has it and Vim is off; elsewhere the key stays the focused
-        // widget's (Vim's page down). Ctrl+G (Go to Line) likewise, so the PDF's search entry
-        // keeps it (next match) and Vim too.
-        self.set_action_enabled(PDF_SEARCH_ACTION, false);
-        self.refresh_editor_actions();
-        let state = Rc::downgrade(self);
-        window.connect_focus_widget_notify(move |window| {
-            if let Some(state) = state.upgrade() {
-                state.focus_moved(gtk::prelude::GtkWindowExt::focus(window).as_ref());
-            }
-        });
-    }
-
-    /// Enables or disables the window action `name`.
-    fn set_action_enabled(&self, name: &str, enabled: bool) {
-        if let Some(action) = self
-            .window
-            .lookup_action(name)
-            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_enabled(enabled);
-        }
-    }
-
-    /// The keyboard focus moved to `focus`: `win.pdf-search` is enabled while it is inside the
-    /// PDF pane, the find actions and Go to Line while it is in an editor or the find bar (and
-    /// Vim is off, see [`WindowState::refresh_editor_actions`]). Focus moving into a popover or
-    /// a dialog (the command palette) leaves them as they were, so the palette sees the state
-    /// of the window behind it.
-    fn focus_moved(&self, focus: Option<&gtk::Widget>) {
-        let Some(focus) = focus else {
-            return;
-        };
-        let transient = focus.ancestor(gtk::Popover::static_type()).is_some()
-            || focus.ancestor(adw::Dialog::static_type()).is_some();
-        if transient {
-            return;
-        }
-        let in_pdf =
-            focus == self.pdf_pane.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&self.pdf_pane);
-        self.set_action_enabled(PDF_SEARCH_ACTION, in_pdf);
-        self.editor_focused
-            .set(focus.is_ancestor(&self.tab_view) || focus.is_ancestor(&self.find_slot));
-        self.refresh_editor_actions();
-    }
-
-    /// Enables the find actions and Go to Line while an editor or the find bar has the focus
-    /// and Vim is off: with Vim on, Ctrl+F, Ctrl+H and Ctrl+G are Vim's own keys (Vim searches
-    /// with `/` and goes to a line with `:12`).
-    fn refresh_editor_actions(&self) {
-        let enabled = self.editor_focused.get() && !self.vim_enabled();
-        for name in EDITOR_ACTIONS {
-            self.set_action_enabled(name, enabled);
-        }
-    }
-
-    // ----- session (M3) -----
-
-    /// Connects the changes the session records (see `session.rs`) to
-    /// [`WindowState::session_changed`]: tabs, panes, sizes, the sidebar page and the PDF view.
-    /// Cursor moves and scrolling are connected per editor.
-    fn connect_session_triggers(self: &Rc<Self>) {
-        let changed = |state: &Weak<WindowState>| {
-            if let Some(state) = state.upgrade() {
-                state.session_changed();
-            }
-        };
-        let state = Rc::downgrade(self);
-        self.tab_view
-            .connect_selected_page_notify(move |_| changed(&state));
-        let state = Rc::downgrade(self);
-        self.tab_view
-            .connect_page_attached(move |_, _, _| changed(&state));
-        let state = Rc::downgrade(self);
-        self.tab_view
-            .connect_page_detached(move |_, _, _| changed(&state));
-        let state = Rc::downgrade(self);
-        self.tab_view
-            .connect_page_reordered(move |_, _, _| changed(&state));
-        for split in [
-            &self.sidebar.split,
-            &self.agent.split,
-            &self.pdf_sidebar.split,
-        ] {
-            let state = Rc::downgrade(self);
-            split.connect_show_sidebar_notify(move |_| changed(&state));
-        }
-        let state = Rc::downgrade(self);
-        self.sidebar
-            .stack
-            .connect_visible_child_name_notify(move |_| changed(&state));
-        let state = Rc::downgrade(self);
-        self.paned.connect_position_notify(move |_| changed(&state));
-        let state = Rc::downgrade(self);
-        self.pdf_pane
-            .connect_visible_notify(move |_| changed(&state));
-        if let Some(pdf) = self.pdf.get() {
-            let state = Rc::downgrade(self);
-            pdf.view().connect_changed(move |_| changed(&state));
-        }
-    }
-
-    /// True when the session is saved: windows with `paths` that do not quit by themselves,
-    /// while `[session] restore` is on ([`WindowState::set_session_autosave`] overrides the
-    /// first part, for tests).
-    pub fn session_saves_enabled(&self) -> bool {
-        let wanted = self
-            .session
-            .autosave
-            .get()
-            .unwrap_or(!self.scripted && self.paths.is_some());
-        wanted && self.config.session.restore
-    }
-
-    /// Switches the session saves on or off regardless of the window (`None`: the default, see
-    /// [`WindowState::session_saves_enabled`]). For tests, with temporary XDG directories.
-    pub fn set_session_autosave(&self, on: Option<bool>) {
-        self.session.autosave.set(on);
-        if on == Some(false) {
-            self.cancel_session_save();
-        }
-    }
-
-    /// Changes how long after the last change the session is saved ([`SESSION_DEBOUNCE`]).
-    pub fn set_session_debounce(&self, delay: Duration) {
-        self.session.debounce.set(delay);
-    }
-
-    /// Something the session records changed: `session::save` runs once things have been quiet
-    /// for [`SESSION_DEBOUNCE`] (nothing happens while saves are off). Modules with session
-    /// state of their own call it too.
-    pub fn session_changed(self: &Rc<Self>) {
-        if !self.session_saves_enabled() || self.focus_saved_panes.get().is_some() {
-            return;
-        }
-        self.session.last_dirty.set(Some(Instant::now()));
-        if self.session_timer.borrow().is_some() {
-            return;
-        }
-        self.schedule_session_timer(self.session.debounce.get());
-    }
-
-    fn schedule_session_timer(self: &Rc<Self>, delay: Duration) {
-        let state = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(delay, move || {
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            state.session_timer.take();
-            let Some(dirty_at) = state.session.last_dirty.get() else {
-                return;
-            };
-            let debounce = state.session.debounce.get();
-            if let Some(remaining) = debounce.checked_sub(dirty_at.elapsed())
-                && !remaining.is_zero()
-            {
-                state.schedule_session_timer(remaining);
-                return;
-            }
-            state.session.last_dirty.set(None);
-            if state.session_saves_enabled() {
-                session::save(&state);
-            }
-        });
-        self.session_timer.replace(Some(timer));
-    }
-
-    /// True while a debounced session save is waiting.
-    pub fn session_save_pending(&self) -> bool {
-        self.session_timer.borrow().is_some()
-    }
-
-    /// Saves the session now (when saves are on), instead of waiting for the debounce: the
-    /// window is closing.
-    pub fn save_session_now(self: &Rc<Self>) {
-        self.cancel_session_save();
-        if self.session_saves_enabled() {
-            session::save(self);
-        }
-    }
-
-    fn cancel_session_save(&self) {
-        self.session.last_dirty.set(None);
-        if let Some(timer) = self.session_timer.take() {
-            timer.remove();
-        }
-    }
-
-    // ----- the configuration file (M3) -----
-
-    /// Tells the window which settings files the app reads (the app does, right after creating
-    /// it; tests may point it at temporary ones).
-    pub fn set_settings_files(&self, files: Option<SettingsFiles>) {
-        self.settings_files.replace(files);
-    }
-
-    /// The `config.toml` the app reads (`LEMMA_CONFIG`, else `~/.config/lemma/config.toml`);
-    /// the "Open config file" button of Preferences opens it.
-    pub fn config_file(&self) -> Option<PathBuf> {
-        self.settings_files
-            .borrow()
-            .as_ref()
-            .map(|f| f.config.clone())
-    }
-
-    /// Changes `config.toml` through `edit` (old text → new text, e.g. `|text|
-    /// lemma_config::set_value(text, "pdf", "thumbnails", ConfigValue::Bool(true))`), the way
-    /// Preferences does: the new text must be a valid configuration; a `config.toml` that is a
-    /// symbolic link (a dotfiles repository) is written where it points; a missing file is
-    /// created; the write is atomic. The new configuration applies to this window at once
-    /// ([`WindowState::set_config`]); the live reload then finds nothing new. Nothing is written
-    /// when the configuration is not a regular file (`LEMMA_CONFIG=/dev/null`) or there is none.
     pub fn edit_config_file(
         self: &Rc<Self>,
         edit: impl FnOnce(&str) -> Result<String, String>,
@@ -2857,378 +1212,190 @@ impl WindowState {
             .ok_or("There is no configuration file (no home directory)")?;
         let target = writable_config_target(&path)?;
         let old = match std::fs::read_to_string(&target) {
-            Ok(text) => text,
+            Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
         let new = edit(&old)?;
-        let config = lemma_config::parse(&new).map_err(|e| settings::error_message(&path, &e))?;
+        let cfg = lemma_config::parse(&new).map_err(|e| settings::error_message(&path, &e))?;
         if new != old {
-            write_atomically(&target, &new)
+            std::fs::create_dir_all(target.parent().unwrap_or(Path::new(".")))
+                .and_then(|()| {
+                    crate::fsutil::write_atomic_with_permissions(
+                        &target,
+                        new.as_bytes(),
+                        std::fs::metadata(&target).ok().map(|m| m.permissions()),
+                    )
+                })
                 .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
         }
-        self.set_config(Rc::new(config));
+        self.set_config(Rc::new(cfg));
         Ok(())
     }
 
     fn connect_signals(self: &Rc<Self>) {
-        let state = Rc::downgrade(self);
-        self.tab_overview
-            .connect_local("create-tab", false, move |values| {
-                if let Ok(overview) = values[0].get::<adw::TabOverview>() {
-                    overview.set_open(false);
-                }
-                if let Some(state) = state.upgrade() {
-                    let _ = WidgetExt::activate_action(&state.window, "win.new-file", None);
-                }
+        run_all! {
+            let w = Rc::downgrade(self);
+            self.tab_overview.connect_local("create-tab", false, move |v| {
+                if let Ok(ov) = v[0].get::<adw::TabOverview>() { ov.set_open(false); }
+                if let Some(s) = w.upgrade() { let _ = WidgetExt::activate_action(&s.window, "win.new-file", None); }
                 Some(None::<adw::TabPage>.to_value())
             });
-        let state = Rc::downgrade(self);
-        self.tab_view.connect_selected_page_notify(move |_| {
-            if let Some(state) = state.upgrade() {
-                state.refresh_status();
-                if let Some(editor) = state.active_editor() {
-                    editor.view().grab_focus();
-                }
-            }
-        });
-        let state = Rc::downgrade(self);
-        self.tab_view.connect_n_pages_notify(move |view| {
-            if let Some(state) = state.upgrade() {
-                state.show_editor_page();
-                if view.n_pages() == 0 {
-                    crate::projects::refresh_recent_ui(&state);
-                }
-            }
-        });
-        let ctx_click = gtk::GestureClick::new();
-        ctx_click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let state = Rc::downgrade(self);
-        ctx_click.connect_released(move |gesture, n_press, x, y| {
-            if n_press != 1 {
-                return;
-            }
-            if let Some(widget) = gesture.widget()
-                && !widget.contains(x, y)
-            {
-                return;
-            }
-            if let Some(state) = state.upgrade()
-                && let Some(editor) = state.active_editor()
-                && pairs::enclosing_env(&editor, editor.cursor_offset())
-                    .is_some_and(|env| env.name != "document")
-            {
-                let _ = WidgetExt::activate_action(&state.window, "win.change-environment", None);
-            }
-        });
-        self.status.latex_context.add_controller(ctx_click);
-        let spell_click = gtk::GestureClick::new();
-        spell_click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let state = Rc::downgrade(self);
-        spell_click.connect_released(move |gesture, n_press, x, y| {
-            if n_press != 1 {
-                return;
-            }
-            if let Some(widget) = gesture.widget()
-                && !widget.contains(x, y)
-            {
-                return;
-            }
-            if let Some(state) = state.upgrade()
-                && state.active_editor().is_some()
-            {
-                state.show_spell_language_popover();
-            }
-        });
-        self.status.spell_language.add_controller(spell_click);
-        let state = Rc::downgrade(self);
-        self.window
-            .connect_action_state_changed(Some(spell::TOGGLE_ACTION), move |_, _, _| {
-                if let Some(state) = state.upgrade() {
-                    state.refresh_spell_status();
+            self.tab_view.connect_selected_page_notify(weak_cb!(self, |s, _v| { s.refresh_status(); s.session_changed(); if let Some(e) = s.active_editor() { e.view().grab_focus(); } }));
+            self.tab_view.connect_n_pages_notify(weak_cb!(self, |s, v| { s.show_editor_page(); if v.n_pages() == 0 { crate::projects::refresh_recent_ui(&s); } }));
+            self.tab_view.connect_page_attached(weak_cb!(self, |s, _v, _p, _i| s.session_changed()));
+            self.tab_view.connect_page_detached(weak_cb!(self, |s, _v, p, _i| { s.page_detached(p); s.session_changed(); }));
+            self.tab_view.connect_page_reordered(weak_cb!(self, |s, _v, _p, _i| s.session_changed()));
+            for sp in [&self.sidebar.split, &self.agent.split, &self.pdf_sidebar.split] { sp.connect_show_sidebar_notify(weak_cb!(self, |s, _x| s.session_changed())); }
+            self.sidebar.stack.connect_visible_child_name_notify(weak_cb!(self, |s, _x| s.session_changed()));
+            self.paned.connect_position_notify(weak_cb!(self, |s, _x| s.session_changed()));
+            self.pdf_pane.connect_visible_notify(weak_cb!(self, |s, _x| s.session_changed()));
+            self.on_status_click(&self.status.latex_context, |s| if let Some(e) = s.active_editor() && pairs::enclosing_env(&e, e.cursor_offset()).is_some_and(|env| env.name != "document") { let _ = WidgetExt::activate_action(&s.window, "win.change-environment", None); });
+            self.on_status_click(&self.status.spell_language, |s| if s.active_editor().is_some() { s.show_spell_language_popover(); });
+            self.on_status_click(&self.status.position, |s| if s.active_editor().is_some() { quick_open::show_goto_line(s); });
+            self.on_status_click(&self.status.build, |s| diagnostics_panel::reveal(s));
+            self.window.connect_action_state_changed(Some(spell::TOGGLE_ACTION), weak_cb!(self, |s, _w, _n, _v| s.refresh_spell_status()));
+            self.window.connect_is_active_notify(weak_cb!(self, |s, w| s.activity_changed(w.is_active())));
+            let w = Rc::downgrade(self);
+            self.tab_view.connect_close_page(move |v, p| w.upgrade().map_or(glib::Propagation::Proceed, |s| s.close_page(v, p)));
+            let h = RefCell::new(Some(adw::StyleManager::default().connect_dark_notify(weak_cb!(self, |s, st| { let sc = editor::style_scheme(&s.config.editor, st.is_dark()); s.editors().iter().for_each(|e| e.set_style_scheme(sc.as_ref())); }))));
+            let w = Rc::downgrade(self);
+            self.window.connect_destroy(move |_| {
+                if let Some(id) = h.take() { adw::StyleManager::default().disconnect(id); }
+                if let Some(s) = w.upgrade() {
+                    [s.inner.trim_timer.take(), s.inner.heap_trim.take()].into_iter().flatten().for_each(glib::SourceId::remove);
+                    s.inner.session_debouncer.cancel(); s.inner.status_cache.ctx_idle.cancel();
                 }
             });
-        let pos_click = gtk::GestureClick::new();
-        pos_click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let state = Rc::downgrade(self);
-        pos_click.connect_released(move |gesture, n_press, x, y| {
-            if n_press != 1 {
-                return;
-            }
-            if let Some(widget) = gesture.widget()
-                && !widget.contains(x, y)
-            {
-                return;
-            }
-            if let Some(state) = state.upgrade()
-                && state.active_editor().is_some()
-            {
-                quick_open::show_goto_line(&state);
-            }
-        });
-        self.status.position.add_controller(pos_click);
-        let build_click = gtk::GestureClick::new();
-        build_click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let state = Rc::downgrade(self);
-        build_click.connect_released(move |gesture, n_press, x, y| {
-            if n_press != 1 {
-                return;
-            }
-            if let Some(widget) = gesture.widget()
-                && !widget.contains(x, y)
-            {
-                return;
-            }
-            if let Some(state) = state.upgrade() {
-                diagnostics_panel::reveal(&state);
-            }
-        });
-        self.status.build.add_controller(build_click);
-        let state = Rc::downgrade(self);
-        self.tab_view.connect_page_detached(move |_, page, _| {
-            if let Some(state) = state.upgrade() {
-                state.page_detached(page);
-            }
-        });
-        let state = Rc::downgrade(self);
-        self.tab_view.connect_close_page(move |view, page| {
-            let Some(state) = state.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            state.close_page(view, page)
-        });
-
-        let style = adw::StyleManager::default();
-        let state = Rc::downgrade(self);
-        let handler = style.connect_dark_notify(move |style| {
-            if let Some(state) = state.upgrade() {
-                let scheme = editor::style_scheme(&state.config.editor, style.is_dark());
-                for editor in state.editors() {
-                    editor.set_style_scheme(scheme.as_ref());
-                }
-            }
-        });
-        let handler = RefCell::new(Some(handler));
-        let state = Rc::downgrade(self);
-        self.window.connect_destroy(move |_| {
-            if let Some(handler) = handler.take() {
-                adw::StyleManager::default().disconnect(handler);
-            }
-            if let Some(state) = state.upgrade() {
-                for timer in [
-                    state.trim_timer.take(),
-                    state.heap_trim.take(),
-                    state.session_timer.take(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    timer.remove();
-                }
-            }
-        });
-        let state = Rc::downgrade(self);
-        self.window.connect_is_active_notify(move |window| {
-            if let Some(state) = state.upgrade() {
-                state.activity_changed(window.is_active());
-            }
-        });
-
-        let state = Rc::downgrade(self);
-        self.window
-            .connect_close_request(move |_| match state.upgrade() {
-                Some(state) => state.close_request(),
-                None => glib::Propagation::Proceed,
-            });
+            let w = Rc::downgrade(self);
+            self.window.connect_close_request(move |_| w.upgrade().map_or(glib::Propagation::Proceed, |s| s.close_request()));
+        }
     }
 
     fn close_page(self: &Rc<Self>, view: &adw::TabView, page: &adw::TabPage) -> glib::Propagation {
-        let Some(editor) = self.editor_for_widget(&page.child()) else {
+        let Some(ed) = self.editor_for_widget(&page.child()) else {
             return glib::Propagation::Proceed;
         };
-        let doc = editor.document().clone();
+        let doc = ed.document().clone();
         if self.scripted || !doc.is_dirty() {
             return glib::Propagation::Proceed;
         }
-        let (state, view, page) = (self.clone(), view.clone(), page.clone());
+        let (s, view, page) = (self.clone(), view.clone(), page.clone());
         glib::spawn_future_local(async move {
-            // Auto-save waits until the answer is carried out: Discard reloads a document under
-            // review from its file before the tab closes, and it is unsaved until then.
-            let asking = Asking::begin(&state.asking);
-            let mut ask_again = false;
-            let confirm = match state.ask_save(std::slice::from_ref(&doc)).await {
-                SaveChoice::Cancel => false,
-                SaveChoice::Discard => {
-                    crate::recovery::discard(&state, &doc);
-                    state.discard_changes(&doc).await;
-                    true
-                }
-                SaveChoice::Save => {
-                    let versions = Versions::of(std::slice::from_ref(&doc));
-                    let result = doc.save().await;
-                    let saved = result.is_ok();
-                    // A file another program changed gets the Overwrite toast.
-                    state.report_user_save(&doc, result);
-                    // What was typed while the file was written is not in it.
-                    ask_again = saved && versions.edited_since(std::slice::from_ref(&doc));
-                    saved && !ask_again
-                }
-            };
-            view.close_page_finish(&page, confirm);
-            if ask_again {
+            let (ok, again) = s.confirm_close(std::slice::from_ref(&doc), false).await;
+            view.close_page_finish(&page, ok);
+            if again {
                 view.close_page(&page);
             }
-            drop(asking);
-            crate::autosave::resume(&state);
         });
         glib::Propagation::Stop
     }
 
-    /// True once the window closes for good: the user answered "Save changes?" (or threw the
-    /// changes away with `:qa!`), or the system ends the process. Unsaved changes left then were
-    /// discarded on purpose, or are kept in their recovery files.
-    pub fn is_closing(&self) -> bool {
-        self.close_confirmed.get()
-    }
-
-    /// True while a "Save changes?" dialog waits for the user's answer, and until the answer is
-    /// carried out: nothing is saved by itself meanwhile (auto-save waits), since the answer may
-    /// be to discard the changes.
-    pub fn is_asking(&self) -> bool {
-        self.asking.get() > 0
-    }
-
-    /// Closes the window without asking about unsaved changes: the system is ending the process
-    /// (`SIGTERM`, `SIGHUP`, Ctrl+C), and the changes are kept in their recovery files, which the
-    /// caller writes first (`recovery::write_now`).
     pub fn close_without_asking(self: &Rc<Self>) {
-        self.close_confirmed.set(true);
+        self.inner.close_confirmed.set(true);
         if self.close_under_dialogs() {
             return;
         }
-        // A dialog that is still closing kept the window: tried again until it has gone, for a
-        // second at most; then the window goes without its close-request (the session is saved
-        // here instead).
-        let (weak, tries) = (Rc::downgrade(self), Cell::new(0));
+        let (w, tries) = (Rc::downgrade(self), Cell::new(0u8));
         glib::timeout_add_local(Duration::from_millis(20), move || {
-            let Some(state) = weak.upgrade() else {
+            let Some(s) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if state.close_under_dialogs() {
+            if s.close_under_dialogs() {
                 return glib::ControlFlow::Break;
             }
             tries.set(tries.get() + 1);
             if tries.get() < 50 {
                 return glib::ControlFlow::Continue;
             }
-            state.save_session_now();
-            state.window.destroy();
+            s.save_session_now();
+            s.window.destroy();
             glib::ControlFlow::Break
         });
     }
 
-    /// Closes the window's open dialogs, then the window; true once the window has closed. With
-    /// a dialog open, libadwaita gives the window's close to the dialog and keeps the window,
-    /// before the window's own close-request handlers run: the window, and so the process,
-    /// would stay until a second signal.
-    fn close_under_dialogs(&self) -> bool {
-        // Listed first: closing one changes the list.
-        let open: Vec<adw::Dialog> = self
-            .window
-            .dialogs()
-            .iter::<adw::Dialog>()
-            .flatten()
-            .collect();
-        for dialog in open {
-            dialog.force_close();
-        }
-        self.window.close();
-        !self.window.is_visible()
-    }
-
     fn close_request(self: &Rc<Self>) -> glib::Propagation {
-        // Restore panes collapsed by Focus Mode before capturing the session so quitting in Focus
-        // Mode never overwrites the user's normal layout.
-        if self.focus_saved_panes.get().is_some() {
+        if self.inner.focus_saved_panes.get().is_some() {
             self.set_focus_mode(false);
         }
-        // The session as the user left it: every tab is still there.
         self.save_session_now();
-        if self.scripted || self.close_confirmed.get() {
+        if self.scripted || self.inner.close_confirmed.get() {
             return glib::Propagation::Proceed;
         }
         let dirty = self.workspace.dirty_documents();
         if dirty.is_empty() {
             return glib::Propagation::Proceed;
         }
-        let state = self.clone();
+        let s = self.clone();
         glib::spawn_future_local(async move {
-            // Auto-save waits until the answer is carried out (see `close_page`).
-            let asking = Asking::begin(&state.asking);
-            let mut ask_again = false;
-            let close = match state.ask_save(&dirty).await {
-                SaveChoice::Cancel => false,
-                SaveChoice::Discard => {
-                    for doc in &dirty {
-                        crate::recovery::discard(&state, doc);
-                    }
-                    true
-                }
-                SaveChoice::Save => {
-                    let versions = Versions::of(&state.workspace.documents());
-                    match state.workspace.save_all_dirty().await {
-                        Ok(()) => {
-                            // What was typed while the files were written is not in them.
-                            ask_again = versions.edited_since(&state.workspace.dirty_documents());
-                            !ask_again
-                        }
-                        Err(failures) => {
-                            state.report_save_failures(failures);
-                            false
-                        }
-                    }
-                }
-            };
+            let (close, again) = s.confirm_close(&dirty, true).await;
             if close {
-                state.close_confirmed.set(true);
-                state.window.close();
-            } else if ask_again {
-                state.window.close();
+                s.inner.close_confirmed.set(true);
             }
-            drop(asking);
-            crate::autosave::resume(&state);
+            if close || again {
+                s.window.close();
+            }
         });
         glib::Propagation::Stop
     }
 
-    /// Asks "Save changes?" about `docs`. The caller holds back auto-save ([`Asking`]) until it
-    /// has carried out the answer, which may be to throw the changes away.
-    async fn ask_save(&self, docs: &[DocRef]) -> SaveChoice {
-        let body = match docs {
-            [doc] => format!(
-                "“{}” has unsaved changes. Unsaved changes are lost if you discard them.",
-                doc.display_name()
-            ),
-            _ => {
-                let names: Vec<String> = docs.iter().map(|d| d.display_name()).collect();
-                format!(
-                    "{} documents have unsaved changes: {}.",
-                    docs.len(),
-                    names.join(", ")
-                )
+    async fn confirm_close(self: &Rc<Self>, docs: &[DocRef], is_win: bool) -> (bool, bool) {
+        let asking = Asking::begin(&self.inner.asking);
+        let res = match self.ask_save(docs).await {
+            SaveChoice::Cancel => (false, false),
+            SaveChoice::Discard => {
+                for doc in docs {
+                    crate::recovery::discard(self, doc);
+                    if !is_win {
+                        self.discard_changes(doc).await;
+                    }
+                }
+                (true, false)
+            }
+            SaveChoice::Save if is_win => {
+                let v = Versions::of(&self.workspace.documents());
+                match self.workspace.save_all_dirty().await {
+                    Ok(()) => {
+                        let a = v.edited_since(&self.workspace.dirty_documents());
+                        (!a, a)
+                    }
+                    Err(f) => {
+                        self.report_save_failures(f);
+                        (false, false)
+                    }
+                }
+            }
+            SaveChoice::Save => {
+                let (doc, v) = (&docs[0], Versions::of(docs));
+                let r = doc.save().await;
+                let saved = r.is_ok();
+                self.report_user_save(doc, r);
+                let again = saved && v.edited_since(docs);
+                (saved && !again, again)
             }
         };
-        let dialog = adw::AlertDialog::new(Some("Save Changes?"), Some(&body));
-        dialog.add_responses(&[
-            ("cancel", "_Cancel"),
-            ("discard", "_Discard"),
-            ("save", "_Save"),
-        ]);
-        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("save"));
-        dialog.set_close_response("cancel");
-        match dialog.choose_future(Some(&self.window)).await.as_str() {
+        drop(asking);
+        crate::autosave::resume(self);
+        res
+    }
+
+    async fn ask_save(&self, docs: &[DocRef]) -> SaveChoice {
+        let body = match docs {
+            [d] => format!(
+                "“{}” has unsaved changes. Unsaved changes are lost if you discard them.",
+                d.display_name()
+            ),
+            _ => format!(
+                "{} documents have unsaved changes: {}.",
+                docs.len(),
+                docs.iter()
+                    .map(|d| d.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let d = set! { adw::AlertDialog::new(Some("Save Changes?"), Some(&body)); add_responses(&[("cancel", "_Cancel"), ("discard", "_Discard"), ("save", "_Save")]), set_response_appearance("discard", adw::ResponseAppearance::Destructive), set_response_appearance("save", adw::ResponseAppearance::Suggested), set_default_response(Some("save")), set_close_response("cancel") };
+        match d.choose_future(Some(&self.window)).await.as_str() {
             "save" => SaveChoice::Save,
             "discard" => SaveChoice::Discard,
             _ => SaveChoice::Cancel,
@@ -3236,14 +1403,12 @@ impl WindowState {
     }
 }
 
-/// The action enabled only while the PDF pane has the focus.
-const PDF_SEARCH_ACTION: &str = "pdf-search";
+fn toast_btn(title: &str, btn: &str, timeout: u32) -> adw::Toast {
+    set! { adw::Toast::new(title); set_use_markup(false), set_button_label(Some(btn)), set_timeout(timeout) }
+}
 
-/// Status-bar label for the LaTeX context at `editor`'s cursor (enclosing environment and/or
-/// math mode, e.g. `align* · Display Math`, `proof`, `Math`, `Prose`), plus whether the cursor
-/// is inside a non-`document` environment (so clicking triggers `win.change-environment`).
-fn latex_context_info(editor: &Editor) -> Option<(String, bool)> {
-    let doc = editor.document();
+fn latex_context_info(ed: &Editor) -> Option<(String, bool)> {
+    let doc = ed.document();
     let is_tex = doc
         .path()
         .extension()
@@ -3256,49 +1421,29 @@ fn latex_context_info(editor: &Editor) -> Option<(String, bool)> {
     if !is_tex || !doc.has_line_states() {
         return None;
     }
-    let offset = editor.cursor_offset();
-    let ctx = match doc.context_at_byte(offset) {
-        lemma_syntax::Context::CommandName { start } => {
-            let line = doc.line_index().line_of(offset);
-            let line_start = doc.line_index().line_start(line);
-            doc.context_at_byte(line_start + start as usize)
-        }
+    let off = ed.cursor_offset();
+    let ctx = match doc.context_at_byte(off) {
+        lemma_syntax::Context::CommandName { start } => doc.context_at_byte(
+            doc.line_index().line_start(doc.line_index().line_of(off)) + start as usize,
+        ),
         other => other,
     };
-    let math_mode = match ctx {
+    let math = match ctx {
         lemma_syntax::Context::Math { display: true, .. } => Some("Display Math"),
         lemma_syntax::Context::Math { display: false, .. } => Some("Math"),
         _ => None,
     };
-    let env_name = pairs::enclosing_env(editor, offset)
-        .filter(|env| env.name != "document")
-        .map(|env| env.name);
-    let result = match (env_name, math_mode) {
-        (Some(env), Some(mode)) => (format!("{env} · {mode}"), true),
-        (Some(env), None) => (env, true),
-        (None, Some(mode)) => (mode.to_owned(), false),
-        (None, None) => ("Prose".to_owned(), false),
-    };
-    Some(result)
+    let env = pairs::enclosing_env(ed, off)
+        .filter(|e| e.name != "document")
+        .map(|e| e.name);
+    Some(match (env, math) {
+        (Some(e), Some(m)) => (format!("{e} · {m}"), true),
+        (Some(e), None) => (e, true),
+        (None, Some(m)) => (m.into(), false),
+        (None, None) => ("Prose".into(), false),
+    })
 }
 
-/// The actions of the find bar and Go to Line, enabled only while an editor or the find bar has
-/// the focus and Vim is off (Ctrl+F is also `win.pdf-search`'s; Ctrl+G is the next match in the
-/// PDF's search entry).
-const EDITOR_ACTIONS: [&str; 5] = [
-    "find",
-    "find-replace",
-    "find-next",
-    "find-prev",
-    "goto-line",
-];
-
-/// Where an edit of the configuration file `path` is written: `path`, or what it points to when
-/// it is a symbolic link. Refuses a path that exists and is not a regular file (`/dev/null`), a
-/// file the user may not write (read-only, another user's, or on a read-only file system a link
-/// leads to), which the rename of [`write_atomically`] would replace all the same, and one in a
-/// folder the user may not write, where that rename fails. Preferences greys its settings out
-/// then (`prefs::is_writable`).
 pub(crate) fn writable_config_target(path: &Path) -> Result<PathBuf, String> {
     let target = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => lemma_core::canonicalize(path).map_err(|e| {
@@ -3307,8 +1452,14 @@ pub(crate) fn writable_config_target(path: &Path) -> Result<PathBuf, String> {
                 path.display()
             )
         })?,
-        Ok(_) | Err(_) => path.to_path_buf(),
+        _ => path.to_path_buf(),
     };
+    let can_create = cfg!(windows)
+        || target
+            .ancestors()
+            .skip(1)
+            .find(|d| d.is_dir())
+            .is_some_and(can_write);
     match std::fs::metadata(&target) {
         Ok(m) if !m.is_file() => Err(format!(
             "The configuration is read from {}, which is not a file; nothing was written",
@@ -3318,19 +1469,14 @@ pub(crate) fn writable_config_target(path: &Path) -> Result<PathBuf, String> {
             "The configuration file {} is read-only; nothing was written",
             target.display()
         )),
-        _ if !can_create_next_to(&target) => Err(format!(
-            "The configuration file {} is in a folder that cannot be written; nothing was \
-             written",
+        _ if !can_create => Err(format!(
+            "The configuration file {} is in a folder that cannot be written; nothing was written",
             target.display()
         )),
         _ => Ok(target),
     }
 }
 
-/// Whether this user may write `path`, as the system says (gio's `access::can-write`:
-/// `access(W_OK)` on Unix, which also says no on a read-only file system and for a file whose
-/// mode lets only another user write it; the read-only attribute on Windows). The permission
-/// bits alone only tell whether nobody may.
 fn can_write(path: &Path) -> bool {
     gio::File::for_path(path)
         .query_info(
@@ -3338,64 +1484,32 @@ fn can_write(path: &Path) -> bool {
             gio::FileQueryInfoFlags::NONE,
             gio::Cancellable::NONE,
         )
-        .is_ok_and(|info| info.boolean(gio::FILE_ATTRIBUTE_ACCESS_CAN_WRITE))
+        .is_ok_and(|i| i.boolean(gio::FILE_ATTRIBUTE_ACCESS_CAN_WRITE))
 }
 
-/// Whether a file can be created next to `path` (the temporary file of [`write_atomically`]):
-/// its folder, or the nearest one above that exists, may be written. Not checked on Windows,
-/// where a folder's read-only attribute does not keep anyone from creating files in it (and
-/// says nothing about its permissions): a write that fails there says why.
-fn can_create_next_to(path: &Path) -> bool {
-    if cfg!(windows) {
-        return true;
-    }
-    path.ancestors()
-        .skip(1)
-        .find(|dir| dir.is_dir())
-        .is_some_and(can_write)
-}
-
-/// Writes `text` to `path` through a temporary file in the same directory and a rename, so a
-/// reader (the live reload) never sees half a file; keeps the file's permissions.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    crate::fsutil::write_atomic_with_permissions(path, text.as_bytes(), perms)
-}
-
-/// True when `LEMMA_WINDOW_SIZE` sets the size of new windows (a testing aid): the app then
-/// leaves the size the last session remembered alone (`session::keep_window_size`).
 pub fn size_overridden() -> bool {
     layout::size_from_env().is_some()
 }
 
-/// True when GTK draws offscreen (Broadway, as every test and scripted snapshot does).
 fn offscreen() -> bool {
     gtk::gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkBroadwayDisplay")
 }
 
-/// Computes short display labels for open tabs. A tab whose basename is unique shows just its
-/// file name (`main.tex`); tabs that share a basename include as many parent path components as
-/// needed to tell them apart (`ch1/sec.tex`, `ch2/sec.tex`).
 pub fn disambiguated_tab_names(paths: &[&Path]) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
-    // Fast path: when every open tab has a unique basename (the common case), skip component
-    // splitting and multi-pass collision resolution.
-    let mut seen: std::collections::HashSet<&std::ffi::OsStr> =
-        std::collections::HashSet::with_capacity(paths.len());
-    let all_unique = paths
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    if paths
         .iter()
-        .all(|p| p.file_name().is_some_and(|name| seen.insert(name)));
-    if all_unique {
+        .all(|p| p.file_name().is_some_and(|n| seen.insert(n)))
+    {
         return paths
             .iter()
             .map(|p| crate::fsutil::display_name(p))
             .collect();
     }
-    let components: Vec<Vec<String>> = paths
+    let comps: Vec<Vec<String>> = paths
         .iter()
         .map(|p| {
             p.components()
@@ -3406,27 +1520,25 @@ pub fn disambiguated_tab_names(paths: &[&Path]) -> Vec<String> {
                 .collect()
         })
         .collect();
-    let label_at = |i: usize, depth: usize| -> String {
-        let comps = &components[i];
-        if comps.is_empty() {
-            return paths[i].display().to_string();
+    let label = |i: usize, d: usize| {
+        let c = &comps[i];
+        if c.is_empty() {
+            paths[i].display().to_string()
+        } else {
+            c[c.len() - d.min(c.len())..].join("/")
         }
-        let take = depth.min(comps.len());
-        comps[comps.len() - take..].join("/")
     };
     let mut depths = vec![1usize; paths.len()];
     for _ in 0..4 {
         let mut counts: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, &depth) in depths.iter().enumerate() {
-            counts.entry(label_at(i, depth)).or_default().push(i);
-        }
+        depths
+            .iter()
+            .enumerate()
+            .for_each(|(i, &d)| counts.entry(label(i, d)).or_default().push(i));
         let mut changed = false;
-        for group in counts.into_values() {
-            if group.len() <= 1 {
-                continue;
-            }
-            for i in group {
-                if depths[i] < components[i].len() {
+        for g in counts.into_values().filter(|g| g.len() > 1) {
+            for i in g {
+                if depths[i] < comps[i].len() {
                     depths[i] += 1;
                     changed = true;
                 }
@@ -3436,7 +1548,7 @@ pub fn disambiguated_tab_names(paths: &[&Path]) -> Vec<String> {
             break;
         }
     }
-    (0..paths.len()).map(|i| label_at(i, depths[i])).collect()
+    (0..paths.len()).map(|i| label(i, depths[i])).collect()
 }
 
 #[cfg(test)]
@@ -3444,39 +1556,23 @@ mod tab_name_tests {
     use super::*;
 
     #[test]
-    fn unique_basenames_stay_short() {
-        let paths = [
-            Path::new("/proj/main.tex"),
-            Path::new("/proj/ch1/intro.tex"),
-        ];
-        assert_eq!(
-            disambiguated_tab_names(&paths),
-            vec!["main.tex", "intro.tex"]
-        );
-    }
-
-    #[test]
-    fn duplicate_basenames_show_distinguishing_parents() {
-        let paths = [
-            Path::new("/proj/ch1/sec.tex"),
-            Path::new("/proj/ch2/sec.tex"),
-            Path::new("/proj/main.tex"),
-        ];
-        assert_eq!(
-            disambiguated_tab_names(&paths),
-            vec!["ch1/sec.tex", "ch2/sec.tex", "main.tex"]
-        );
-    }
-
-    #[test]
-    fn deeply_duplicate_basenames_walk_up_until_distinct() {
-        let paths = [
-            Path::new("/proj/part1/sub/notes.tex"),
-            Path::new("/proj/part2/sub/notes.tex"),
-        ];
-        assert_eq!(
-            disambiguated_tab_names(&paths),
-            vec!["part1/sub/notes.tex", "part2/sub/notes.tex"]
-        );
+    fn disambiguates_duplicate_basenames() {
+        for (ps, want) in [
+            (
+                &["/proj/main.tex", "/proj/ch1/intro.tex"][..],
+                &["main.tex", "intro.tex"][..],
+            ),
+            (
+                &["/proj/ch1/sec.tex", "/proj/ch2/sec.tex", "/proj/main.tex"],
+                &["ch1/sec.tex", "ch2/sec.tex", "main.tex"],
+            ),
+            (
+                &["/proj/part1/sub/notes.tex", "/proj/part2/sub/notes.tex"],
+                &["part1/sub/notes.tex", "part2/sub/notes.tex"],
+            ),
+        ] {
+            let paths: Vec<&Path> = ps.iter().map(Path::new).collect();
+            assert_eq!(disambiguated_tab_names(&paths), want);
+        }
     }
 }

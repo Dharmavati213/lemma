@@ -1,8 +1,4 @@
 //! LaTeX scanner (line states, tokens, context) and structure pass. No GTK.
-//!
-//! The modules are split by owner, and everything is re-exported at the crate root:
-//! - scanner: `lex`, `tokens`, `context`, `state`;
-//! - structure pass: `structure`, `magic`, `bib`, `aux`, `project`.
 
 mod aux;
 mod bib;

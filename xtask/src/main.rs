@@ -1,128 +1,73 @@
-//! Lemma's data generation tasks.
-//!
-//! ```sh
-//! cargo run -p xtask -- gen-completion           # regenerate generated.rs and packages.zst
-//! cargo run -p xtask -- gen-completion --check   # fail if the committed files are out of date (CI)
-//! cargo run -p xtask -- licenses [--target T]     # the licences of the crates in the programs
-//! ```
+//! Lemma's data generation tasks (`gen-completion [--check]`, `licenses [--target T]`).
 
 mod cwl;
 mod generate;
 mod licenses;
-mod umath;
 
-use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{env, fs};
 
-const USAGE: &str = "usage: cargo run -p xtask -- gen-completion [--check]\n       \
-                     cargo run -p xtask -- licenses [--target TRIPLE]";
-
-/// The workspace root (the parent of this crate's directory).
-fn workspace_root() -> PathBuf {
+fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .map_or_else(|| ".".into(), Path::to_path_buf)
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["gen-completion"] => gen_completion(false),
-        ["gen-completion", "--check"] => gen_completion(true),
-        ["licenses"] => print_licenses(None),
-        ["licenses", "--target", target] => print_licenses(Some(target)),
+    let args: Vec<String> = env::args().skip(1).collect();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = root();
+    let res = match a.as_slice() {
+        ["gen-completion"] | ["gen-completion", "--check"] => gen_completion(&r, a.len() == 2),
+        ["licenses"] | ["licenses", "--target", _] => licenses::run(&r, a.get(2).copied())
+            .and_then(|t| {
+                std::io::stdout()
+                    .write_all(t.as_bytes())
+                    .map_err(|e| format!("{e}"))
+            }),
         _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-/// Prints the licences of the crates in the programs (see [`licenses`]).
-fn print_licenses(target: Option<&str>) -> ExitCode {
-    use std::io::Write as _;
-    match licenses::run(&workspace_root(), target) {
-        Ok(text) => match std::io::stdout().write_all(text.as_bytes()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("licenses: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        Err(e) => {
-            eprintln!("licenses: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// The generated files: (path relative to the root, contents).
-fn outputs(generated: &generate::Generated) -> [(&'static str, &[u8]); 2] {
-    [
-        (generate::OUTPUT, generated.rust.as_bytes()),
-        (generate::PACKED_OUTPUT, &generated.packed),
-    ]
-}
-
-fn gen_completion(check: bool) -> ExitCode {
-    let root = workspace_root();
-    let generated = match generate::generate(&root) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("gen-completion: {e}");
-            return ExitCode::FAILURE;
+            eprintln!("usage: xtask gen-completion [--check] | licenses [--target T]");
+            return ExitCode::from(2);
         }
     };
-    let mut failed = false;
-    for (rel, contents) in outputs(&generated) {
-        let path = root.join(rel);
-        let current = fs::read(&path).unwrap_or_default();
-        if current == contents {
+    if let Err(e) = res {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn gen_completion(root: &Path, check: bool) -> Result<(), String> {
+    let (rust, packed) = generate::generate(root).map_err(|e| format!("gen-completion: {e}"))?;
+    for (rel, b) in [
+        (generate::OUTPUT, rust.as_bytes()),
+        (generate::PACKED_OUTPUT, &packed),
+    ] {
+        let p = root.join(rel);
+        if fs::read(&p).unwrap_or_default() == b {
             println!("gen-completion: {rel} is up to date");
         } else if check {
-            eprintln!(
-                "gen-completion: {rel} is out of date; run `cargo run -p xtask -- gen-completion`"
-            );
-            failed = true;
-        } else if let Err(e) = fs::write(&path, contents) {
-            eprintln!("gen-completion: {}: {e}", path.display());
-            failed = true;
+            return Err(format!("gen-completion: {rel} is out of date"));
         } else {
-            println!("gen-completion: wrote {rel} ({} bytes)", contents.len());
+            fs::write(&p, b).map_err(|e| format!("gen-completion: {}: {e}", p.display()))?;
+            println!("gen-completion: wrote {rel} ({} bytes)", b.len());
         }
     }
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The committed tables match the inputs (what `gen-completion --check` verifies in CI).
     #[test]
-    fn generated_files_are_up_to_date() {
-        let root = workspace_root();
-        let generated = generate::generate(&root).expect("inputs are valid");
-        for (rel, contents) in outputs(&generated) {
-            let current = fs::read(root.join(rel)).expect("the generated files are committed");
-            assert!(
-                current == contents,
-                "{rel} is out of date; run `cargo run -p xtask -- gen-completion`"
-            );
-        }
-    }
-
-    /// Generating twice gives the same bytes.
-    #[test]
-    fn generation_is_deterministic() {
-        let root = workspace_root();
-        let a = generate::generate(&root).expect("inputs are valid");
-        let b = generate::generate(&root).expect("inputs are valid");
-        assert_eq!(a, b);
+    fn generated_files_are_up_to_date_and_deterministic() {
+        let r = root();
+        let a = generate::generate(&r).expect("inputs");
+        assert_eq!(fs::read(r.join(generate::OUTPUT)).unwrap(), a.0.as_bytes());
+        assert_eq!(fs::read(r.join(generate::PACKED_OUTPUT)).unwrap(), a.1);
+        assert_eq!(a, generate::generate(&r).expect("inputs"));
     }
 }

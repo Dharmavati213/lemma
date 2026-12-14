@@ -1,250 +1,122 @@
-//! Running a TeX process: in its own process group (on Windows: a job), with stdin from
-//! `/dev/null` and its output discarded (TeX writes a log), killed with the whole group when it
-//! outlives its timeout, or when the application ends ([`stop_all`]).
+//! Process-group TeX execution with poll-based timeout and process-wide [`stop_all`].
 
-use std::ffi::{OsStr, OsString};
-use std::io;
+use crate::lock;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{ExitStatus, Stdio};
 #[cfg(windows)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{ffi::*, io, path::Path, process::*, sync::Mutex, thread, time::*};
 
-/// Why a run did not finish.
 #[derive(Debug)]
 pub(crate) enum RunError {
-    /// The program could not be started (not installed).
     Spawn(io::Error),
-    /// It ran longer than its timeout and was killed.
     Timeout,
-    /// [`stop_all`] killed it (or it was asked for afterwards).
     Stopped,
 }
 
-/// Set by [`stop_all`]: no TeX runs any more.
+#[cfg(unix)]
+type Handle = u32;
+#[cfg(windows)]
+type Handle = Arc<lemma_core::process::Job>;
+
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static RUNNING: Mutex<Vec<(u64, Handle)>> = Mutex::new(Vec::new());
 
-/// Active child runs, registered once at spawn and removed once before reaping so [`stop_all`]
-/// and the timeout watchdog can never signal a recycled PID.
-struct ActiveRuns {
-    stopped: bool,
+fn kill_h(h: &Handle) {
     #[cfg(unix)]
-    pgids: Vec<u32>,
+    lemma_core::process::kill_process_group(*h);
     #[cfg(windows)]
-    jobs: Vec<Arc<lemma_core::process::Job>>,
+    h.terminate(1);
 }
-
-static RUNNING: Mutex<ActiveRuns> = Mutex::new(ActiveRuns {
-    stopped: false,
-    #[cfg(unix)]
-    pgids: Vec::new(),
-    #[cfg(windows)]
-    jobs: Vec::new(),
-});
-
-fn running() -> std::sync::MutexGuard<'static, ActiveRuns> {
-    RUNNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Kills every TeX run going on, with its process group, and refuses the runs asked for after
-/// (see the crate's `stop_all`).
 pub(crate) fn stop_all() {
     STOPPED.store(true, Ordering::SeqCst);
-    let mut state = running();
-    state.stopped = true;
-    #[cfg(unix)]
-    for &pid in &state.pgids {
-        lemma_core::process::kill_process_group(pid);
-    }
-    #[cfg(windows)]
-    for job in &state.jobs {
-        job.terminate(1);
-    }
+    lock(&RUNNING).iter().for_each(|(_, h)| kill_h(h));
 }
-
-/// Whether [`stop_all`] ran.
 pub(crate) fn stopped() -> bool {
     STOPPED.load(Ordering::SeqCst)
 }
 
-/// The separator of kpathsea's path lists: `;` on Windows, where `:` belongs to drive names.
-pub(crate) const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
-
-/// Runs `program args…` in `cwd` with `texinputs` prepended to the TeX search path, waiting at
-/// most `timeout`.
 pub(crate) fn run(
-    program: &OsStr,
-    args: &[OsString],
+    p: &OsStr,
+    a: &[OsString],
     cwd: &Path,
-    texinputs: &OsStr,
-    timeout: Duration,
+    ti: &OsStr,
+    to: Duration,
 ) -> Result<ExitStatus, RunError> {
-    let mut command = lemma_core::process::command(program);
-    command
-        .args(args)
+    let mut cmd = lemma_core::process::command(p);
+    cmd.args(a)
         .current_dir(cwd)
-        .env("TEXINPUTS", texinputs)
-        // Unwrapped log lines, as for builds (the log parser expects them).
-        .envs(lemma_build::LOG_ENV)
-        .stdin(Stdio::null())
+        .env("TEXINPUTS", ti)
+        .envs(lemma_build::LOG_ENV);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-
-    // Register once under the lock so `stop_all` either refuses the run or kills it.
-    #[cfg(unix)]
-    let (mut child, pid) = {
-        let mut state = running();
-        if state.stopped {
+    let (mut child, id) = {
+        let mut g = lock(&RUNNING);
+        if stopped() {
             return Err(RunError::Stopped);
         }
-        let child = command.process_group(0).spawn().map_err(RunError::Spawn)?;
-        let pid = child.id();
-        state.pgids.push(pid);
-        (child, pid)
-    };
-    #[cfg(windows)]
-    let (mut child, job) = {
-        let mut state = running();
-        if state.stopped {
-            return Err(RunError::Stopped);
-        }
-        let (child, job) =
-            lemma_core::process::Job::spawn(&mut command).map_err(RunError::Spawn)?;
-        let job = Arc::new(job);
-        state.jobs.push(Arc::clone(&job));
-        (child, job)
-    };
-
-    struct WatchState {
-        exited: bool,
-        timed_out: bool,
-    }
-    let watch = (
-        Mutex::new(WatchState {
-            exited: false,
-            timed_out: false,
-        }),
-        Condvar::new(),
-    );
-
-    let (wait_res, timed_out) = thread::scope(|scope| {
-        let watch_ref = &watch;
-        #[cfg(windows)]
-        let job_ref = &job;
-        let watchdog = thread::Builder::new()
-            .name("lemma-preview-timeout".into())
-            .spawn_scoped(scope, move || {
-                let (lock, cvar) = watch_ref;
-                let guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (mut st, _) = cvar
-                    .wait_timeout_while(guard, timeout, |s| !s.exited)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !st.exited {
-                    st.timed_out = true;
-                    #[cfg(unix)]
-                    {
-                        let state = running();
-                        if state.pgids.contains(&pid) {
-                            lemma_core::process::kill_process_group(pid);
-                        }
-                    }
-                    #[cfg(windows)]
-                    job_ref.terminate(1);
-                }
-            });
-        if let Err(e) = watchdog {
-            #[cfg(unix)]
-            {
-                let mut state = running();
-                if state.pgids.contains(&pid) {
-                    lemma_core::process::kill_process_group(pid);
-                }
-                state.pgids.retain(|&p| p != pid);
-            }
-            #[cfg(windows)]
-            {
-                job.terminate(1);
-                running().jobs.retain(|j| !Arc::ptr_eq(j, &job));
-            }
-            let _ = child.wait();
-            return (Err(e), false);
-        }
-
         #[cfg(unix)]
-        let wait_res = {
-            // Block until the child exits without reaping, so `pid` cannot be reused while it is
-            // still registered in `RUNNING`.
-            lemma_core::process::wait_pid_no_reap(pid);
-            running().pgids.retain(|&p| p != pid);
-            let (lock, cvar) = &watch;
-            let mut st = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.exited = true;
-            cvar.notify_all();
-            drop(st);
-            child.wait()
+        let (h, c) = {
+            let c = cmd.process_group(0).spawn().map_err(RunError::Spawn)?;
+            (c.id(), c)
         };
-
         #[cfg(windows)]
-        let wait_res = {
-            let wait_res = child.wait();
-            running().jobs.retain(|j| !Arc::ptr_eq(j, &job));
-            let (lock, cvar) = &watch;
-            let mut st = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.exited = true;
-            cvar.notify_all();
-            wait_res
+        let (h, c) = lemma_core::process::Job::spawn(&mut cmd)
+            .map(|(c, j)| (Arc::new(j), c))
+            .map_err(RunError::Spawn)?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        g.push((id, h));
+        (c, id)
+    };
+    let (deadline, mut ms) = (Instant::now() + to, 1u64);
+    let err = |e| if stopped() { RunError::Stopped } else { e };
+    loop {
+        let polled = {
+            let mut g = lock(&RUNNING);
+            let r = child.try_wait();
+            if !matches!(r, Ok(None)) {
+                g.retain(|x| x.0 != id);
+            }
+            r
         };
-
-        let timed_out = watch
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .timed_out;
-        (wait_res, timed_out)
-    });
-
-    if stopped() {
-        return Err(RunError::Stopped);
+        match polled {
+            Ok(Some(st)) => return (!stopped()).then_some(st).ok_or(RunError::Stopped),
+            Err(e) => return Err(err(RunError::Spawn(e))),
+            Ok(None) => {}
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let mut g = lock(&RUNNING);
+            if let Some(i) = g.iter().position(|x| x.0 == id) {
+                kill_h(&g.swap_remove(i).1);
+            }
+            drop(g);
+            let _ = child.wait();
+            return Err(err(RunError::Timeout));
+        };
+        thread::sleep(Duration::from_millis(ms).min(rem));
+        ms = [2, 5, 10][usize::from(ms > 1) + usize::from(ms > 2)];
     }
-    if timed_out {
-        return Err(RunError::Timeout);
-    }
-    wait_res.map_err(RunError::Spawn)
 }
 
-/// The TeX search path for a run whose own files are in the working directory and whose
-/// project lives in `project_dir`: `.`, the project directory (unless its name would confuse
-/// kpathsea), then what `TEXINPUTS` already says (or the default path). The entries are separated
-/// by [`LIST_SEPARATOR`].
 pub(crate) fn texinputs(project_dir: Option<&Path>, inherited: Option<&OsStr>) -> OsString {
-    let mut s = OsString::from(".");
-    s.push(LIST_SEPARATOR);
-    if let Some(dir) = project_dir {
-        let text = dir.as_os_str().as_encoded_bytes();
-        // On Windows a colon belongs to the drive name, not to the list.
-        let unsafe_for_kpathsea = text.iter().any(|b| {
-            matches!(b, b';' | b'$' | b'{' | b'}' | b',' | b'!') || (*b == b':' && !cfg!(windows))
-        });
-        if !unsafe_for_kpathsea && dir.is_absolute() {
-            s.push(dir.as_os_str());
-            s.push(LIST_SEPARATOR);
+    let (sep, pfx) = if cfg!(windows) {
+        (";", ".;")
+    } else {
+        (":", ".:")
+    };
+    let mut s = OsString::from(pfx);
+    if let Some(dir) = project_dir.filter(|d| d.is_absolute()) {
+        let bad = |&b: &u8| b";${},!".contains(&b) || (b == b':' && !cfg!(windows));
+        if !dir.as_os_str().as_encoded_bytes().iter().any(bad) {
+            s.push(dir);
+            s.push(sep);
         }
     }
-    if let Some(inherited) = inherited.filter(|t| !t.is_empty()) {
-        s.push(inherited);
+    if let Some(inh) = inherited.filter(|t| !t.is_empty()) {
+        s.push(inh);
     }
     s
 }
@@ -252,115 +124,61 @@ pub(crate) fn texinputs(project_dir: Option<&Path>, inherited: Option<&OsStr>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
-    #[cfg(windows)]
     #[test]
-    fn windows_texinputs_are_separated_by_semicolons() {
-        assert_eq!(texinputs(None, None), OsString::from(".;"));
-        assert_eq!(
-            texinputs(
-                Some(Path::new(r"C:\Users\u\thesis")),
-                Some(OsStr::new("D:/tex//;"))
-            ),
-            OsString::from(r".;C:\Users\u\thesis;D:/tex//;")
-        );
-        assert_eq!(
-            texinputs(Some(Path::new(r"C:\Users\u\a;b")), None),
-            OsString::from(".;"),
-            "a semicolon would split the path"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn texinputs_keep_the_project_and_the_default() {
-        assert_eq!(texinputs(None, None), OsString::from(".:"));
-        assert_eq!(
-            texinputs(Some(Path::new("/home/u/thesis")), None),
-            OsString::from(".:/home/u/thesis:")
-        );
-        assert_eq!(
-            texinputs(
-                Some(Path::new("/home/u/thesis")),
-                Some(OsStr::new("/opt/tex//:"))
-            ),
-            OsString::from(".:/home/u/thesis:/opt/tex//:")
-        );
-        assert_eq!(
-            texinputs(Some(Path::new("/home/u/a:b")), None),
-            OsString::from(".:"),
-            "a colon would split the path"
-        );
-        assert_eq!(
-            texinputs(Some(Path::new("rel")), None),
-            OsString::from(".:")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_slow_process_is_killed_at_its_timeout() {
+    fn texinputs_and_process_control() {
+        #[cfg(unix)]
+        let cases = [
+            (None, None, ".:"),
+            (Some("/u/t"), None, ".:/u/t:"),
+            (Some("/u/t"), Some("/o//:"), ".:/u/t:/o//:"),
+            (Some("/u/a:b"), None, ".:"),
+            (Some("rel"), None, ".:"),
+        ];
+        #[cfg(windows)]
+        let cases = [
+            (None, None, ".;"),
+            (Some(r"C:\u\t"), Some("D:/t//;"), r".;C:\u\t;D:/t//;"),
+            (Some(r"C:\u\a;b"), None, ".;"),
+        ];
+        for (d, i, w) in cases {
+            assert_eq!(texinputs(d.map(Path::new), i.map(OsStr::new)), w);
+        }
         let dir = crate::test_dir();
-        let started = Instant::now();
-        let r = run(
-            OsStr::new("sh"),
-            &["-c".into(), "sleep 5 & sleep 5".into()],
-            dir.path(),
-            OsStr::new(".:"),
-            Duration::from_millis(200),
-        );
-        assert!(matches!(r, Err(RunError::Timeout)), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn a_missing_program_is_a_spawn_error() {
-        let dir = crate::test_dir();
-        let r = run(
-            OsStr::new("lemma-no-such-program"),
-            &[],
-            dir.path(),
-            OsStr::new(".:"),
-            Duration::from_secs(1),
-        );
-        assert!(matches!(r, Err(RunError::Spawn(_))), "{r:?}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_slow_windows_process_is_killed_at_its_timeout() {
-        let dir = crate::test_dir();
-        let started = Instant::now();
-        let r = run(
-            OsStr::new("cmd"),
-            &[
-                "/c".into(),
-                "ping".into(),
-                "-n".into(),
-                "6".into(),
-                "127.0.0.1".into(),
-            ],
-            dir.path(),
-            OsStr::new(".;"),
-            Duration::from_millis(200),
-        );
-        assert!(matches!(r, Err(RunError::Timeout)), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn exit_statuses_come_back() {
-        let dir = crate::test_dir();
-        let r = run(
-            OsStr::new("sh"),
-            &["-c".into(), "test \"$TEXINPUTS\" = '.:' && exit 3".into()],
-            dir.path(),
-            OsStr::new(".:"),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(r.code(), Some(3));
+        let (p, ti, s1) = (dir.path(), OsStr::new(".:"), Duration::from_secs(1));
+        assert!(matches!(
+            run(OsStr::new("lemma-no-such"), &[], p, ti, s1),
+            Err(RunError::Spawn(_))
+        ));
+        #[cfg(unix)]
+        {
+            let (t, a) = (
+                Instant::now(),
+                ["-c", "sleep 5 & sleep 5"].map(OsString::from),
+            );
+            let r = run(OsStr::new("sh"), &a, p, ti, Duration::from_millis(200));
+            assert!(matches!(r, Err(RunError::Timeout)) && t.elapsed() < Duration::from_secs(2));
+            let a = ["-c", "test \"$TEXINPUTS\" = '.:' && exit 3"].map(OsString::from);
+            assert_eq!(
+                run(OsStr::new("sh"), &a, p, ti, Duration::from_secs(5))
+                    .unwrap()
+                    .code(),
+                Some(3)
+            );
+        }
+        #[cfg(windows)]
+        {
+            let (t, a) = (
+                Instant::now(),
+                ["/c", "ping", "-n", "6", "127.0.0.1"].map(OsString::from),
+            );
+            let r = run(
+                OsStr::new("cmd"),
+                &a,
+                p,
+                OsStr::new(".;"),
+                Duration::from_millis(200),
+            );
+            assert!(matches!(r, Err(RunError::Timeout)) && t.elapsed() < Duration::from_secs(2));
+        }
     }
 }

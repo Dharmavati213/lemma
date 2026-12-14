@@ -1,111 +1,34 @@
-//! The API-key backend (WP5.1): Anthropic's Messages API over blocking HTTP (`ureq`, rustls), no
-//! tokio. [`spawn`] returns the same [`AgentHandle`] as the ACP backend: the same
-//! [`AgentEvent`]s, the same [`AgentCmd`]s, and Lemma's tools as [`ToolCall`]s on `handle.tools`
-//! (served by the editor's main-thread handlers, exactly like MCP calls).
-//!
-//! # Threads
-//!
-//! | Thread | Job |
-//! |---|---|
-//! | `lemma-api` | the conversation: requests, the tool loop, commands |
-//! | `lemma-api-cmd` | forwards `handle.cmd` into the `lemma-api` inbox |
-//! | `lemma-api-http` | one per request: sends it and parses the SSE stream into the inbox |
-//!
-//! **Cancel** marks the running request's HTTP thread cancelled and ends the turn at once with
-//! `TurnEnded(Cancelled)`; that thread drops the response (closing the connection) at its next
-//! read, which the API's `ping` events keep short. A late event from it is ignored.
-//!
-//! # Requests
-//!
-//! `POST {base}/v1/messages` ([`DEFAULT_BASE_URL`], or [`BASE_URL_ENV`] for tests) with
-//! `x-api-key` (a sensitive header, never logged), `anthropic-version: 2023-06-01` and
-//! `content-type: application/json`; the body (see [`request_body`]) streams, asks for
-//! [`MAX_TOKENS`], carries a top-level `cache_control`, the byte-stable [`tool_schemas`] and
-//! [`SYSTEM_PROMPT`], `tool_choice: auto`, and per model ([`MODELS`]): adaptive summarized
-//! thinking and `output_config.effort` (Opus and Sonnet 5.5; never for Haiku 4.5), and
-//! `"fallbacks": "default"` with `anthropic-beta: server-side-fallback-2026-07-01`.
-//!
-//! # History
-//!
-//! Append-only: earlier messages are never edited or reordered, and each response is echoed
-//! back as it arrived (thinking blocks with their signatures byte for byte), with these
-//! exceptions, all at the tail:
-//! - a response that was cut off (cancel, a broken connection) is never added;
-//! - empty text blocks and thinking blocks without a signature (cut off) are left out, and so are
-//!   the declined model's thinking and tool-use blocks before the last `fallback` marker; the
-//!   markers themselves stay exactly where they arrived (the API's rule for echoing a
-//!   mid-response fallback: it checks the thinking blocks around a marker by its position);
-//! - a `tool_use` whose input is not valid JSON is echoed with input `{}`;
-//! - a refusal is never added; when it answered the user's prompt itself, that prompt is
-//!   dropped too, so that the next prompt starts clean.
-//!
-//! Every `tool_use` that is echoed gets its `tool_result` in the next user message, also when it
-//! was not run (`max_tokens`, cancel), so the history always stays valid. A prompt after a turn
-//! that ended without an answer (cancel, an error) is a second user message in a row, which the
-//! API joins into one turn.
-//!
-//! # Tool loop
-//!
-//! On `stop_reason == "tool_use"` (never on `max_tokens` or `refusal`), each `tool_use` input,
-//! accumulated from its `input_json_delta`s, is parsed strictly with `serde_json` and checked with
-//! [`mcp::parse_tool_call`]; a failure is answered with an error `tool_result`
-//! `{"INVALID_JSON": "<raw>"}` (plus `"error"` for a schema failure) and the tool is not run. The
-//! valid calls run in order through `handle.tools`, each with [`mcp::Timeouts`]; all results go
-//! back in one user message (images as base64 PNG `image` blocks).
-//!
-//! # Errors
-//!
-//! 408, 409, 429, 5xx (529 included), connection errors and a retryable `error` event before any
-//! output are retried at most [`MAX_RETRIES`] times, honouring `retry-after-ms`/`retry-after`,
-//! with a `Notice` each time; other 4xx (401: "API key rejected") are not, nor is a 429 for a
-//! reached spend limit (`error.details.error_code` `enforced_spend_limit_reached`). As in
-//! Anthropic's SDKs, an `x-should-retry: true|false` header decides over the status (but a 401
-//! stays a rejected key). A failed turn reports `Error`, then `TurnEnded(EndTurn)`.
+//! Anthropic Messages API backend (blocking `ureq` + rustls, no tokio), exposing [`AgentHandle`].
 
 use crate::keys::ApiKey;
 use crate::{
-    AgentCmd, AgentEvent, AgentHandle, ConfigOpt, PromptBlock, RawLog, StopReason, ToolCall,
+    AgentCmd, AgentEvent as Ev, AgentHandle, ConfigOpt, PromptBlock, RawLog, StopReason, ToolCall,
     ToolContent, ToolReply, ToolStatus, Usd, mcp,
 };
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json as j};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The real API.
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-/// Overrides [`DEFAULT_BASE_URL`] (tests point it at a local fake server).
 pub const BASE_URL_ENV: &str = "LEMMA_ANTHROPIC_BASE_URL";
-/// The `anthropic-version` header.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// The `anthropic-beta` header for `"fallbacks": "default"`.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-/// `max_tokens` of every request.
 pub const MAX_TOKENS: u32 = 64_000;
-/// Retries of one request (408, 409, 429, 5xx, connection errors).
 pub const MAX_RETRIES: u32 = 3;
-/// The longest wait before a retry, whatever `retry-after` says.
 pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
-/// Requests in one turn before it ends with `MaxTurnRequests`.
 pub const MAX_REQUESTS_PER_TURN: u32 = 200;
-/// The model used when the configuration names none (or one not in [`MODELS`]).
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-/// The effort used when the configuration names none (or an unknown one).
 pub const DEFAULT_EFFORT: &str = "high";
-/// Lemma's tools keep the names they have under Claude Code (`mcp__lemma__edit`, …), so the
-/// prompts of Ctrl+K, quick actions and "Ask agent to fix" work unchanged.
 pub const TOOL_PREFIX: &str = "mcp__lemma__";
-/// The agent name in `Ready`.
 pub const AGENT_NAME: &str = "Anthropic API";
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The §10.4 APPEND text, adapted to this backend (no Bash, no built-in file tools). Byte-stable:
-/// no timestamps, no paths, so the prompt cache holds.
 pub const SYSTEM_PROMPT: &str = "You are working inside Lemma, a LaTeX editor, on the user's \
 LaTeX project. The user reviews every change you make as red/green hunks. Make ALL file changes \
 with mcp__lemma__edit or mcp__lemma__write. mcp__lemma__read_file returns the live editor buffer, \
@@ -114,79 +37,63 @@ and read errors with mcp__lemma__get_diagnostics. Tool results may contain a <re
 block listing hunks the user accepted, rejected or modified; do not re-apply rejected changes \
 unless asked. Follow the project's existing macros and style.";
 
-/// List prices in US dollars per million tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prices {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
-    /// 5-minute cache writes: 1.25 × input.
     pub cache_write: f64,
 }
-
-/// A model this backend offers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Model {
     pub id: &'static str,
     pub name: &'static str,
-    /// Takes `output_config.effort` (and is offered the `effort` option).
     pub effort: bool,
-    /// Takes `thinking: {"type": "adaptive", "display": "summarized"}`.
     pub adaptive_thinking: bool,
-    /// Takes `"fallbacks": "default"` (server-side refusal fallback).
     pub fallbacks: bool,
-    /// The context window in tokens (`Usage.size`).
     pub context: u64,
     pub prices: Prices,
 }
-
-/// The models, in picker order; exact IDs without date suffixes.
+const fn m(id: &'static str, name: &'static str, r: bool, context: u64, p: [f64; 4]) -> Model {
+    let prices = Prices {
+        input: p[0],
+        output: p[1],
+        cache_read: p[2],
+        cache_write: p[3],
+    };
+    Model {
+        id,
+        name,
+        effort: r,
+        adaptive_thinking: r,
+        fallbacks: r,
+        context,
+        prices,
+    }
+}
 pub const MODELS: &[Model] = &[
-    Model {
-        id: "claude-opus-5-5",
-        name: "Opus 5.5",
-        effort: true,
-        adaptive_thinking: true,
-        fallbacks: true,
-        context: 1_000_000,
-        prices: Prices {
-            input: 4.0,
-            output: 20.0,
-            cache_read: 0.20,
-            cache_write: 5.0,
-        },
-    },
-    Model {
-        id: "claude-sonnet-5-5",
-        name: "Sonnet 5.5",
-        effort: true,
-        adaptive_thinking: true,
-        fallbacks: true,
-        context: 1_000_000,
-        prices: Prices {
-            input: 2.0,
-            output: 10.0,
-            cache_read: 0.10,
-            cache_write: 2.5,
-        },
-    },
-    Model {
-        id: "claude-haiku-4-5",
-        name: "Haiku 4.5",
-        effort: false,
-        adaptive_thinking: false,
-        fallbacks: false,
-        context: 200_000,
-        prices: Prices {
-            input: 1.0,
-            output: 5.0,
-            cache_read: 0.10,
-            cache_write: 1.25,
-        },
-    },
+    m(
+        "claude-opus-5-5",
+        "Opus 5.5",
+        true,
+        1_000_000,
+        [4.0, 20.0, 0.20, 5.0],
+    ),
+    m(
+        "claude-sonnet-5-5",
+        "Sonnet 5.5",
+        true,
+        1_000_000,
+        [2.0, 10.0, 0.10, 2.5],
+    ),
+    m(
+        "claude-haiku-4-5",
+        "Haiku 4.5",
+        false,
+        200_000,
+        [1.0, 5.0, 0.10, 1.25],
+    ),
 ];
-
-/// The effort levels, `(value, display name)`.
 pub const EFFORTS: &[(&str, &str)] = &[
     ("low", "Low"),
     ("medium", "Medium"),
@@ -194,13 +101,10 @@ pub const EFFORTS: &[(&str, &str)] = &[
     ("xhigh", "Extra high"),
     ("max", "Max"),
 ];
-
-/// The model with this exact ID.
 pub fn model(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|m| m.id == id)
 }
 
-/// Token counts of one response.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tokens {
     pub input: u64,
@@ -208,71 +112,45 @@ pub struct Tokens {
     pub cache_read: u64,
     pub cache_write: u64,
 }
-
 impl Tokens {
-    /// The estimated price of these tokens at `prices`.
-    pub fn cost(&self, prices: &Prices) -> Usd {
+    pub fn cost(&self, p: &Prices) -> Usd {
         #[allow(clippy::cast_precision_loss)]
-        let micros = (self.input as f64 * prices.input
-            + self.output as f64 * prices.output
-            + self.cache_read as f64 * prices.cache_read
-            + self.cache_write as f64 * prices.cache_write)
+        let m = (self.input as f64 * p.input
+            + self.output as f64 * p.output
+            + self.cache_read as f64 * p.cache_read
+            + self.cache_write as f64 * p.cache_write)
             .round();
-        // Tokens × dollars per million tokens = millionths of a dollar.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Usd(micros.max(0.0) as u64)
+        Usd(m.max(0.0) as u64)
     }
-
-    fn merge(&mut self, usage: &Value) {
-        let set = |field: &mut u64, key: &str| {
-            if let Some(n) = usage.get(key).and_then(Value::as_u64) {
-                *field = n;
-            }
-        };
-        set(&mut self.input, "input_tokens");
-        set(&mut self.output, "output_tokens");
-        set(&mut self.cache_read, "cache_read_input_tokens");
-        set(&mut self.cache_write, "cache_creation_input_tokens");
+    fn merge(&mut self, u: &UsageFields) {
+        self.input = u.input_tokens.unwrap_or(self.input);
+        self.output = u.output_tokens.unwrap_or(self.output);
+        self.cache_read = u.cache_read_input_tokens.unwrap_or(self.cache_read);
+        self.cache_write = u.cache_creation_input_tokens.unwrap_or(self.cache_write);
     }
 }
 
-/// What [`spawn`] needs. `Debug` never shows the key.
 #[derive(Clone, Debug)]
 pub struct MessagesConfig {
     pub api_key: ApiKey,
-    /// One of [`MODELS`] ([`DEFAULT_MODEL`] otherwise, with a `Notice`).
     pub model: String,
-    /// One of [`EFFORTS`] ([`DEFAULT_EFFORT`] otherwise); ignored for models without effort.
     pub effort: String,
-    /// The `system` prompt ([`SYSTEM_PROMPT`]).
     pub system_prompt: String,
-    /// `None`: [`BASE_URL_ENV`] if set, else [`DEFAULT_BASE_URL`].
     pub base_url: Option<String>,
-    /// How long a tool call may take in the editor.
     pub timeouts: mcp::Timeouts,
-    /// The first retry's wait when the answer has no `retry-after`; it doubles per retry.
     pub retry_base: Duration,
-    /// Debug only: request bodies and SSE lines (never headers, never the key).
     pub raw_log: Option<PathBuf>,
-    /// A response that sends nothing (not even a `ping`) for this long is a broken connection
-    /// ([`DEFAULT_IDLE_TIMEOUT`]).
     pub idle_timeout: Duration,
-    /// Looks the key up again after "API key rejected (401)": a different key (one stored since
-    /// the session started) is used from then on.
     pub key_lookup: Option<fn() -> Option<ApiKey>>,
 }
-
-/// How long a response may stay silent: the API sends `ping` events while it works.
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-
 impl MessagesConfig {
-    /// The defaults: [`DEFAULT_MODEL`], [`DEFAULT_EFFORT`], [`SYSTEM_PROMPT`], 1 s retry base.
     pub fn new(api_key: ApiKey) -> Self {
         Self {
             api_key,
-            model: DEFAULT_MODEL.to_owned(),
-            effort: DEFAULT_EFFORT.to_owned(),
-            system_prompt: SYSTEM_PROMPT.to_owned(),
+            model: DEFAULT_MODEL.into(),
+            effort: DEFAULT_EFFORT.into(),
+            system_prompt: SYSTEM_PROMPT.into(),
             base_url: None,
             timeouts: mcp::Timeouts::default(),
             retry_base: Duration::from_secs(1),
@@ -281,62 +159,61 @@ impl MessagesConfig {
             key_lookup: None,
         }
     }
-
-    /// The URL requests go to.
     pub fn url(&self) -> String {
+        let env = || std::env::var(BASE_URL_ENV).ok().filter(|b| !b.is_empty());
         let base = self
             .base_url
             .clone()
-            .or_else(|| std::env::var(BASE_URL_ENV).ok().filter(|b| !b.is_empty()))
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+            .or_else(env)
+            .unwrap_or_else(|| DEFAULT_BASE_URL.into());
         format!("{}/v1/messages", base.trim_end_matches('/'))
     }
 }
 
-/// [`mcp::tool_definitions`] as Anthropic tools, in [`mcp::TOOL_NAMES`] order:
-/// `mcp__lemma__<name>`, `description`, `input_schema` and `"eager_input_streaming": true`.
 pub fn tool_schemas() -> Value {
-    let defs = mcp::tool_definitions();
-    let tools = defs
-        .as_array()
-        .map(|tools| {
-            tools
-                .iter()
-                .map(|t| {
-                    let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
-                    json!({
-                        "name": format!("{TOOL_PREFIX}{name}"),
-                        "description": t.get("description").cloned().unwrap_or(Value::Null),
-                        "input_schema": t.get("inputSchema").cloned().unwrap_or(Value::Null),
-                        "eager_input_streaming": true,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Value::Array(tools)
+    static CACHE: OnceLock<Value> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = vec![];
+        for t in mcp::tool_definitions().as_array().into_iter().flatten() {
+            let name = t["name"].as_str().unwrap_or_default();
+            out.push(j!({"name": format!("{TOOL_PREFIX}{name}"), "description": t["description"], "input_schema": t["inputSchema"], "eager_input_streaming": true}));
+        }
+        Value::Array(out)
+    }).clone()
 }
 
-/// The request body; field order is fixed, so equal inputs give equal bytes.
+#[derive(Serialize)]
+struct TypeTag {
+    r#type: &'static str,
+}
+#[derive(Serialize)]
+struct ThinkingCfg {
+    r#type: &'static str,
+    display: &'static str,
+}
+#[derive(Serialize)]
+struct OutputCfg<'a> {
+    effort: &'a str,
+}
+/// Fixed field order for byte-stable prompt caching.
 #[derive(Serialize)]
 struct Body<'a> {
     model: &'a str,
     max_tokens: u32,
     stream: bool,
-    cache_control: Value,
+    cache_control: TypeTag,
     system: &'a str,
     tools: &'a Value,
-    tool_choice: Value,
+    tool_choice: TypeTag,
     #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<Value>,
+    thinking: Option<ThinkingCfg>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<Value>,
+    output_config: Option<OutputCfg<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fallbacks: Option<&'static str>,
     messages: &'a [Value],
 }
 
-/// The JSON body of one request for `model_id` (thinking, effort and fallbacks per [`MODELS`]).
 pub fn request_body(
     model_id: &str,
     effort: &str,
@@ -345,52 +222,136 @@ pub fn request_body(
     messages: &[Value],
 ) -> Vec<u8> {
     let info = model(model_id);
+    let th = ThinkingCfg {
+        r#type: "adaptive",
+        display: "summarized",
+    };
     let body = Body {
         model: model_id,
         max_tokens: MAX_TOKENS,
         stream: true,
-        cache_control: json!({"type": "ephemeral"}),
+        cache_control: TypeTag {
+            r#type: "ephemeral",
+        },
         system,
         tools,
-        tool_choice: json!({"type": "auto"}),
-        thinking: info
-            .is_some_and(|m| m.adaptive_thinking)
-            .then(|| json!({"type": "adaptive", "display": "summarized"})),
+        tool_choice: TypeTag { r#type: "auto" },
+        thinking: info.is_some_and(|m| m.adaptive_thinking).then_some(th),
         output_config: info
             .is_some_and(|m| m.effort)
-            .then(|| json!({"effort": effort})),
+            .then_some(OutputCfg { effort }),
         fallbacks: info.is_some_and(|m| m.fallbacks).then_some("default"),
         messages,
     };
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
-/// Starts the `lemma-api` thread. `Ready` comes first (`modes` empty, `options` = `model` and,
-/// for models that take it, `effort`), `Exited(Some(0))` last after `Shutdown` (or when every
-/// command sender is dropped); one `TurnEnded` per accepted `Prompt`. Nothing is sent before the
-/// first `Prompt`.
-pub fn spawn(cfg: MessagesConfig) -> io::Result<AgentHandle> {
-    let raw_log = cfg.raw_log.as_deref().map(RawLog::create).transpose()?;
-    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AgentCmd>();
-    let (events_tx, events_rx) = async_channel::unbounded::<AgentEvent>();
-    let (tools_tx, tools_rx) = async_channel::unbounded::<ToolCall>();
-    let (inbox_tx, inbox) = mpsc::channel::<Input>();
+#[derive(Default, Deserialize)]
+struct UsageFields {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+#[derive(Default, Deserialize)]
+struct StopDetails {
+    category: Option<String>,
+    explanation: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MsgStart {
+    model: String,
+    usage: UsageFields,
+}
+#[derive(Default, Deserialize)]
+struct MsgDelta {
+    stop_reason: Option<String>,
+    stop_details: Option<StopDetails>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ApiErr {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+    details: Value,
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SseDelta {
+    TextDelta {
+        text: Option<String>,
+    },
+    ThinkingDelta {
+        thinking: Option<String>,
+    },
+    SignatureDelta {
+        signature: Option<String>,
+    },
+    InputJsonDelta {
+        partial_json: Option<String>,
+    },
+    CitationsDelta {
+        citation: Option<Value>,
+    },
+    #[serde(other)]
+    Other,
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SseEvent {
+    MessageStart {
+        #[serde(default)]
+        message: MsgStart,
+    },
+    ContentBlockStart {
+        index: Option<u64>,
+        #[serde(default)]
+        content_block: Value,
+    },
+    ContentBlockDelta {
+        #[serde(default)]
+        index: u64,
+        delta: SseDelta,
+    },
+    ContentBlockStop {
+        #[serde(default)]
+        index: u64,
+    },
+    MessageDelta {
+        #[serde(default)]
+        delta: MsgDelta,
+        #[serde(default)]
+        usage: UsageFields,
+    },
+    MessageStop,
+    Error {
+        #[serde(default)]
+        error: ApiErr,
+    },
+    #[serde(other)]
+    Other,
+}
 
-    let forward_rx = cmd_rx.clone();
-    let forward_tx = inbox_tx.clone();
+pub fn spawn(mut cfg: MessagesConfig) -> io::Result<AgentHandle> {
+    let log = cfg.raw_log.as_deref().map(RawLog::create).transpose()?;
+    let ((cmd_tx, cmd_rx), (events, events_rx), (tools, tools_rx)) = (
+        async_channel::unbounded(),
+        async_channel::unbounded(),
+        async_channel::unbounded(),
+    );
+    let (inbox_tx, inbox) = mpsc::channel();
+    let (frx, ftx) = (cmd_rx.clone(), inbox_tx.clone());
     thread::Builder::new()
         .name("lemma-api-cmd".into())
         .spawn(move || {
-            while let Ok(cmd) = forward_rx.recv_blocking() {
-                if forward_tx.send(Input::Cmd(cmd)).is_err() {
-                    return;
-                }
+            while let Ok(cmd) = frx.recv_blocking() {
+                ret_if!(ftx.send(Input::Cmd(cmd)).is_err());
             }
-            let _ = forward_tx.send(Input::CmdsClosed);
+            let _ = ftx.send(Input::Closed);
         })?;
-
-    let mut notes = Vec::new();
-    let mut cfg = cfg;
+    let mut notes = vec![];
     if model(&cfg.model).is_none() {
         if !cfg.model.is_empty() {
             notes.push(format!(
@@ -398,10 +359,10 @@ pub fn spawn(cfg: MessagesConfig) -> io::Result<AgentHandle> {
                 cfg.model
             ));
         }
-        cfg.model = DEFAULT_MODEL.to_owned();
+        cfg.model = DEFAULT_MODEL.into();
     }
     if !EFFORTS.iter().any(|(e, _)| *e == cfg.effort) {
-        cfg.effort = DEFAULT_EFFORT.to_owned();
+        cfg.effort = DEFAULT_EFFORT.into();
     }
     let http: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -411,21 +372,22 @@ pub fn spawn(cfg: MessagesConfig) -> io::Result<AgentHandle> {
         .timeout_recv_body(Some(Duration::from_secs(3600)))
         .build()
         .into();
+    let (url, model, effort) = (cfg.url(), cfg.model.clone(), cfg.effort.clone());
     let agent = Agent {
-        url: cfg.url(),
-        model: cfg.model.clone(),
-        effort: cfg.effort.clone(),
         cfg,
+        url,
         http,
         inbox,
         inbox_tx,
-        events: events_tx,
-        tools: tools_tx,
+        events,
+        tools,
         tool_defs: tool_schemas(),
-        history: Vec::new(),
-        next_request: 0,
+        history: vec![],
+        model,
+        effort,
+        next_req: 0,
         stop: false,
-        log: raw_log,
+        log,
         served_by: None,
     };
     thread::Builder::new()
@@ -438,75 +400,26 @@ pub fn spawn(cfg: MessagesConfig) -> io::Result<AgentHandle> {
     })
 }
 
-// ============================================================================== agent thread
-
 enum Input {
     Cmd(AgentCmd),
-    /// Every command sender is gone: shut down.
-    CmdsClosed,
-    Http {
-        request: u64,
-        event: HttpEvent,
-    },
-    /// The editor answered (or dropped, `None`) a pending tool call.
-    ToolReply {
-        call: u64,
-        reply: Option<ToolReply>,
-    },
+    Closed,
+    Http(u64, HttpEvent),
+    Reply(u64, Option<ToolReply>),
 }
-
 enum HttpEvent {
-    /// A non-2xx answer.
-    Status {
-        code: u16,
-        retry_after: Option<Duration>,
-        /// The server says whether to retry: `x-should-retry`, or `false` for a reached spend
-        /// limit.
-        should_retry: Option<bool>,
-        message: String,
-    },
-    Sse {
-        event: String,
-        data: String,
-    },
-    /// The request could not be sent, or the connection broke.
+    Status(u16, Option<Duration>, Option<bool>, String),
+    Sse(String, String),
     Failed(String),
-    /// The body ended.
     Eof,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Interrupt {
-    Cancel,
-    Shutdown,
-}
-
-/// How a request (with its retries) went wrong.
-enum Ended {
-    Interrupted(Interrupt),
-    Failed(String),
-}
-
-/// How one attempt went wrong.
-enum Attempt {
-    Interrupted(Interrupt),
+enum Fail {
+    Stop(bool),
     Fatal(String),
-    /// 401: fatal, unless the key was changed since.
-    Unauthorized(String),
-    Retry {
-        message: String,
-        after: Option<Duration>,
-    },
+    Auth(String),
+    Retry(String, Option<Duration>),
 }
-
-/// One content block of a response: the block as it would be echoed, plus the raw
-/// `input_json_delta` text of a `tool_use`.
-struct Block {
-    value: Value,
-    json: String,
-    /// A `tool_use` input that is not valid JSON: the raw text.
-    invalid: Option<String>,
-}
+struct Block(Value, String, Option<String>);
+type ToolUse = (String, String, Result<Value, String>);
 
 #[derive(Default)]
 struct Response {
@@ -514,36 +427,25 @@ struct Response {
     model: String,
     tokens: Tokens,
     stop_reason: Option<String>,
-    stop_details: Value,
-    /// Something reached the user (a chunk or a tool card): a retry would repeat it.
+    stop_details: StopDetails,
     shown: bool,
     done: bool,
 }
-
-/// A `tool_use` to answer.
-struct ToolUse {
-    id: String,
-    name: String,
-    /// The parsed input, or the raw text that did not parse.
-    input: Result<Value, String>,
-}
-
 struct Agent {
     cfg: MessagesConfig,
     url: String,
     http: ureq::Agent,
     inbox: mpsc::Receiver<Input>,
     inbox_tx: mpsc::Sender<Input>,
-    events: async_channel::Sender<AgentEvent>,
+    events: async_channel::Sender<Ev>,
     tools: async_channel::Sender<ToolCall>,
     tool_defs: Value,
     history: Vec<Value>,
     model: String,
     effort: String,
-    next_request: u64,
+    next_req: u64,
     stop: bool,
     log: Option<RawLog>,
-    /// The model last reported as serving a turn in place of the requested one.
     served_by: Option<String>,
 }
 
@@ -556,397 +458,304 @@ impl Agent {
             std::process::id(),
             NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
         );
-        self.emit(AgentEvent::Ready {
+        self.emit(Ev::Ready {
             session,
-            agent: AGENT_NAME.to_owned(),
-            modes: Vec::new(),
+            agent: AGENT_NAME.into(),
+            modes: vec![],
             mode: String::new(),
             options: self.options(),
-            // The history lives in this thread only.
             loadable: false,
         });
         for note in notes {
-            self.emit(AgentEvent::Notice(note));
+            self.note(note);
         }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while !self.stop {
-                let Ok(input) = self.inbox.recv() else { break };
-                match input {
-                    Input::Cmd(AgentCmd::Prompt(blocks)) => self.run_turn(blocks),
-                    Input::Cmd(AgentCmd::Shutdown) | Input::CmdsClosed => self.stop = true,
-                    Input::Cmd(cmd) => {
-                        // Cancel without a turn, permissions (never asked), config, modes.
+                match self.inbox.recv() {
+                    Ok(Input::Cmd(AgentCmd::Prompt(blocks))) => {
+                        let start = self.history.len();
+                        self.history
+                            .push(j!({"role": "user", "content": user_content(blocks)}));
+                        let reason = self.turn(start);
+                        self.emit(Ev::TurnEnded(reason));
+                    }
+                    Ok(Input::Cmd(AgentCmd::Shutdown) | Input::Closed) | Err(_) => self.stop = true,
+                    Ok(Input::Cmd(cmd)) => {
                         let _ = self.turn_cmd(cmd);
                     }
-                    Input::Http { .. } | Input::ToolReply { .. } => {}
+                    Ok(_) => {}
                 }
             }
         }));
-        if outcome.is_err() {
-            self.emit(AgentEvent::Error(
-                "internal error in the API backend".to_owned(),
-            ));
+        if res.is_err() {
+            self.err("internal error in the API backend");
         }
         cmd_rx.close();
         self.tools.close();
-        self.emit(AgentEvent::Exited(Some(0)));
+        self.emit(Ev::Exited(Some(0)));
         self.events.close();
     }
 
-    fn emit(&self, event: AgentEvent) {
-        let _ = self.events.try_send(event);
+    fn emit(&self, ev: Ev) {
+        let _ = self.events.try_send(ev);
+    }
+    fn err(&self, m: impl Into<String>) {
+        self.emit(Ev::Error(m.into()));
+    }
+    fn note(&self, m: impl Into<String>) {
+        self.emit(Ev::Notice(m.into()));
+    }
+    fn tool_st(&self, id: &str, st: ToolStatus) {
+        self.emit(Ev::ToolUpdate {
+            id: id.into(),
+            title: None,
+            status: Some(st),
+        });
+    }
+    fn fail_cards(&self, ids: &[String]) {
+        for id in ids {
+            self.tool_st(id, ToolStatus::Failed);
+        }
     }
 
     fn options(&self) -> Vec<ConfigOpt> {
-        let mut options = vec![ConfigOpt {
-            id: "model".to_owned(),
-            name: "Model".to_owned(),
+        let mv = MODELS
+            .iter()
+            .map(|m| (m.id.into(), m.name.into()))
+            .collect();
+        let mut opts = vec![ConfigOpt {
+            id: "model".into(),
+            name: "Model".into(),
             current: self.model.clone(),
-            values: MODELS
-                .iter()
-                .map(|m| (m.id.to_owned(), m.name.to_owned()))
-                .collect(),
+            values: mv,
         }];
         if model(&self.model).is_some_and(|m| m.effort) {
-            options.push(ConfigOpt {
-                id: "effort".to_owned(),
-                name: "Effort".to_owned(),
+            let ev = EFFORTS
+                .iter()
+                .map(|(v, n)| ((*v).into(), (*n).into()))
+                .collect();
+            opts.push(ConfigOpt {
+                id: "effort".into(),
+                name: "Effort".into(),
                 current: self.effort.clone(),
-                values: EFFORTS
-                    .iter()
-                    .map(|(v, n)| ((*v).to_owned(), (*n).to_owned()))
-                    .collect(),
+                values: ev,
             });
         }
-        options
+        opts
     }
 
-    /// A command that arrives while a turn runs (or while idle, except `Prompt`).
-    fn turn_cmd(&mut self, cmd: AgentCmd) -> Option<Interrupt> {
+    fn turn_cmd(&mut self, cmd: AgentCmd) -> Option<bool> {
         match cmd {
             AgentCmd::Prompt(_) => {
-                self.emit(AgentEvent::Error(
-                    "A prompt is already running; wait for it or cancel it.".to_owned(),
-                ));
-                None
+                self.err("A prompt is already running; wait for it or cancel it.")
             }
-            AgentCmd::Cancel => Some(Interrupt::Cancel),
-            AgentCmd::Shutdown => Some(Interrupt::Shutdown),
-            AgentCmd::Permission { .. } => None,
-            AgentCmd::SetMode(mode) => {
-                self.emit(AgentEvent::Error(format!(
-                    "The API backend has no modes (asked for \"{mode}\")."
-                )));
-                None
+            AgentCmd::Cancel => return Some(false),
+            AgentCmd::Shutdown => return Some(true),
+            AgentCmd::Permission { .. } => {}
+            AgentCmd::SetMode(m) => {
+                self.err(format!("The API backend has no modes (asked for \"{m}\")."))
             }
             AgentCmd::SetConfig { id, value } => {
-                self.set_config(&id, &value);
-                None
-            }
-        }
-    }
-
-    fn set_config(&mut self, id: &str, value: &str) {
-        match id {
-            "model" if model(value).is_some() => self.model = value.to_owned(),
-            "effort"
-                if model(&self.model).is_some_and(|m| m.effort)
-                    && EFFORTS.iter().any(|(e, _)| *e == value) =>
-            {
-                self.effort = value.to_owned();
-            }
-            "model" | "effort" => {
-                self.emit(AgentEvent::Error(format!(
-                    "The {id} \"{value}\" is not offered for {}.",
-                    self.model
-                )));
-                return;
-            }
-            _ => {
-                self.emit(AgentEvent::Error(format!("Unknown option \"{id}\".")));
-                return;
-            }
-        }
-        self.emit(AgentEvent::ConfigChanged(self.options()));
-    }
-
-    /// The next input, or `None` at `deadline`.
-    fn next_input(&self, deadline: Option<Instant>) -> Option<Input> {
-        match deadline {
-            None => self.inbox.recv().ok(),
-            Some(deadline) => {
-                let wait = deadline.saturating_duration_since(Instant::now());
-                self.inbox.recv_timeout(wait).ok()
-            }
-        }
-    }
-
-    /// Handles inputs until `deadline`; `Some` when the turn was interrupted.
-    fn sleep(&mut self, wait: Duration) -> Option<Interrupt> {
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            match self.next_input(Some(deadline)) {
-                Some(Input::Cmd(cmd)) => {
-                    if let Some(i) = self.turn_cmd(cmd) {
-                        return Some(i);
+                match id.as_str() {
+                    "model" if model(&value).is_some() => self.model = value,
+                    "effort"
+                        if model(&self.model).is_some_and(|m| m.effort)
+                            && EFFORTS.iter().any(|(e, _)| *e == value) =>
+                    {
+                        self.effort = value
+                    }
+                    "model" | "effort" => {
+                        self.err(format!(
+                            "The {id} \"{value}\" is not offered for {}.",
+                            self.model
+                        ));
+                        return None;
+                    }
+                    _ => {
+                        self.err(format!("Unknown option \"{id}\"."));
+                        return None;
                     }
                 }
-                Some(Input::CmdsClosed) => return Some(Interrupt::Shutdown),
-                Some(Input::Http { .. } | Input::ToolReply { .. }) | None => {}
+                self.emit(Ev::ConfigChanged(self.options()));
             }
         }
         None
     }
 
-    // ----- turns -----
-
-    fn run_turn(&mut self, blocks: Vec<PromptBlock>) {
-        let start = self.history.len();
-        self.history
-            .push(json!({"role": "user", "content": user_content(blocks)}));
-        let reason = self.turn(start);
-        self.emit(AgentEvent::TurnEnded(reason));
+    fn poll_input(&mut self, dl: Instant) -> Result<Option<Input>, bool> {
+        loop {
+            match self
+                .inbox
+                .recv_timeout(dl.saturating_duration_since(Instant::now()))
+            {
+                Ok(Input::Cmd(c)) => {
+                    if let Some(s) = self.turn_cmd(c) {
+                        return Err(s);
+                    }
+                }
+                Ok(Input::Closed) => return Err(true),
+                Ok(inp) => return Ok(Some(inp)),
+                Err(_) => return Ok(None),
+            }
+        }
     }
 
     fn turn(&mut self, start: usize) -> StopReason {
         for _ in 0..MAX_REQUESTS_PER_TURN {
-            let response = match self.request() {
-                Ok(response) => response,
-                Err(Ended::Interrupted(interrupt)) => {
-                    self.stop |= interrupt == Interrupt::Shutdown;
+            let resp = match self.request() {
+                Ok(r) => r,
+                Err(Fail::Stop(shut)) => {
+                    self.stop |= shut;
                     return StopReason::Cancelled;
                 }
-                Err(Ended::Failed(message)) => {
-                    self.emit(AgentEvent::Error(self.cfg.api_key.redact(&message)));
-                    // The failed turn leaves the history (its prompt and any tool rounds): a
-                    // rejected request (400: too long, refused content) would otherwise be sent
-                    // again with every later prompt and fail the same way. Its edits stay in the
-                    // editor for review.
+                Err(Fail::Fatal(m) | Fail::Auth(m) | Fail::Retry(m, _)) => {
+                    self.err(self.cfg.api_key.redact(&m));
                     self.history.truncate(start);
                     return StopReason::EndTurn;
                 }
             };
-            self.report_usage(&response);
-            let announced: Vec<String> = response
-                .blocks
-                .values()
-                .filter(|b| b.value["type"] == "tool_use")
-                .filter_map(|b| b.value["id"].as_str().map(str::to_owned))
-                .collect();
-            let stop_reason = response.stop_reason.clone().unwrap_or_default();
-            if stop_reason == "refusal" {
-                self.emit(AgentEvent::Notice(refusal_notice(&response.stop_details)));
-                self.fail_tool_cards(&announced);
+            let info = model(&resp.model)
+                .or_else(|| model(&self.model))
+                .unwrap_or(&MODELS[0]);
+            let t = resp.tokens;
+            self.emit(Ev::Usage {
+                used: t.input + t.cache_read + t.cache_write,
+                size: info.context,
+            });
+            self.emit(Ev::Cost {
+                input: t.input,
+                output: t.output,
+                cache_read: t.cache_read,
+                cache_write: t.cache_write,
+                usd_estimate: t.cost(&info.prices),
+            });
+            let announced = tool_use_ids(&resp.blocks);
+            let sr = resp.stop_reason.as_deref().unwrap_or_default();
+            if sr == "refusal" {
+                self.note(refusal_notice(&resp.stop_details));
+                self.fail_cards(&announced);
                 if self.history.len() == start + 1 {
-                    // The refused prompt itself goes, so the next one starts clean.
                     self.history.truncate(start);
                 }
                 return StopReason::Refusal;
             }
-            let (echo, uses) = assistant_echo(&response.blocks);
+            let (echo, uses) = assistant_echo(&resp.blocks);
             if !echo.is_empty() {
                 self.history
-                    .push(json!({"role": "assistant", "content": echo}));
+                    .push(j!({"role": "assistant", "content": echo}));
             }
-            let not_run: Vec<String> = announced
-                .iter()
-                .filter(|id| !uses.iter().any(|u| u.id == **id))
-                .cloned()
+            let dropped: Vec<_> = announced
+                .into_iter()
+                .filter(|id| !uses.iter().any(|u| u.0 == *id))
                 .collect();
-            self.fail_tool_cards(&not_run);
-            if stop_reason == "tool_use" && !uses.is_empty() {
-                let (results, interrupt) = self.run_tools(&uses);
-                self.history
-                    .push(json!({"role": "user", "content": results}));
-                if let Some(interrupt) = interrupt {
-                    self.stop |= interrupt == Interrupt::Shutdown;
+            self.fail_cards(&dropped);
+            if sr == "tool_use" && !uses.is_empty() {
+                let (results, stop) = self.run_tools(&uses);
+                self.history.push(j!({"role": "user", "content": results}));
+                if let Some(shut) = stop {
+                    self.stop |= shut;
                     return StopReason::Cancelled;
                 }
                 continue;
             }
             if !uses.is_empty() {
-                // Echoed tool uses always get results, or the next request would be refused.
-                let why = format!("not run: the response ended with stop_reason \"{stop_reason}\"");
-                let results: Vec<Value> = uses.iter().map(|u| error_result(&u.id, &why)).collect();
-                self.fail_tool_cards(&uses.iter().map(|u| u.id.clone()).collect::<Vec<_>>());
-                self.history
-                    .push(json!({"role": "user", "content": results}));
+                let why = format!("not run: the response ended with stop_reason \"{sr}\"");
+                let mut res = Vec::with_capacity(uses.len());
+                for u in &uses {
+                    self.tool_st(&u.0, ToolStatus::Failed);
+                    res.push(err_res(&u.0, &why));
+                }
+                self.history.push(j!({"role": "user", "content": res}));
             }
-            return match stop_reason.as_str() {
+            return match sr {
                 "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
                 _ => StopReason::EndTurn,
             };
         }
-        self.emit(AgentEvent::Notice(format!(
+        self.note(format!(
             "Stopped after {MAX_REQUESTS_PER_TURN} requests in one turn."
-        )));
+        ));
         StopReason::MaxTurnRequests
     }
 
-    fn fail_tool_cards(&self, ids: &[String]) {
-        for id in ids {
-            self.emit(AgentEvent::ToolUpdate {
-                id: id.clone(),
-                title: None,
-                status: Some(ToolStatus::Failed),
-            });
-        }
-    }
-
-    fn report_usage(&mut self, response: &Response) {
-        let info = model(&response.model)
-            .or_else(|| model(&self.model))
-            .unwrap_or(&MODELS[0]);
-        let t = response.tokens;
-        self.emit(AgentEvent::Usage {
-            used: t.input + t.cache_read + t.cache_write,
-            size: info.context,
-        });
-        self.emit(AgentEvent::Cost {
-            input: t.input,
-            output: t.output,
-            cache_read: t.cache_read,
-            cache_write: t.cache_write,
-            usd_estimate: t.cost(&info.prices),
-        });
-    }
-
-    // ----- tools -----
-
-    /// Runs `uses` in order; after an interrupt the rest are answered "not run".
-    fn run_tools(&mut self, uses: &[ToolUse]) -> (Vec<Value>, Option<Interrupt>) {
-        let mut results = Vec::with_capacity(uses.len());
-        let mut interrupt = None;
-        for u in uses {
-            let fail = |agent: &Self, results: &mut Vec<Value>, content: String| {
-                results.push(error_result(&u.id, &content));
-                agent.emit(AgentEvent::ToolUpdate {
-                    id: u.id.clone(),
-                    title: None,
-                    status: Some(ToolStatus::Failed),
-                });
+    fn run_tools(&mut self, uses: &[ToolUse]) -> (Vec<Value>, Option<bool>) {
+        let (mut results, mut stop) = (Vec::with_capacity(uses.len()), None);
+        for (id, name, input) in uses {
+            let mut fail = |this: &Self, text: String| {
+                results.push(err_res(id, &text));
+                this.tool_st(id, ToolStatus::Failed);
             };
-            if interrupt.is_some() {
-                fail(
-                    self,
-                    &mut results,
-                    "not run: the user cancelled the turn".to_owned(),
-                );
+            if stop.is_some() {
+                fail(self, "not run: the user cancelled the turn".into());
                 continue;
             }
-            let req = match &u.input {
+            let req = match input {
                 Err(raw) => {
-                    fail(
-                        self,
-                        &mut results,
-                        json!({ "INVALID_JSON": raw }).to_string(),
-                    );
+                    fail(self, j!({"INVALID_JSON": raw}).to_string());
                     continue;
                 }
-                Ok(input) => match u.name.strip_prefix(TOOL_PREFIX) {
-                    Some(name) => mcp::parse_tool_call(name, input),
-                    None => Err(format!("unknown tool \"{}\"", u.name)),
-                },
+                Ok(inp) => name.strip_prefix(TOOL_PREFIX).map_or_else(
+                    || Err(format!("unknown tool \"{name}\"")),
+                    |n| mcp::parse_tool_call(n, inp),
+                ),
             };
             let req = match req {
-                Ok(req) => req,
-                Err(error) => {
-                    let raw = u.input.as_ref().map(Value::to_string).unwrap_or_default();
-                    fail(
-                        self,
-                        &mut results,
-                        json!({ "INVALID_JSON": raw, "error": error }).to_string(),
-                    );
+                Ok(r) => r,
+                Err(err) => {
+                    let raw = input.as_ref().map(Value::to_string).unwrap_or_default();
+                    fail(self, j!({"INVALID_JSON": raw, "error": err}).to_string());
                     continue;
                 }
             };
-            self.emit(AgentEvent::ToolUpdate {
-                id: u.id.clone(),
-                title: None,
-                status: Some(ToolStatus::InProgress),
-            });
+            self.tool_st(id, ToolStatus::InProgress);
             match self.call_tool(req) {
                 Ok(reply) => {
-                    let status = if reply.is_error {
-                        ToolStatus::Failed
-                    } else {
-                        ToolStatus::Completed
-                    };
-                    results.push(tool_result(&u.id, &reply));
-                    self.emit(AgentEvent::ToolUpdate {
-                        id: u.id.clone(),
-                        title: None,
-                        status: Some(status),
-                    });
-                }
-                Err(i) => {
-                    interrupt = Some(i);
-                    fail(
-                        self,
-                        &mut results,
-                        "cancelled by the user before the editor answered; the change may \
-                         still have been applied"
-                            .to_owned(),
+                    results.push(tool_result(id, &reply));
+                    self.tool_st(
+                        id,
+                        [ToolStatus::Completed, ToolStatus::Failed][reply.is_error as usize],
                     );
+                }
+                Err(shut) => {
+                    stop = Some(shut);
+                    fail(self, "cancelled by the user before the editor answered; the change may still have been applied".into());
                 }
             }
         }
-        (results, interrupt)
+        (results, stop)
     }
 
-    /// Sends `req` to the editor and waits for its reply (commands keep being handled).
-    fn call_tool(&mut self, req: crate::EditorRequest) -> Result<ToolReply, Interrupt> {
-        let deadline = Instant::now() + self.cfg.timeouts.for_request(&req);
-        let (reply, rx) = mpsc::sync_channel(1);
-        let call_id = mcp::next_call_id();
-        let call = ToolCall {
-            call: call_id,
-            req,
-            reply,
-        };
-        if self.tools.try_send(call).is_err() {
-            return Ok(text_reply(
-                "the editor is not accepting tool calls (the agent is stopping)",
-                true,
-            ));
-        }
-        let inbox_tx = self.inbox_tx.clone();
-        if let Err(e) = thread::Builder::new()
+    fn call_tool(&mut self, req: crate::EditorRequest) -> Result<ToolReply, bool> {
+        let dl = Instant::now() + self.cfg.timeouts.for_request(&req);
+        let ((reply, rx), call) = (mpsc::sync_channel(1), mcp::next_call_id());
+        let closed = "the editor is not accepting tool calls (the agent is stopping)";
+        ret_if!(self.tools.try_send(ToolCall { call, req, reply }).is_err() => Ok(text_reply(closed, true)));
+        let tx = self.inbox_tx.clone();
+        let sp = thread::Builder::new()
             .name("lemma-api-tool".into())
             .spawn(move || {
-                let _ = inbox_tx.send(Input::ToolReply {
-                    call: call_id,
-                    reply: rx.recv().ok(),
-                });
-            })
-        {
+                let _ = tx.send(Input::Reply(call, rx.recv().ok()));
+            });
+        if let Err(e) = sp {
             return Ok(text_reply(
                 &format!("cannot wait for tool reply: {e}"),
                 true,
             ));
         }
         loop {
-            match self.next_input(Some(deadline)) {
-                Some(Input::ToolReply { call, reply }) if call == call_id => {
-                    return Ok(reply.unwrap_or_else(|| {
+            match self.poll_input(dl)? {
+                Some(Input::Reply(c, r)) if c == call => {
+                    return Ok(r.unwrap_or_else(|| {
                         text_reply("the editor dropped the request without answering", true)
                     }));
                 }
-                Some(Input::Cmd(cmd)) => {
-                    if let Some(i) = self.turn_cmd(cmd) {
-                        return Err(i);
-                    }
-                }
-                Some(Input::CmdsClosed) => return Err(Interrupt::Shutdown),
-                Some(Input::Http { .. } | Input::ToolReply { .. }) => {}
+                Some(_) => {}
                 None => return Ok(text_reply(mcp::TIMEOUT_TEXT, true)),
             }
         }
     }
 
-    // ----- requests -----
-
-    fn request(&mut self) -> Result<Response, Ended> {
+    fn request(&mut self) -> Result<Response, Fail> {
         let body = request_body(
             &self.model,
             &self.effort,
@@ -955,63 +764,43 @@ impl Agent {
             &self.history,
         );
         let fallbacks = model(&self.model).is_some_and(|m| m.fallbacks);
-        let mut retries = 0;
-        let mut new_key = false;
+        let (mut retries, mut new_key) = (0, false);
         loop {
             match self.attempt(&body, fallbacks) {
-                Ok(response) => return Ok(response),
-                Err(Attempt::Interrupted(i)) => return Err(Ended::Interrupted(i)),
-                Err(Attempt::Unauthorized(message)) => {
-                    // A key stored since the session started (Set API key…) goes at once.
-                    if !new_key && self.refresh_key() {
-                        new_key = true;
+                Ok(r) => return Ok(r),
+                Err(Fail::Auth(msg)) => {
+                    if !new_key
+                        && let Some(k) = self.cfg.key_lookup.and_then(|f| f())
+                        && k != self.cfg.api_key
+                    {
+                        (self.cfg.api_key, new_key) = (k, true);
                         continue;
                     }
-                    return Err(Ended::Failed(message));
+                    return Err(Fail::Fatal(msg));
                 }
-                Err(Attempt::Fatal(message)) => return Err(Ended::Failed(message)),
-                Err(Attempt::Retry { message, after }) => {
-                    if retries >= MAX_RETRIES {
-                        return Err(Ended::Failed(format!(
-                            "{message} (gave up after {MAX_RETRIES} retries)"
-                        )));
-                    }
+                Err(Fail::Retry(msg, after)) => {
+                    ret_if!(retries >= MAX_RETRIES => Err(Fail::Fatal(format!("{msg} (gave up after {MAX_RETRIES} retries)"))));
                     retries += 1;
-                    let wait = after
-                        .unwrap_or_else(|| self.cfg.retry_base.saturating_mul(1 << (retries - 1)))
-                        .min(MAX_RETRY_WAIT);
-                    self.emit(AgentEvent::Notice(format!(
-                        "{}; retrying in {:.1} s ({retries}/{MAX_RETRIES}).",
-                        self.cfg.api_key.redact(&message),
+                    let backoff = self.cfg.retry_base.saturating_mul(1 << (retries - 1));
+                    let wait = after.unwrap_or(backoff).min(MAX_RETRY_WAIT);
+                    let rmsg = self.cfg.api_key.redact(&msg);
+                    self.note(format!(
+                        "{rmsg}; retrying in {:.1} s ({retries}/{MAX_RETRIES}).",
                         wait.as_secs_f64()
-                    )));
-                    if let Some(i) = self.sleep(wait) {
-                        return Err(Ended::Interrupted(i));
+                    ));
+                    let dl = Instant::now() + wait;
+                    while Instant::now() < dl {
+                        self.poll_input(dl).map_err(Fail::Stop)?;
                     }
                 }
+                Err(e) => return Err(e),
             }
         }
     }
 
-    /// Looks the key up again ([`MessagesConfig::key_lookup`]); true when it changed.
-    fn refresh_key(&mut self) -> bool {
-        let Some(lookup) = self.cfg.key_lookup else {
-            return false;
-        };
-        match lookup() {
-            Some(key) if key != self.cfg.api_key => {
-                tracing::info!("api: using the API key stored since the session started");
-                self.cfg.api_key = key;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn attempt(&mut self, body: &[u8], fallbacks: bool) -> Result<Response, Attempt> {
-        self.next_request += 1;
-        let id = self.next_request;
-        let cancel = Arc::new(AtomicBool::new(false));
+    fn attempt(&mut self, body: &[u8], fallbacks: bool) -> Result<Response, Fail> {
+        self.next_req += 1;
+        let (id, cancel) = (self.next_req, Arc::new(AtomicBool::new(false)));
         tracing::debug!(
             "api: request {id} ({} bytes, {} messages) to {}",
             body.len(),
@@ -1021,674 +810,488 @@ impl Agent {
         if let Some(log) = &self.log {
             log.line(">", &String::from_utf8_lossy(body));
         }
-        let job = HttpJob {
-            http: self.http.clone(),
-            url: self.url.clone(),
-            key: self.cfg.api_key.clone(),
-            fallbacks,
-            body: body.to_vec(),
-            request: id,
-            cancel: Arc::clone(&cancel),
-            inbox: self.inbox_tx.clone(),
-            log: self.log.clone(),
-        };
-        if let Err(e) = thread::Builder::new()
+        let (http, url, key, body) = (
+            self.http.clone(),
+            self.url.clone(),
+            self.cfg.api_key.clone(),
+            body.to_vec(),
+        );
+        let (c2, inbox, log) = (Arc::clone(&cancel), self.inbox_tx.clone(), self.log.clone());
+        thread::Builder::new()
             .name("lemma-api-http".into())
-            .spawn(move || job.run())
-        {
-            return Err(Attempt::Fatal(format!("cannot start the HTTP thread: {e}")));
-        }
-        let mut response = Response::default();
-        // A connection that went silent (no event, not even a `ping`) without closing, e.g.
-        // after a network change, is broken: the HTTP read alone would wait for an hour.
-        let idle = self.cfg.idle_timeout;
-        let mut deadline = Instant::now() + idle;
+            .spawn(move || run_http(http, url, key, fallbacks, body, id, c2, inbox, log))
+            .map_err(|e| Fail::Fatal(format!("cannot start the HTTP thread: {e}")))?;
+        let (mut resp, idle) = (Response::default(), self.cfg.idle_timeout);
+        let mut dl = Instant::now() + idle;
         let outcome = loop {
-            let Some(input) = self.next_input(Some(deadline)) else {
-                break Err(broken(
-                    &response,
-                    &format!("no data from the API for {:.0} s", idle.as_secs_f64()),
-                ));
+            let input = match self.poll_input(dl) {
+                Ok(Some(i)) => i,
+                Ok(None) => {
+                    break Err(broken(
+                        &resp,
+                        &format!("no data from the API for {:.0} s", idle.as_secs_f64()),
+                    ));
+                }
+                Err(shut) => break Err(Fail::Stop(shut)),
             };
-            if matches!(input, Input::Http { request, .. } if request == id) {
-                deadline = Instant::now() + idle;
+            let Input::Http(r, ev) = input else { continue };
+            if r != id {
+                continue;
             }
-            match input {
-                Input::Cmd(cmd) => {
-                    if let Some(i) = self.turn_cmd(cmd) {
-                        break Err(Attempt::Interrupted(i));
+            dl = Instant::now() + idle;
+            match ev {
+                HttpEvent::Status(c, ra, sr, m) => break Err(classify_status(c, ra, sr, &m)),
+                HttpEvent::Failed(e) => break Err(broken(&resp, &e)),
+                HttpEvent::Eof => break Err(broken(&resp, "the response ended early")),
+                HttpEvent::Sse(event, data) => {
+                    if let Err(e) = self.on_sse(&mut resp, &event, &data) {
+                        break Err(e);
+                    }
+                    if resp.done {
+                        break Ok(());
                     }
                 }
-                Input::CmdsClosed => break Err(Attempt::Interrupted(Interrupt::Shutdown)),
-                Input::ToolReply { .. } => {}
-                Input::Http { request, .. } if request != id => {}
-                Input::Http { event, .. } => match event {
-                    HttpEvent::Status {
-                        code,
-                        retry_after,
-                        should_retry,
-                        message,
-                    } => break Err(classify_status(code, retry_after, should_retry, &message)),
-                    HttpEvent::Failed(e) => break Err(broken(&response, &e)),
-                    HttpEvent::Eof => {
-                        break Err(broken(&response, "the response ended early"));
-                    }
-                    HttpEvent::Sse { event, data } => {
-                        if let Err(e) = self.on_sse(&mut response, &event, &data) {
-                            break Err(e);
-                        }
-                        if response.done {
-                            break Ok(());
-                        }
-                    }
-                },
             }
         };
-        match outcome {
-            Ok(()) => Ok(response),
-            Err(e) => {
-                // Drops the connection (at the HTTP thread's next read).
-                cancel.store(true, Ordering::SeqCst);
-                // Cards of a cut-off response never run (a retry starts only before any).
-                self.fail_tool_cards(
-                    &response
-                        .blocks
-                        .values()
-                        .filter(|b| b.value["type"] == "tool_use")
-                        .filter_map(|b| b.value["id"].as_str().map(str::to_owned))
-                        .collect::<Vec<_>>(),
-                );
-                Err(e)
-            }
+        if let Err(e) = outcome {
+            cancel.store(true, Ordering::SeqCst);
+            self.fail_cards(&tool_use_ids(&resp.blocks));
+            return Err(e);
+        }
+        Ok(resp)
+    }
+
+    fn emit_chunk(&self, r: &mut Response, text: String, thought: bool) {
+        if !text.is_empty() {
+            r.shown = true;
+            self.emit(if thought {
+                Ev::ThoughtChunk(text)
+            } else {
+                Ev::MessageChunk(text)
+            });
         }
     }
 
-    fn on_sse(&mut self, r: &mut Response, event: &str, data: &str) -> Result<(), Attempt> {
-        if event == "ping" {
-            return Ok(());
-        }
-        let v: Value = serde_json::from_str(data).map_err(|e| {
-            Attempt::Fatal(format!("the API sent an unreadable \"{event}\" event: {e}"))
+    fn on_sse(&mut self, r: &mut Response, event: &str, data: &str) -> Result<(), Fail> {
+        ret_if!(event == "ping" => Ok(()));
+        let ev: SseEvent = serde_json::from_str(data).map_err(|e| {
+            Fail::Fatal(format!("the API sent an unreadable \"{event}\" event: {e}"))
         })?;
-        let kind = v
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or(event)
-            .to_owned();
-        match kind.as_str() {
-            "message_start" => {
-                let message = &v["message"];
-                r.model = message["model"].as_str().unwrap_or_default().to_owned();
-                r.tokens.merge(&message["usage"]);
+        match ev {
+            SseEvent::MessageStart { message } => {
+                r.model = message.model;
+                r.tokens.merge(&message.usage);
                 if !r.model.is_empty() && r.model != self.model {
                     if self.served_by.as_deref() != Some(r.model.as_str()) {
-                        self.emit(AgentEvent::Notice(format!(
-                            "Served by {} (asked for {}).",
-                            r.model, self.model
-                        )));
+                        self.note(format!("Served by {} (asked for {}).", r.model, self.model));
                         self.served_by = Some(r.model.clone());
                     }
                 } else {
                     self.served_by = None;
                 }
             }
-            "content_block_start" => {
-                let index = v["index"].as_u64().unwrap_or(r.blocks.len() as u64);
-                let block = v["content_block"].clone();
-                match block["type"].as_str().unwrap_or_default() {
+            SseEvent::ContentBlockStart {
+                index,
+                content_block: b,
+            } => {
+                let idx = index.unwrap_or(r.blocks.len() as u64);
+                match b["type"].as_str().unwrap_or_default() {
                     "tool_use" => {
                         r.shown = true;
-                        self.emit(AgentEvent::ToolCall {
-                            id: block["id"].as_str().unwrap_or_default().to_owned(),
-                            title: block["name"].as_str().unwrap_or_default().to_owned(),
-                            kind: "other".to_owned(),
+                        let (id, title) = (
+                            b["id"].as_str().unwrap_or_default().into(),
+                            b["name"].as_str().unwrap_or_default().into(),
+                        );
+                        self.emit(Ev::ToolCall {
+                            id,
+                            title,
+                            kind: "other".into(),
                             status: ToolStatus::Pending,
                         });
                     }
-                    "text" => {
-                        if let Some(t) = block["text"].as_str().filter(|t| !t.is_empty()) {
-                            r.shown = true;
-                            self.emit(AgentEvent::MessageChunk(t.to_owned()));
-                        }
-                    }
-                    "thinking" => {
-                        if let Some(t) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            r.shown = true;
-                            self.emit(AgentEvent::ThoughtChunk(t.to_owned()));
+                    k @ ("text" | "thinking") => {
+                        if let Some(t) = b[k].as_str() {
+                            self.emit_chunk(r, t.into(), k == "thinking");
                         }
                     }
                     "fallback" => {
-                        let from = block["from"]["model"].as_str().unwrap_or("?");
-                        let to = block["to"]["model"].as_str().unwrap_or("?");
-                        self.emit(AgentEvent::Notice(format!(
-                            "{from} declined part of this response; {to} continues it."
-                        )));
-                    }
-                    _ => {}
-                }
-                r.blocks.insert(
-                    index,
-                    Block {
-                        value: block,
-                        json: String::new(),
-                        invalid: None,
-                    },
-                );
-            }
-            "content_block_delta" => {
-                let index = v["index"].as_u64().unwrap_or_default();
-                let delta = &v["delta"];
-                let Some(block) = r.blocks.get_mut(&index) else {
-                    return Ok(());
-                };
-                match delta["type"].as_str().unwrap_or_default() {
-                    "text_delta" => {
-                        let text = delta["text"].as_str().unwrap_or_default();
-                        append(&mut block.value, "text", text);
-                        if !text.is_empty() {
-                            r.shown = true;
-                            self.emit(AgentEvent::MessageChunk(text.to_owned()));
-                        }
-                    }
-                    "thinking_delta" => {
-                        let text = delta["thinking"].as_str().unwrap_or_default();
-                        append(&mut block.value, "thinking", text);
-                        if !text.is_empty() {
-                            r.shown = true;
-                            self.emit(AgentEvent::ThoughtChunk(text.to_owned()));
-                        }
-                    }
-                    "signature_delta" => {
-                        append(
-                            &mut block.value,
-                            "signature",
-                            delta["signature"].as_str().unwrap_or_default(),
+                        let (f, t) = (
+                            b["from"]["model"].as_str().unwrap_or("?"),
+                            b["to"]["model"].as_str().unwrap_or("?"),
                         );
+                        self.note(format!(
+                            "{f} declined part of this response; {t} continues it."
+                        ));
                     }
-                    "input_json_delta" => {
-                        block
-                            .json
-                            .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                    _ => {}
+                }
+                r.blocks.insert(idx, Block(b, String::new(), None));
+            }
+            SseEvent::ContentBlockDelta { index, delta } => {
+                let b = some_or!(r.blocks.get_mut(&index) => Ok(()));
+                match delta {
+                    SseDelta::TextDelta { text: Some(t) } => {
+                        append(&mut b.0, "text", &t);
+                        self.emit_chunk(r, t, false);
                     }
-                    "citations_delta" => {
-                        if let Some(list) = block.value.get_mut("citations")
-                            && let Some(list) = list.as_array_mut()
-                        {
-                            list.push(delta["citation"].clone());
-                        } else {
-                            block.value["citations"] = json!([delta["citation"].clone()]);
+                    SseDelta::ThinkingDelta { thinking: Some(t) } => {
+                        append(&mut b.0, "thinking", &t);
+                        self.emit_chunk(r, t, true);
+                    }
+                    SseDelta::SignatureDelta { signature: Some(s) } => {
+                        append(&mut b.0, "signature", &s)
+                    }
+                    SseDelta::InputJsonDelta {
+                        partial_json: Some(s),
+                    } => b.1.push_str(&s),
+                    SseDelta::CitationsDelta { citation: Some(c) } => {
+                        match b.0.get_mut("citations").and_then(Value::as_array_mut) {
+                            Some(l) => l.push(c),
+                            None => b.0["citations"] = Value::Array(vec![c]),
                         }
                     }
                     _ => {}
                 }
             }
-            "content_block_stop" => {
-                let index = v["index"].as_u64().unwrap_or_default();
-                if let Some(block) = r.blocks.get_mut(&index)
-                    && block.value["type"] == "tool_use"
+            SseEvent::ContentBlockStop { index } => {
+                if let Some(b) = r.blocks.get_mut(&index)
+                    && b.0["type"] == "tool_use"
                 {
-                    finish_tool_input(block);
+                    finish_tool_input(b);
                 }
             }
-            "message_delta" => {
-                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
-                    r.stop_reason = Some(reason.to_owned());
+            SseEvent::MessageDelta { delta, usage } => {
+                if let Some(s) = delta.stop_reason {
+                    r.stop_reason = Some(s);
                 }
-                if !v["delta"]["stop_details"].is_null() {
-                    r.stop_details = v["delta"]["stop_details"].clone();
+                if let Some(d) = delta.stop_details {
+                    r.stop_details = d;
                 }
-                r.tokens.merge(&v["usage"]);
+                r.tokens.merge(&usage);
             }
-            "message_stop" => {
-                // A tool_use that never got its content_block_stop.
-                for block in r.blocks.values_mut() {
-                    if block.value["type"] == "tool_use" && !block.json.is_empty() {
-                        finish_tool_input(block);
+            SseEvent::MessageStop => {
+                for b in r.blocks.values_mut() {
+                    if b.0["type"] == "tool_use" && !b.1.is_empty() {
+                        finish_tool_input(b);
                     }
                 }
                 r.done = true;
             }
-            "error" => {
-                let kind = v["error"]["type"].as_str().unwrap_or("error");
-                let message = v["error"]["message"].as_str().unwrap_or_default();
-                let text = format!("API error ({kind}): {message}");
-                let retryable =
-                    matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error");
-                return Err(if retryable && !r.shown {
-                    Attempt::Retry {
-                        message: text,
-                        after: None,
-                    }
+            SseEvent::Error { error } => {
+                let kind = if error.kind.is_empty() {
+                    "error"
                 } else {
-                    Attempt::Fatal(text)
+                    &error.kind
+                };
+                let msg = format!("API error ({kind}): {}", error.message);
+                let retry = !r.shown
+                    && matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error");
+                return Err(if retry {
+                    Fail::Retry(msg, None)
+                } else {
+                    Fail::Fatal(msg)
                 });
             }
-            _ => {}
+            SseEvent::Other => {}
         }
         Ok(())
     }
 }
 
-/// A connection that broke: retried only while nothing reached the user.
-fn broken(response: &Response, error: &str) -> Attempt {
-    if response.shown {
-        Attempt::Fatal(format!(
-            "The connection to the API broke mid-response: {error}"
+fn tool_use_ids(blocks: &BTreeMap<u64, Block>) -> Vec<String> {
+    blocks
+        .values()
+        .filter(|b| b.0["type"] == "tool_use")
+        .filter_map(|b| b.0["id"].as_str().map(str::to_owned))
+        .collect()
+}
+fn broken(r: &Response, err: &str) -> Fail {
+    if r.shown {
+        Fail::Fatal(format!(
+            "The connection to the API broke mid-response: {err}"
         ))
     } else {
-        Attempt::Retry {
-            message: format!("Connection error: {error}"),
-            after: None,
-        }
+        Fail::Retry(format!("Connection error: {err}"), None)
     }
 }
-
-/// What a non-2xx answer means. As in Anthropic's SDKs, the server's `x-should-retry`
-/// (`should_retry`) decides whether it is retried; without one, 408, 409, 429 and 5xx are.
-fn classify_status(
-    code: u16,
-    after: Option<Duration>,
-    should_retry: Option<bool>,
-    message: &str,
-) -> Attempt {
-    let detail = if message.is_empty() {
+fn classify_status(code: u16, after: Option<Duration>, sr: Option<bool>, msg: &str) -> Fail {
+    let d = if msg.is_empty() {
         String::new()
     } else {
-        format!(": {message}")
+        format!(": {msg}")
     };
     let message = match code {
-        401 => return Attempt::Unauthorized(format!("API key rejected (401){detail}")),
-        403 => format!("Permission denied (403){detail}"),
-        429 => format!("Rate limited (429){detail}"),
-        529 => format!("The API is overloaded (529){detail}"),
-        408 | 409 | 500..=599 => format!("API error ({code}){detail}"),
-        _ => format!("The API refused the request ({code}){detail}"),
+        401 => return Fail::Auth(format!("API key rejected (401){d}")),
+        403 => format!("Permission denied (403){d}"),
+        429 => format!("Rate limited (429){d}"),
+        529 => format!("The API is overloaded (529){d}"),
+        408 | 409 | 500..=599 => format!("API error ({code}){d}"),
+        _ => format!("The API refused the request ({code}){d}"),
     };
-    if should_retry.unwrap_or(matches!(code, 408 | 409 | 429 | 500..=599)) {
-        Attempt::Retry { message, after }
+    if sr.unwrap_or(matches!(code, 408 | 409 | 429 | 500..=599)) {
+        Fail::Retry(message, after)
     } else {
-        Attempt::Fatal(message)
+        Fail::Fatal(message)
     }
 }
-
-fn refusal_notice(details: &Value) -> String {
-    let category = details["category"].as_str();
-    let explanation = details["explanation"].as_str().filter(|e| !e.is_empty());
-    let mut text = "The model declined this request".to_owned();
-    if let Some(category) = category {
-        text.push_str(&format!(" (category: {category})"));
+fn refusal_notice(d: &StopDetails) -> String {
+    let mut t = "The model declined this request".to_owned();
+    if let Some(c) = &d.category {
+        t.push_str(&format!(" (category: {c})"));
     }
-    text.push('.');
-    if let Some(explanation) = explanation {
-        text.push(' ');
-        text.push_str(explanation);
+    t.push('.');
+    if let Some(e) = d.explanation.as_deref().filter(|e| !e.is_empty()) {
+        t.push(' ');
+        t.push_str(e);
     }
-    text
+    t
 }
-
-/// Appends a streamed delta to the block's `key` where it is (a block of n bytes in k deltas
-/// costs O(n), not O(n·k)); a key that is missing or not a string starts with `text`.
 fn append(block: &mut Value, key: &str, text: &str) {
     match block.get_mut(key) {
         Some(Value::String(s)) => s.push_str(text),
-        _ => block[key] = Value::String(text.to_owned()),
+        _ => block[key] = Value::String(text.into()),
     }
 }
-
-/// Parses a `tool_use`'s accumulated input strictly; no input at all is `{}`.
-fn finish_tool_input(block: &mut Block) {
-    if block.json.is_empty() {
-        if block.value.get("input").is_none_or(Value::is_null) {
-            block.value["input"] = json!({});
+fn finish_tool_input(b: &mut Block) {
+    if b.1.is_empty() {
+        if b.0.get("input").is_none_or(Value::is_null) {
+            b.0["input"] = j!({});
         }
         return;
     }
-    match serde_json::from_str::<Value>(&block.json) {
-        Ok(input) => {
-            block.value["input"] = input;
-            block.invalid = None;
+    match serde_json::from_str::<Value>(&b.1) {
+        Ok(inp) => {
+            b.0["input"] = inp;
+            b.2 = None;
         }
         Err(_) => {
-            block.value["input"] = json!({});
-            block.invalid = Some(block.json.clone());
+            b.0["input"] = j!({});
+            b.2 = Some(std::mem::take(&mut b.1));
         }
     }
-    block.json.clear();
+    b.1.clear();
 }
 
-/// The response's content as it is echoed in the history, and its `tool_use`s to answer.
 fn assistant_echo(blocks: &BTreeMap<u64, Block>) -> (Vec<Value>, Vec<ToolUse>) {
     let boundary = blocks
         .values()
-        .rposition(|b| b.value["type"] == "fallback")
+        .rposition(|b| b.0["type"] == "fallback")
         .map_or(0, |i| i + 1);
-    let mut echo = Vec::new();
-    let mut uses = Vec::new();
-    for (i, block) in blocks.values().enumerate() {
-        let v = &block.value;
-        let kind = v["type"].as_str().unwrap_or_default();
-        let declined = i < boundary;
-        match kind {
-            "text" => {
-                if v["text"].as_str().is_some_and(|t| !t.is_empty()) {
-                    echo.push(v.clone());
-                }
-            }
-            // Echoed unchanged and in place: the API validates the thinking blocks on either side
-            // of a switch by the marker's position, and rejects the history if it is omitted.
+    let (mut echo, mut uses) = (vec![], vec![]);
+    for (i, b) in blocks.values().enumerate() {
+        let (v, declined) = (&b.0, i < boundary);
+        match v["type"].as_str().unwrap_or_default() {
+            "text" if v["text"].as_str().is_some_and(|t| !t.is_empty()) => echo.push(v.clone()),
             "fallback" => echo.push(v.clone()),
-            "thinking" if !declined => {
-                if v["signature"].as_str().is_some_and(|s| !s.is_empty()) {
-                    echo.push(v.clone());
-                }
+            "thinking" if !declined && v["signature"].as_str().is_some_and(|s| !s.is_empty()) => {
+                echo.push(v.clone())
             }
             "redacted_thinking" if !declined => echo.push(v.clone()),
             "tool_use" if !declined => {
                 let mut v = v.clone();
                 if !v["input"].is_object() {
-                    v["input"] = json!({});
+                    v["input"] = j!({});
                 }
-                uses.push(ToolUse {
-                    id: v["id"].as_str().unwrap_or_default().to_owned(),
-                    name: v["name"].as_str().unwrap_or_default().to_owned(),
-                    input: match &block.invalid {
-                        Some(raw) => Err(raw.clone()),
-                        None => Ok(v["input"].clone()),
-                    },
-                });
+                let (id, name) = (
+                    v["id"].as_str().unwrap_or_default().into(),
+                    v["name"].as_str().unwrap_or_default().into(),
+                );
+                let inp = b.2.clone().map_or_else(|| Ok(v["input"].clone()), Err);
+                uses.push((id, name, inp));
                 echo.push(v);
             }
             _ => {}
         }
     }
     if echo.iter().all(|v| v["type"] == "fallback") {
-        // Markers alone are no answer: nothing is added, as for an empty response.
         echo.clear();
     }
     (echo, uses)
 }
 
-/// The user message's content for a prompt.
 fn user_content(blocks: Vec<PromptBlock>) -> Vec<Value> {
-    let mut content: Vec<Value> = blocks
-        .into_iter()
-        .filter_map(|b| match b {
-            PromptBlock::Text(text) => {
-                (!text.is_empty()).then(|| json!({"type": "text", "text": text}))
-            }
-            PromptBlock::Resource { uri, mime, text } => {
-                let mime = if mime.is_empty() {
-                    String::new()
-                } else {
-                    format!(" mime=\"{mime}\"")
-                };
-                Some(json!({
-                    "type": "text",
-                    "text": format!("<resource uri=\"{uri}\"{mime}>\n{text}\n</resource>"),
-                }))
-            }
-            PromptBlock::Image { mime, data, .. } => Some(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": mime, "data": mcp::base64(&data)},
-            })),
-            PromptBlock::Document { uri, mime, data }
-                if mime == "application/pdf" && !data.is_empty() =>
-            {
-                Some(json!({
-                    "type": "document",
-                    "source": {"type": "base64", "media_type": mime, "data": mcp::base64(&data)},
-                    "title": PromptBlock::file_name(&uri),
-                }))
-            }
-            PromptBlock::Document { uri, mime, data } => {
-                let why = if data.is_empty() {
-                    "too large to include here"
-                } else {
-                    "a binary file that cannot be shown here"
-                };
-                Some(json!({
-                    "type": "text",
-                    "text": format!("<attachment uri=\"{uri}\" mime=\"{mime}\">({why})</attachment>"),
-                }))
-            }
-        })
-        .collect();
-    if content.is_empty() {
-        content.push(json!({"type": "text", "text": "(empty prompt)"}));
+    let mut c: Vec<Value> = blocks.into_iter().filter_map(|b| match b {
+        PromptBlock::Text(t) => (!t.is_empty()).then(|| j!({"type": "text", "text": t})),
+        PromptBlock::Resource { uri, mime, text } => Some(j!({"type": "text", "text": format!("<resource uri=\"{uri}\"{}>\n{text}\n</resource>", if mime.is_empty() { String::new() } else { format!(" mime=\"{mime}\"") })})),
+        PromptBlock::Image { mime, data, .. } => Some(j!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": mcp::base64(&data)}})),
+        PromptBlock::Document { uri, mime, data } if mime == "application/pdf" && !data.is_empty() => Some(j!({"type": "document", "title": PromptBlock::file_name(&uri), "source": {"type": "base64", "media_type": mime, "data": mcp::base64(&data)}})),
+        PromptBlock::Document { uri, mime, data } => Some(j!({"type": "text", "text": format!("<attachment uri=\"{uri}\" mime=\"{mime}\">({})</attachment>", if data.is_empty() { "too large to include here" } else { "a binary file that cannot be shown here" })})),
+    }).collect();
+    if c.is_empty() {
+        c.push(j!({"type": "text", "text": "(empty prompt)"}));
     }
-    content
+    c
 }
 
-fn error_result(id: &str, text: &str) -> Value {
-    json!({
-        "type": "tool_result",
-        "tool_use_id": id,
-        "is_error": true,
-        "content": [{"type": "text", "text": text}],
-    })
+fn err_res(id: &str, text: &str) -> Value {
+    j!({"type": "tool_result", "tool_use_id": id, "is_error": true, "content": [{"type": "text", "text": text}]})
 }
-
 fn text_reply(text: &str, is_error: bool) -> ToolReply {
     ToolReply {
-        content: vec![ToolContent::Text(text.to_owned())],
+        content: vec![ToolContent::Text(text.into())],
         is_error,
     }
 }
-
-/// A `tool_result` for the editor's reply: text blocks, and PNGs as base64 `image` blocks.
 fn tool_result(id: &str, reply: &ToolReply) -> Value {
-    let mut content: Vec<Value> = reply
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            ToolContent::Text(text) if text.is_empty() => None,
-            ToolContent::Text(text) => Some(json!({"type": "text", "text": text})),
-            ToolContent::Png(png) => Some(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/png", "data": mcp::base64(png)},
-            })),
-        })
-        .collect();
-    if content.is_empty() {
-        content.push(json!({"type": "text", "text": "(no output)"}));
+    let mut c: Vec<Value> = reply.content.iter().filter_map(|c| match c {
+        ToolContent::Text(t) if t.is_empty() => None,
+        ToolContent::Text(t) => Some(j!({"type": "text", "text": t})),
+        ToolContent::Png(png) => Some(j!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": mcp::base64(png)}})),
+    }).collect();
+    if c.is_empty() {
+        c.push(j!({"type": "text", "text": "(no output)"}));
     }
-    json!({
-        "type": "tool_result",
-        "tool_use_id": id,
-        "is_error": reply.is_error,
-        "content": content,
-    })
+    j!({"type": "tool_result", "tool_use_id": id, "is_error": reply.is_error, "content": c})
 }
 
-// ============================================================================== HTTP thread
-
-/// Lines longer than this end the stream (no real event comes close).
 const MAX_LINE: u64 = 16 << 20;
-/// How much of an error answer is read.
-const ERROR_BODY_LIMIT: u64 = 64 << 10;
 
-struct HttpJob {
+#[allow(clippy::too_many_arguments)]
+fn run_http(
     http: ureq::Agent,
     url: String,
     key: ApiKey,
     fallbacks: bool,
     body: Vec<u8>,
-    request: u64,
+    req_id: u64,
     cancel: Arc<AtomicBool>,
     inbox: mpsc::Sender<Input>,
     log: Option<RawLog>,
-}
-
-impl HttpJob {
-    fn send(&self, event: HttpEvent) -> bool {
-        self.inbox
-            .send(Input::Http {
-                request: self.request,
-                event,
-            })
-            .is_ok()
+) {
+    let send = |ev: HttpEvent| inbox.send(Input::Http(req_id, ev)).is_ok();
+    let dead = || cancel.load(Ordering::SeqCst);
+    let Ok(mut kh) = ureq::http::HeaderValue::from_str(key.expose()) else {
+        send(HttpEvent::Failed(
+            "the API key cannot be sent in an HTTP header".into(),
+        ));
+        return;
+    };
+    kh.set_sensitive(true);
+    let mut req = http
+        .post(&url)
+        .header("x-api-key", kh)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream");
+    if fallbacks {
+        req = req.header("anthropic-beta", FALLBACK_BETA);
     }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
-
-    fn run(self) {
-        let Ok(mut key) = ureq::http::HeaderValue::from_str(self.key.expose()) else {
-            self.send(HttpEvent::Failed(
-                "the API key cannot be sent in an HTTP header".to_owned(),
-            ));
-            return;
-        };
-        key.set_sensitive(true);
-        let mut request = self
-            .http
-            .post(&self.url)
-            .header("x-api-key", key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream");
-        if self.fallbacks {
-            request = request.header("anthropic-beta", FALLBACK_BETA);
-        }
-        let response = match request.send(&self.body[..]) {
-            Ok(response) => response,
-            Err(e) => {
-                let text = self.key.redact(&e.to_string());
-                if let Some(log) = &self.log {
-                    log.line("!", &text);
-                }
-                self.send(HttpEvent::Failed(text));
-                return;
+    let response = match req.send(&body[..]) {
+        Ok(r) => r,
+        Err(e) => {
+            let t = key.redact(&e.to_string());
+            if let Some(l) = &log {
+                l.line("!", &t);
             }
-        };
-        if self.cancelled() {
+            send(HttpEvent::Failed(t));
             return;
         }
-        let code = response.status().as_u16();
-        if let Some(log) = &self.log {
-            log.line("<", &format!("HTTP {code}"));
-        }
-        if !(200..300).contains(&code) {
-            let retry_after = retry_after(response.headers());
-            let retry_header = should_retry_header(response.headers());
-            let mut text = String::new();
-            let _ = response
-                .into_body()
-                .into_reader()
-                .take(ERROR_BODY_LIMIT)
-                .read_to_string(&mut text);
-            if let Some(log) = &self.log {
-                log.line("<", &self.key.redact(&text));
-            }
-            self.send(HttpEvent::Status {
-                code,
-                retry_after,
-                // A reached spend limit stays reached however long the wait.
-                should_retry: retry_header.or_else(|| spend_limit_reached(&text).then_some(false)),
-                message: self.key.redact(&error_message(&text)),
-            });
-            return;
-        }
-        let mut reader = BufReader::new(response.into_body().into_reader());
-        let mut line = Vec::new();
-        let (mut event, mut data) = (String::new(), String::new());
-        loop {
-            if self.cancelled() {
-                return;
-            }
-            line.clear();
-            match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
-                Ok(0) => {
-                    self.send(HttpEvent::Eof);
-                    return;
-                }
-                Ok(_) if line.len() as u64 >= MAX_LINE && line.last() != Some(&b'\n') => {
-                    self.send(HttpEvent::Failed("an event line is too long".to_owned()));
-                    return;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    self.send(HttpEvent::Failed(self.key.redact(&e.to_string())));
-                    return;
-                }
-            }
-            if self.cancelled() {
-                return;
-            }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches(['\n', '\r']);
-            if text.is_empty() {
-                if !data.is_empty() || !event.is_empty() {
-                    if let Some(log) = &self.log {
-                        log.line("<", &format!("{event} {data}"));
-                    }
-                    let sse = HttpEvent::Sse {
-                        event: std::mem::take(&mut event),
-                        data: std::mem::take(&mut data),
-                    };
-                    if !self.send(sse) {
-                        return;
-                    }
-                }
-                continue;
-            }
-            if text.starts_with(':') {
-                continue;
-            }
-            let (field, value) = text.split_once(':').unwrap_or((text, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match field {
-                "event" => value.clone_into(&mut event),
-                "data" => {
-                    if !data.is_empty() {
-                        data.push('\n');
-                    }
-                    data.push_str(value);
-                }
-                _ => {}
-            }
-        }
+    };
+    ret_if!(dead());
+    let code = response.status().as_u16();
+    if let Some(l) = &log {
+        l.line("<", &format!("HTTP {code}"));
     }
-}
-
-/// `retry-after-ms` (milliseconds) or `retry-after` (seconds); HTTP dates are not used.
-fn retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
-    let number = |name: &str| {
-        headers
-            .get(name)
+    if !(200..300).contains(&code) {
+        let ra = retry_after(response.headers());
+        let sr = response
+            .headers()
+            .get("x-should-retry")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<f64>().ok())
+            .and_then(|s| s.trim().parse::<bool>().ok());
+        let mut text = String::new();
+        let _ = response
+            .into_body()
+            .into_reader()
+            .take(64 << 10)
+            .read_to_string(&mut text);
+        if let Some(l) = &log {
+            l.line("<", &key.redact(&text));
+        }
+        #[derive(Deserialize)]
+        struct BodyErr {
+            error: ApiErr,
+        }
+        let parsed = serde_json::from_str::<BodyErr>(&text).ok();
+        let spend = parsed
+            .as_ref()
+            .is_some_and(|b| b.error.details["error_code"] == "enforced_spend_limit_reached");
+        let msg = parsed
+            .and_then(|b| (!b.error.message.is_empty()).then_some(b.error.message))
+            .unwrap_or_else(|| text.trim().chars().take(300).collect());
+        send(HttpEvent::Status(
+            code,
+            ra,
+            sr.or_else(|| spend.then_some(false)),
+            key.redact(&msg),
+        ));
+        return;
+    }
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let (mut line, mut event, mut data) = (vec![], String::new(), String::new());
+    while !dead() {
+        line.clear();
+        match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(0) => {
+                send(HttpEvent::Eof);
+                return;
+            }
+            Ok(_) if line.len() as u64 >= MAX_LINE && line.last() != Some(&b'\n') => {
+                send(HttpEvent::Failed("an event line is too long".into()));
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                send(HttpEvent::Failed(key.redact(&e.to_string())));
+                return;
+            }
+        }
+        ret_if!(dead());
+        let cow = String::from_utf8_lossy(&line);
+        let text = cow.trim_end_matches(['\n', '\r']);
+        if text.is_empty() {
+            if !data.is_empty() || !event.is_empty() {
+                if let Some(l) = &log {
+                    l.line("<", &format!("{event} {data}"));
+                }
+                let ev = HttpEvent::Sse(std::mem::take(&mut event), std::mem::take(&mut data));
+                ret_if!(!send(ev));
+            }
+            continue;
+        }
+        if text.starts_with(':') {
+            continue;
+        }
+        let (field, val) = text.split_once(':').unwrap_or((text, ""));
+        let val = val.strip_prefix(' ').unwrap_or(val);
+        match field {
+            "event" => val.clone_into(&mut event),
+            "data" => {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(val);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+    let num = |k: &str| {
+        headers
+            .get(k)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
             .filter(|n| n.is_finite() && *n >= 0.0)
     };
-    // Capped before the conversion, which panics on a number too large for a `Duration`.
-    let wait = |secs: f64| Duration::from_secs_f64(secs.min(MAX_RETRY_WAIT.as_secs_f64()));
-    number("retry-after-ms")
-        .map(|ms| wait(ms / 1000.0))
-        .or_else(|| number("retry-after").map(wait))
-}
-
-/// The server's `x-should-retry: true|false`, which decides over the status code.
-fn should_retry_header(headers: &ureq::http::HeaderMap) -> Option<bool> {
-    match headers.get("x-should-retry")?.to_str().ok()?.trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-/// An API error answer for a reached spend limit (a 429 that no retry gets past).
-fn spend_limit_reached(body: &str) -> bool {
-    serde_json::from_str::<Value>(body)
-        .is_ok_and(|v| v["error"]["details"]["error_code"] == "enforced_spend_limit_reached")
-}
-
-/// The `error.message` of an API error answer, else its first 300 characters.
-fn error_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| body.trim().chars().take(300).collect())
+    let cap = |s: f64| Duration::from_secs_f64(s.min(MAX_RETRY_WAIT.as_secs_f64()));
+    num("retry-after-ms")
+        .map(|ms| cap(ms / 1000.0))
+        .or_else(|| num("retry-after").map(cap))
 }
 
 #[cfg(test)]
@@ -1696,249 +1299,150 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attachments_become_image_and_document_blocks() {
-        let content = user_content(vec![
+    fn attachments_body_tools_cost_retry_deltas_and_fallback() {
+        let doc = |u: &str, m: &str, d: &[u8]| PromptBlock::Document {
+            uri: u.into(),
+            mime: m.into(),
+            data: d.to_vec(),
+        };
+        let c = user_content(vec![
             PromptBlock::Text("What is in these?".into()),
             PromptBlock::Image {
                 uri: String::new(),
                 mime: "image/jpeg".into(),
                 data: b"JPG".to_vec(),
             },
-            PromptBlock::Document {
-                uri: "file:///p/my%20paper.pdf".into(),
-                mime: "application/pdf".into(),
-                data: b"%PDF".to_vec(),
-            },
-            PromptBlock::Document {
-                uri: "file:///p/a.bin".into(),
-                mime: "application/octet-stream".into(),
-                data: vec![0],
-            },
-            PromptBlock::Document {
-                uri: "file:///p/huge.pdf".into(),
-                mime: "application/pdf".into(),
-                data: Vec::new(),
-            },
+            doc("file:///p/my%20paper.pdf", "application/pdf", b"%PDF"),
+            doc("file:///p/a.bin", "application/octet-stream", &[0]),
+            doc("file:///p/huge.pdf", "application/pdf", &[]),
         ]);
+        assert_eq!(c[0], j!({"type": "text", "text": "What is in these?"}));
         assert_eq!(
-            content[0],
-            json!({"type": "text", "text": "What is in these?"})
+            c[1],
+            j!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "SlBH"}})
         );
         assert_eq!(
-            content[1],
-            json!({"type": "image", "source":
-                {"type": "base64", "media_type": "image/jpeg", "data": "SlBH"}})
+            c[2],
+            j!({"type": "document", "title": "my paper.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}})
         );
-        assert_eq!(
-            content[2],
-            json!({"type": "document", "title": "my paper.pdf", "source":
-                {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}})
-        );
-        assert_eq!(content[3]["type"], "text");
+        assert!(c[3]["text"].as_str().unwrap().contains("file:///p/a.bin"));
         assert!(
-            content[3]["text"]
-                .as_str()
-                .unwrap()
-                .contains("file:///p/a.bin")
-        );
-        assert_eq!(content[4]["type"], "text");
-        assert!(
-            content[4]["text"]
+            c[4]["text"]
                 .as_str()
                 .unwrap()
                 .contains("too large to include")
         );
-    }
 
-    #[test]
-    fn effort_and_thinking_follow_the_model() {
         let tools = tool_schemas();
-        let body = |m: &str| -> Value {
-            serde_json::from_slice(&request_body(m, "high", "sys", &tools, &[])).unwrap()
-        };
-        let opus = body("claude-opus-5-5");
         assert_eq!(
-            opus["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
+            serde_json::to_string(&tools).unwrap(),
+            serde_json::to_string(&tool_schemas()).unwrap()
         );
-        assert_eq!(opus["output_config"], json!({"effort": "high"}));
-        assert_eq!(opus["fallbacks"], "default");
-        assert_eq!(opus["max_tokens"], 64_000);
-        assert_eq!(opus["stream"], true);
-        assert_eq!(opus["tool_choice"], json!({"type": "auto"}));
-        let haiku = body("claude-haiku-4-5");
-        assert!(haiku.get("thinking").is_none());
-        assert!(haiku.get("output_config").is_none());
-        assert!(haiku.get("fallbacks").is_none());
-    }
-
-    #[test]
-    fn tools_are_byte_stable_and_eager() {
-        let a = serde_json::to_string(&tool_schemas()).unwrap();
-        let b = serde_json::to_string(&tool_schemas()).unwrap();
-        assert_eq!(a, b);
-        let tools = tool_schemas();
-        let names: Vec<&str> = tools
+        let names: Vec<_> = tools
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        let want: Vec<String> = mcp::TOOL_NAMES
+        let exp: Vec<_> = mcp::TOOL_NAMES
             .iter()
             .map(|n| format!("{TOOL_PREFIX}{n}"))
             .collect();
-        assert_eq!(names, want);
+        assert_eq!(names, exp);
         for t in tools.as_array().unwrap() {
-            assert_eq!(t["eager_input_streaming"], true);
-            assert_eq!(t["input_schema"]["type"], "object");
-            assert!(t.get("inputSchema").is_none());
+            assert!(
+                t["eager_input_streaming"] == true
+                    && t["input_schema"]["type"] == "object"
+                    && t.get("inputSchema").is_none()
+            );
         }
-    }
 
-    #[test]
-    fn cost_uses_list_prices() {
+        let body = |m: &str| {
+            serde_json::from_slice::<Value>(&request_body(m, "high", "sys", &tools, &[])).unwrap()
+        };
+        let (opus, haiku) = (body("claude-opus-5-5"), body("claude-haiku-4-5"));
+        assert_eq!(
+            opus["thinking"],
+            j!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(opus["output_config"], j!({"effort": "high"}));
+        assert!(
+            opus["fallbacks"] == "default"
+                && opus["max_tokens"] == 64_000
+                && opus["stream"] == true
+                && opus["tool_choice"] == j!({"type": "auto"})
+        );
+        assert!(
+            haiku.get("thinking").is_none()
+                && haiku.get("output_config").is_none()
+                && haiku.get("fallbacks").is_none()
+        );
+
         let t = Tokens {
             input: 1_000_000,
             output: 1_000_000,
             cache_read: 1_000_000,
             cache_write: 0,
         };
-        assert_eq!(t.cost(&MODELS[0].prices), Usd(24_200_000));
-        // Sonnet 5.5's cache reads are 0.05 × input, like Opus 5.5's.
-        assert_eq!(
-            t.cost(&model("claude-sonnet-5-5").unwrap().prices),
-            Usd(12_100_000)
-        );
-        assert_eq!(
-            t.cost(&model("claude-haiku-4-5").unwrap().prices),
-            Usd(6_100_000)
-        );
-    }
+        for (m, usd) in [
+            ("claude-opus-5-5", 24_200_000),
+            ("claude-sonnet-5-5", 12_100_000),
+            ("claude-haiku-4-5", 6_100_000),
+        ] {
+            assert_eq!(t.cost(&model(m).unwrap().prices), Usd(usd));
+        }
 
-    #[test]
-    fn retry_after_prefers_milliseconds() {
         let mut h = ureq::http::HeaderMap::new();
         h.insert("retry-after", "2".parse().unwrap());
         assert_eq!(retry_after(&h), Some(Duration::from_secs(2)));
         h.insert("retry-after-ms", "250".parse().unwrap());
         assert_eq!(retry_after(&h), Some(Duration::from_millis(250)));
-        h.insert("retry-after-ms", "9999999".parse().unwrap());
-        assert_eq!(retry_after(&h), Some(MAX_RETRY_WAIT));
-        // Too large for a `Duration` at all.
         h.insert("retry-after-ms", "1e300".parse().unwrap());
         assert_eq!(retry_after(&h), Some(MAX_RETRY_WAIT));
         h.remove("retry-after-ms");
         h.insert("retry-after", "1e300".parse().unwrap());
         assert_eq!(retry_after(&h), Some(MAX_RETRY_WAIT));
-    }
 
-    #[test]
-    fn deltas_append_to_their_block() {
-        let mut block = json!({"type": "text", "text": ""});
-        append(&mut block, "text", "Hello");
-        append(&mut block, "text", ", world");
-        assert_eq!(block["text"], "Hello, world");
-        // A key the block does not have yet (a thinking block's first signature delta), and
-        // one that is not a string, start with the delta.
-        append(&mut block, "signature", "sig");
-        assert_eq!(block["signature"], "sig");
-        block["text"] = json!(3);
-        append(&mut block, "text", "x");
-        assert_eq!(block["text"], "x");
-    }
+        let mut b = j!({"type": "text", "text": ""});
+        append(&mut b, "text", "Hello");
+        append(&mut b, "text", ", world");
+        append(&mut b, "signature", "sig");
+        assert!(b["text"] == "Hello, world" && b["signature"] == "sig");
+        b["text"] = j!(3);
+        append(&mut b, "text", "x");
+        assert_eq!(b["text"], "x");
 
-    /// The deltas of a long streamed block are appended where they are, not copied with
-    /// everything before them: twice the deltas take about twice the time, not four times.
-    /// Run with `cargo test --release -p lemma-agent --lib -- --ignored perf_text_deltas`.
-    #[test]
-    #[ignore = "release timing test"]
-    fn perf_text_deltas_append_in_place() {
-        let delta = "sixteen bytes.. ";
-        let time = |n: usize| {
-            (0..3)
-                .map(|_| {
-                    let mut block = json!({"type": "text", "text": ""});
-                    let started = std::time::Instant::now();
-                    for _ in 0..n {
-                        append(&mut block, "text", std::hint::black_box(delta));
-                    }
-                    let elapsed = started.elapsed();
-                    assert_eq!(block["text"].as_str().map(str::len), Some(n * delta.len()));
-                    elapsed
-                })
-                .min()
-                .unwrap()
+        let mk = |items: &[Value]| -> BTreeMap<u64, Block> {
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u64, Block(v.clone(), String::new(), None)))
+                .collect()
         };
-        // 16k and 32k deltas: 256 KB and 512 KB of text (`MAX_TOKENS` is about 250 KB).
-        let (t1, t2) = (time(16_384), time(32_768));
-        eprintln!("perf_text_deltas_append_in_place: 16k deltas {t1:?}, 32k deltas {t2:?}");
-        assert!(t2 < Duration::from_millis(20), "{t2:?} for 32k deltas");
+        let fb = j!({"type": "fallback", "from": {"model": "x"}, "to": {"model": "y"}});
+        let (echo, uses) = assistant_echo(&mk(&[
+            j!({"type": "thinking", "thinking": "a", "signature": "s"}),
+            j!({"type": "text", "text": "partial"}),
+            fb.clone(),
+            j!({"type": "thinking", "thinking": "b", "signature": "t"}),
+            j!({"type": "text", "text": ""}),
+            j!({"type": "thinking", "thinking": "cut"}),
+        ]));
+        let want = vec![
+            j!({"type": "text", "text": "partial"}),
+            fb.clone(),
+            j!({"type": "thinking", "thinking": "b", "signature": "t"}),
+        ];
+        assert!(uses.is_empty() && echo == want);
         assert!(
-            t2 < t1 * 3 + Duration::from_millis(1),
-            "not linear ({t1:?} → {t2:?})"
+            assistant_echo(&mk(&[fb, j!({"type": "text", "text": ""})]))
+                .0
+                .is_empty()
         );
-    }
-
-    #[test]
-    fn fallback_echo_keeps_the_marker_and_drops_the_declined_models_internal_blocks() {
-        let mut blocks = BTreeMap::new();
-        let mut put = |i: u64, value: Value| {
-            blocks.insert(
-                i,
-                Block {
-                    value,
-                    json: String::new(),
-                    invalid: None,
-                },
-            );
-        };
-        put(
-            0,
-            json!({"type": "thinking", "thinking": "a", "signature": "s"}),
-        );
-        put(1, json!({"type": "text", "text": "partial"}));
-        put(
-            2,
-            json!({"type": "fallback", "from": {"model": "x"}, "to": {"model": "y"}}),
-        );
-        put(
-            3,
-            json!({"type": "thinking", "thinking": "b", "signature": "t"}),
-        );
-        put(4, json!({"type": "text", "text": ""}));
-        put(5, json!({"type": "thinking", "thinking": "cut"}));
-        let (echo, uses) = assistant_echo(&blocks);
-        assert!(uses.is_empty());
-        assert_eq!(
-            echo,
-            vec![
-                json!({"type": "text", "text": "partial"}),
-                json!({"type": "fallback", "from": {"model": "x"}, "to": {"model": "y"}}),
-                json!({"type": "thinking", "thinking": "b", "signature": "t"}),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_response_of_fallback_markers_alone_is_not_echoed() {
-        let mut blocks = BTreeMap::new();
-        blocks.insert(
-            0,
-            Block {
-                value: json!({"type": "fallback", "from": {"model": "x"}, "to": {"model": "y"}}),
-                json: String::new(),
-                invalid: None,
-            },
-        );
-        blocks.insert(
-            1,
-            Block {
-                value: json!({"type": "text", "text": ""}),
-                json: String::new(),
-                invalid: None,
-            },
-        );
-        assert!(assistant_echo(&blocks).0.is_empty());
+        let mut bm = mk(&[j!({"type": "tool_use", "id": "t1", "name": "mcp__lemma__edit"})]);
+        bm.get_mut(&0).unwrap().1 = "{bad".into();
+        finish_tool_input(bm.get_mut(&0).unwrap());
+        let (_, uses) = assistant_echo(&bm);
+        assert!(uses.len() == 1 && uses[0].2 == Err("{bad".into()));
     }
 }

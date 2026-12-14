@@ -1,8 +1,4 @@
-//! The set of documents of one project (one per window).
-//!
-//! Documents are keyed by their normalized absolute path ([`normalize`]). A document is *open*
-//! while an editor shows it and *closed* otherwise; closed documents stay in the workspace only
-//! while something needs them (an agent-edit review, WP1.2).
+//! Per-window project document workspace, project walking, turn snapshots, and root detection.
 
 use crate::document::{self, DocRef, Document};
 use crate::saver::{self, DiskState, SaveError};
@@ -12,62 +8,42 @@ use lemma_core::ProjectRoot;
 use lemma_syntax::{ProjectIndex, ScanConfig};
 use sourceview5::prelude::*;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-/// The project's source files at the start of an agent turn (ARCHITECTURE §4.2 item 1), taken
-/// by [`Workspace::turn_snapshot_with`]: the baselines of files that a program other than our tools
-/// (a `sed -i`, a subagent) changes during the turn.
-#[derive(Clone, Debug, Default)]
-pub struct TurnSnapshot {
-    /// The text of every project source file ([`is_source_file`]) that was **not** in the
-    /// workspace (documents in the workspace carry their own text), while the total stays under
-    /// the cap. Keys are normalized absolute paths.
-    pub files: HashMap<PathBuf, String>,
-    /// Every project source file that existed, whether or not its text is in `files`.
-    pub existed: HashSet<PathBuf>,
-    /// True when the walk saw the whole project (no cap cut it short), so a source file missing
-    /// from `existed` did not exist when the turn started.
-    pub complete: bool,
-}
-
-/// The default turn snapshot cap (`agent.snapshot_cap_mib`'s default).
 pub const DEFAULT_SNAPSHOT_CAP: usize = 4 << 20;
+const SNAPSHOT_MAX_FILES: usize = 20_000;
+const SNAPSHOT_MAX_DIRS: usize = 2_000;
+const MAX_ROOT_DEPTH: usize = 6;
+const MAGIC_PREFIX_BYTES: u64 = 4096;
 
-/// File extensions of the project's sources: the files a turn snapshot keeps and the file
-/// monitor reviews when they change during a turn. Build products (`.aux`, `.log`, `.pdf`, …)
-/// are not among them.
 pub const SOURCE_EXTENSIONS: &[&str] = &[
     "tex", "ltx", "latex", "sty", "cls", "bib", "bbx", "cbx", "dtx", "ins", "def", "cfg", "clo",
     "bst", "txt", "md",
 ];
 
-/// True when `path` has one of the [`SOURCE_EXTENSIONS`].
-pub fn is_source_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| SOURCE_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(e)))
+#[derive(Clone, Debug, Default)]
+pub struct TurnSnapshot {
+    pub files: HashMap<PathBuf, String>,
+    pub existed: HashSet<PathBuf>,
+    pub complete: bool,
 }
 
-/// What [`walk_project`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectWalk {
-    /// Regular files, breadth first, each directory's entries in name order.
     pub files: Vec<PathBuf>,
-    /// The directories visited, the root first (breadth first).
     pub dirs: Vec<PathBuf>,
-    /// True when a cap stopped the walk before it saw everything.
     pub truncated: bool,
 }
 
-/// Lists the files and directories under `root`, breadth first. **Blocking**: run it on the
-/// jobs thread. Hidden files and directories (`.git`, `.build`, editor temporaries), symbolic
-/// links (they could leave the project) and the directories in `skip` (absolute paths, e.g. the
-/// build output directory) are left out. Stops after `max_files` files or `max_dirs`
-/// directories, setting `truncated`.
+pub fn is_source_file(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    ext.is_some_and(|e| SOURCE_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(e)))
+}
+
 pub fn walk_project(
     root: &Path,
     skip: &[PathBuf],
@@ -77,126 +53,104 @@ pub fn walk_project(
     walk(root, skip, Some(max_files), max_dirs)
 }
 
-/// [`walk_project`] for the directories only (`files` stays empty): what the file monitor
-/// watches.
 pub fn walk_project_dirs(root: &Path, skip: &[PathBuf], max_dirs: usize) -> ProjectWalk {
     walk(root, skip, None, max_dirs)
 }
 
 fn walk(root: &Path, skip: &[PathBuf], max_files: Option<usize>, max_dirs: usize) -> ProjectWalk {
-    let mut walk = ProjectWalk::default();
-    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
-        if walk.dirs.len() >= max_dirs {
-            walk.truncated = true;
+    let mut out = ProjectWalk::default();
+    let mut q = VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = q.pop_front() {
+        if out.dirs.len() >= max_dirs {
+            out.truncated = true;
             break;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        walk.dirs.push(dir);
-        let mut entries: Vec<_> = entries.flatten().collect();
+        out.dirs.push(dir);
+        let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            // `file_type` does not follow symbolic links.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() {
-                if !skip.iter().any(|s| s == &path) {
-                    queue.push_back(path);
-                }
+            if kind.is_dir() && !skip.contains(&path) {
+                q.push_back(path);
             } else if kind.is_file()
-                && let Some(max_files) = max_files
+                && let Some(cap) = max_files
             {
-                if walk.files.len() >= max_files {
-                    walk.truncated = true;
-                    return walk;
+                if out.files.len() >= cap {
+                    out.truncated = true;
+                    return out;
                 }
-                walk.files.push(path);
+                out.files.push(path);
             }
         }
     }
-    if !queue.is_empty() {
-        walk.truncated = true;
-    }
-    walk
+    out.truncated |= !q.is_empty();
+    out
 }
 
-/// Reads the snapshot of a turn (blocking; see [`Workspace::turn_snapshot_with`]).
 fn take_snapshot(
     root: &Path,
-    in_workspace: &HashSet<PathBuf>,
+    in_ws: &HashSet<PathBuf>,
     cap: usize,
     skip: &[PathBuf],
 ) -> TurnSnapshot {
-    let walk = walk_project(root, skip, SNAPSHOT_MAX_FILES, SNAPSHOT_MAX_DIRS);
-    let mut sources: Vec<(PathBuf, u64)> = walk
+    let w = walk_project(root, skip, SNAPSHOT_MAX_FILES, SNAPSHOT_MAX_DIRS);
+    let mut srcs: Vec<_> = w
         .files
         .into_iter()
         .filter(|p| is_source_file(p))
         .map(|p| {
-            let size = std::fs::metadata(&p).map_or(u64::MAX, |m| m.len());
-            (normalize(&p), size)
+            (
+                normalize(&p),
+                std::fs::metadata(&p).map_or(u64::MAX, |m| m.len()),
+            )
         })
         .collect();
-    let existed: HashSet<PathBuf> = sources.iter().map(|(p, _)| p.clone()).collect();
-    // TeX sources first, then the rest; small files first within each group, so the cap keeps
-    // as many files as possible.
+    let existed: HashSet<_> = srcs.iter().map(|(p, _)| p.clone()).collect();
     let rank = |p: &Path| match p.extension().and_then(|e| e.to_str()) {
         Some("tex" | "ltx" | "latex") => 0,
         Some("bib" | "sty" | "cls") => 1,
         _ => 2,
     };
-    sources.sort_by(|(a, sa), (b, sb)| (rank(a), sa, a).cmp(&(rank(b), sb, b)));
-    let mut files = HashMap::new();
-    let mut used = 0usize;
-    for (path, size) in sources {
-        if in_workspace.contains(&path) {
-            continue;
-        }
-        let Ok(size) = usize::try_from(size) else {
+    srcs.sort_by(|(a, sa), (b, sb)| (rank(a), sa, a).cmp(&(rank(b), sb, b)));
+    let (mut files, mut used) = (HashMap::new(), 0usize);
+    for (p, sz) in srcs {
+        let Ok(sz) = usize::try_from(sz) else {
             continue;
         };
-        if used.saturating_add(size) > cap {
+        if in_ws.contains(&p) || used.saturating_add(sz) > cap {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if let Ok(decoded) = saver::decode(&bytes, None) {
-            used += bytes.len();
-            files.insert(path, decoded.text);
+        if let Ok(b) = std::fs::read(&p)
+            && let Ok(dec) = saver::decode(&b, None)
+        {
+            used += b.len();
+            files.insert(p, dec.text);
         }
     }
     TurnSnapshot {
         files,
         existed,
-        complete: !walk.truncated,
+        complete: !w.truncated,
     }
 }
 
-/// Caps of the turn snapshot's walk: a project root that is a large directory (the home
-/// directory, when a loose file was opened) must not make the turn start slowly.
-const SNAPSHOT_MAX_FILES: usize = 20_000;
-const SNAPSHOT_MAX_DIRS: usize = 2_000;
-
-/// All documents of a project, plus the project-wide structure index.
 pub struct Workspace {
     root: RefCell<ProjectRoot>,
     docs: RefCell<HashMap<PathBuf, DocRef>>,
-    /// Structure of every project file (filled by the structure pass, M2).
     pub index: RefCell<ProjectIndex>,
-    /// The scanner rules of the documents' line states.
     scan_config: RefCell<Arc<ScanConfig>>,
 }
 
 impl Workspace {
-    /// An empty workspace rooted at `root`.
     pub fn new(root: ProjectRoot) -> Rc<Self> {
         Rc::new(Self {
             root: RefCell::new(root),
@@ -206,49 +160,21 @@ impl Workspace {
         })
     }
 
-    /// The scanner rules new documents get (VimTeX's rules plus `editor.math_envs`).
     pub fn scan_config(&self) -> Arc<ScanConfig> {
         self.scan_config.borrow().clone()
     }
-
-    /// Uses `config` for every document's scanner states, now and for documents added later
-    /// (open documents rebuild theirs when the rules changed).
-    pub fn set_scan_config(&self, config: Arc<ScanConfig>) {
-        self.scan_config.replace(config.clone());
-        for doc in self.documents() {
-            doc.set_scan_config(config.clone());
-        }
-    }
-
-    /// The project root; agent paths are resolved against it.
     pub fn root(&self) -> Ref<'_, ProjectRoot> {
         self.root.borrow()
     }
-
-    /// Moves the project root (e.g. to the directory of the first document opened).
     pub fn set_root(&self, root: ProjectRoot) {
         self.root.replace(root);
     }
-
-    /// The document for `path`, if the workspace has it.
-    pub fn get(&self, path: &Path) -> Option<DocRef> {
-        if let Some(doc) = self.docs.borrow().get(path) {
-            return Some(doc.clone());
-        }
-        self.docs.borrow().get(&normalize(path)).cloned()
-    }
-
-    /// Every document, open or closed, in no particular order.
     pub fn documents(&self) -> Vec<DocRef> {
         self.docs.borrow().values().cloned().collect()
     }
-
-    /// True when the workspace has no documents.
     pub fn is_empty(&self) -> bool {
         self.docs.borrow().is_empty()
     }
-
-    /// Documents with unsaved changes.
     pub fn dirty_documents(&self) -> Vec<DocRef> {
         self.docs
             .borrow()
@@ -258,112 +184,114 @@ impl Workspace {
             .collect()
     }
 
-    /// Returns `path` as an open document (with a buffer), reading it if needed. A closed
-    /// document gets a buffer with its current text. A file that does not exist yet becomes an
-    /// empty document that the first save creates.
-    ///
-    /// GtkSourceView's `FileLoader` decodes the file (UTF-8, else ISO-8859-15, …; the document is
-    /// saved in the same encoding). The buffer keeps its bytes exactly, line terminators and a
-    /// byte-order mark included. Binary files (with U+0000) are refused.
-    ///
-    /// A closed document whose file another program changed since it was read or written (a
-    /// `git checkout` after its review was decided) is read again, as long as it holds nothing
-    /// that is not on disk (no pending hunks, no unsaved changes); otherwise its text is shown
-    /// and saving it asks before overwriting the other program's change.
+    pub fn set_scan_config(&self, config: Arc<ScanConfig>) {
+        self.scan_config.replace(config.clone());
+        for doc in self.documents() {
+            doc.set_scan_config(config.clone());
+        }
+    }
+
+    pub fn get(&self, path: &Path) -> Option<DocRef> {
+        let docs = self.docs.borrow();
+        docs.get(path)
+            .or_else(|| docs.get(&normalize(path)))
+            .cloned()
+    }
+
+    /// Opens `path` into a buffer, fast-pathing valid UTF-8 files without NUL bytes via
+    /// `buffer.set_text` and reusing the slice for `LineIndex` + `LineStates`.
     pub fn open(
         self: &Rc<Self>,
         path: &Path,
     ) -> impl Future<Output = Result<DocRef, String>> + use<> {
-        let path = normalize(path);
-        let this = self.clone();
+        let (path, this) = (normalize(path), self.clone());
         async move {
-            if let Some(doc) = this.get(&path)
-                && !doc.is_open()
+            if let Some(d) = this.get(&path)
+                && !d.is_open()
             {
-                this.drop_if_stale(&doc).await;
+                this.drop_if_stale(&d).await;
             }
-            if let Some(doc) = this.get(&path) {
-                this.ensure_open(&doc)?;
-                return Ok(doc);
+            if let Some(d) = this.get(&path) {
+                this.ensure_open(&d)?;
+                return Ok(d);
             }
-            let cannot_open = |e: &str| format!("cannot open {}: {e}", path.display());
-            let location = gio::File::for_path(&path);
+            let err = |e: &str| format!("cannot open {}: {e}", path.display());
             let read = match load_file(&path).await {
-                Ok(read) => Some(read),
+                Ok(r) => Some(r),
                 Err(e) if e.matches(gio::IOErrorEnum::NotFound) => {
                     tracing::info!("{} does not exist yet; opening it empty", path.display());
                     None
                 }
-                Err(e) => return Err(cannot_open(e.message())),
+                Err(e) => return Err(err(e.message())),
             };
-            let buffer = document::new_buffer(&path);
-            let file = sourceview5::File::new();
-            file.set_location(Some(&location));
-            let disk = match read {
+            let buf = document::new_buffer(&path);
+            let (charset, disk, fast_bytes) = match read {
                 Some((bytes, etag)) => {
-                    let bytes = glib::Bytes::from_owned(bytes);
-                    load(&buffer, &file, &bytes)
-                        .await
-                        .map_err(|e| cannot_open(&e))?;
-                    DiskState::of(&bytes, etag)
+                    let disk = DiskState::of(&bytes, etag);
+                    if let Ok(t) = std::str::from_utf8(&bytes)
+                        && !t.contains('\0')
+                    {
+                        buf.begin_irreversible_action();
+                        buf.set_text(t);
+                        buf.end_irreversible_action();
+                        buf.set_modified(false);
+                        (None, disk, Some(bytes))
+                    } else {
+                        let f = sourceview5::File::new();
+                        f.set_location(Some(&gio::File::for_path(&path)));
+                        let gb = glib::Bytes::from_owned(bytes);
+                        load(&buf, &f, &gb).await.map_err(|e| err(&e))?;
+                        let cs = f.encoding().charset().to_string();
+                        (
+                            (!cs.eq_ignore_ascii_case("UTF-8")).then_some(cs),
+                            disk,
+                            None,
+                        )
+                    }
                 }
-                None => DiskState::Absent,
+                None => (None, DiskState::Absent, None),
             };
-            // Another caller may have opened the same file while this one was reading.
-            if let Some(doc) = this.get(&path) {
-                this.ensure_open(&doc)?;
-                return Ok(doc);
+            if let Some(d) = this.get(&path) {
+                this.ensure_open(&d)?;
+                return Ok(d);
             }
-            buffer.place_cursor(&buffer.start_iter());
-            let charset = match &disk {
-                DiskState::Present { .. } => Some(file.encoding().charset().to_string())
-                    .filter(|c| !c.eq_ignore_ascii_case("UTF-8")),
+            buf.place_cursor(&buf.start_iter());
+            let init = match (&disk, &fast_bytes) {
+                (DiskState::Absent, _) => Some(""),
+                (_, Some(b)) => std::str::from_utf8(b).ok(),
                 _ => None,
             };
-            let doc = Document::new_open_with_scan(path.clone(), buffer, this.scan_config());
+            let scan = this.scan_config();
+            let doc = Document::new_open_with_scan_text(path.clone(), buf, scan, init);
             doc.saver.set_loaded(charset, disk);
             this.docs.borrow_mut().insert(path, doc.clone());
             Ok(doc)
         }
     }
 
-    /// Drops the closed document `doc` from the workspace when its text is stale: the file on
-    /// disk differs from what the document last read or wrote, and the document holds nothing
-    /// else (no pending hunks, no unsaved changes), so the file can simply be read again. A
-    /// review with nothing left to decide goes with it.
     async fn drop_if_stale(&self, doc: &DocRef) {
         let disk = match load_file(doc.path()).await {
-            Ok((bytes, _etag)) => Some(bytes),
+            Ok((b, _)) => Some(b),
             Err(e) if e.matches(gio::IOErrorEnum::NotFound) => None,
-            // Unreadable now: keep what we have.
             Err(_) => return,
         };
-        // The document may have been opened, changed or dropped meanwhile.
-        if doc.is_open() || !self.get(doc.path()).is_some_and(|d| Rc::ptr_eq(&d, doc)) {
-            return;
-        }
+        let still_here = self.get(doc.path()).is_some_and(|d| Rc::ptr_eq(&d, doc));
         let pending = doc.review.borrow().as_ref().is_some_and(|r| !r.is_clean());
-        if pending || doc.is_dirty() {
+        if doc.is_open() || !still_here || doc.is_dirty() || pending {
             return;
         }
-        // The document has no unsaved changes, so comparing the texts is exact. (Its own-write
-        // hashes are not asked: the file may hold an earlier own write put back by another
-        // program, which this document no longer holds.)
-        let fresh = match &disk {
-            Some(bytes) => saver::decode(bytes, doc.charset().as_deref())
-                .is_ok_and(|d| doc.with_text(|text| text == d.text)),
-            // Deleted: an empty new document stands in for it, as for any missing file.
-            None => false,
-        };
-        if fresh {
-            return;
+        let fresh = disk.as_ref().is_some_and(|b| {
+            let cs = doc.charset();
+            saver::decode(b, cs.as_deref()).is_ok_and(|d| doc.with_text(|t| t == d.text))
+        });
+        if !fresh {
+            tracing::info!(
+                "{} changed on disk; dropping stale closed doc",
+                doc.path().display()
+            );
+            crate::review_ui::drop_review(doc);
+            self.docs.borrow_mut().remove(doc.path());
         }
-        tracing::info!(
-            "{} changed on disk; reading it again instead of its stale closed document",
-            doc.path().display()
-        );
-        crate::review_ui::drop_review(doc);
-        self.docs.borrow_mut().remove(doc.path());
     }
 
     fn ensure_open(&self, doc: &DocRef) -> Result<(), String> {
@@ -380,51 +308,33 @@ impl Workspace {
         }
     }
 
-    /// Returns the document for `path`, open or closed; a file the workspace does not have yet is
-    /// read with GIO (decoded as [`Workspace::open`] does) and added as a closed document (no
-    /// buffer is created).
     pub fn get_or_load(
         self: &Rc<Self>,
         path: &Path,
     ) -> impl Future<Output = Result<DocRef, String>> + use<> {
-        let path = normalize(path);
-        let this = self.clone();
+        let (path, this) = (normalize(path), self.clone());
         async move {
-            if let Some(doc) = this.get(&path) {
-                return Ok(doc);
+            if let Some(d) = this.get(&path) {
+                return Ok(d);
             }
-            let (decoded, disk) = read(&path)
-                .await
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            if let Some(doc) = this.get(&path) {
-                return Ok(doc);
+            let err = |e: &str| format!("cannot read {}: {e}", path.display());
+            let (b, etag) = load_file(&path).await.map_err(|e| err(e.message()))?;
+            let dec = saver::decode(&b, None).map_err(|e| err(&e))?;
+            if let Some(d) = this.get(&path) {
+                return Ok(d);
             }
-            let doc = Document::new_closed(path.clone(), decoded.text);
+            let doc = Document::new_closed(path.clone(), dec.text);
             doc.set_scan_config(this.scan_config());
-            doc.saver.set_loaded(decoded.charset, disk);
+            doc.saver.set_loaded(dec.charset, DiskState::of(&b, etag));
             this.docs.borrow_mut().insert(path, doc.clone());
             Ok(doc)
         }
     }
 
-    /// Adds an empty closed document for `path`, a file that does not exist yet (the agent's
-    /// `write` of a new file), or returns the document the workspace already has. Nothing is
-    /// written; the first save creates the file (and is refused if another program created it
-    /// meanwhile).
     pub fn create_closed(&self, path: &Path) -> DocRef {
-        let path = normalize(path);
-        if let Some(doc) = self.get(&path) {
-            return doc;
-        }
-        let doc = Document::new_closed(path.clone(), String::new());
-        doc.set_scan_config(self.scan_config());
-        doc.saver.set_loaded(None, DiskState::Absent);
-        self.docs.borrow_mut().insert(path, doc.clone());
-        doc
+        self.insert_closed_with(path, String::new(), Some(DiskState::Absent))
     }
 
-    /// Called when the editor showing `doc` closes: a document under review stays as a closed
-    /// document (with the buffer's text); any other document leaves the workspace.
     pub fn release(&self, doc: &DocRef) {
         if doc.review.borrow().is_some() {
             doc.close_buffer();
@@ -433,93 +343,77 @@ impl Workspace {
         }
     }
 
-    /// Saves every dirty document, concurrently. Returns the failures, if any.
     pub fn save_all_dirty(
         &self,
     ) -> impl Future<Output = Result<(), Vec<(PathBuf, SaveError)>>> + use<> {
-        let saves: Vec<_> = self
-            .dirty_documents()
+        let dirty = self.dirty_documents();
+        let saves: Vec<_> = dirty
             .into_iter()
-            .map(|doc| (doc.path().to_path_buf(), doc.save()))
+            .map(|d| (d.path().to_path_buf(), d.save()))
             .collect();
         async move {
-            let mut failures = Vec::new();
-            for (path, save) in saves {
-                if let Err(e) = save.await {
-                    failures.push((path, e));
+            let mut fails = Vec::new();
+            for (p, s) in saves {
+                if let Err(e) = s.await {
+                    fails.push((p, e));
                 }
             }
-            if failures.is_empty() {
-                Ok(())
-            } else {
-                Err(failures)
-            }
+            if fails.is_empty() { Ok(()) } else { Err(fails) }
         }
     }
 
-    /// Snapshots, on the jobs thread, the text of every project source file that is not in the
-    /// workspace, until the texts reach `cap_bytes` (TeX sources first, smaller files first), and
-    /// records which source files exist. `skip` lists directories to leave out (the build output
-    /// directory); hidden directories (`.git`, `.build`) are always left out.
     pub fn turn_snapshot_with(
         &self,
         cap_bytes: usize,
         skip: Vec<PathBuf>,
     ) -> impl Future<Output = TurnSnapshot> + use<> {
         let root = self.root().path().to_path_buf();
-        let in_workspace: HashSet<PathBuf> = self.docs.borrow().keys().cloned().collect();
+        let in_ws: HashSet<_> = self.docs.borrow().keys().cloned().collect();
         async move {
-            gio::spawn_blocking(move || take_snapshot(&root, &in_workspace, cap_bytes, &skip))
+            gio::spawn_blocking(move || take_snapshot(&root, &in_ws, cap_bytes, &skip))
                 .await
                 .unwrap_or_default()
         }
     }
 
-    /// Adds a closed document holding `text` for `path` (normalized), or returns the document
-    /// the workspace already has. The caller records what the file holds on disk
-    /// (`doc.saver.set_loaded`); until then saves do not check the file. Used by the file monitor
-    /// to review a file that another program changed during an agent turn against its text from
-    /// the turn snapshot, and by Save As and `:w path` (`file_commands`) to write a new file as
-    /// Lemma's own.
     pub(crate) fn insert_closed(&self, path: &Path, text: String) -> DocRef {
+        self.insert_closed_with(path, text, None)
+    }
+
+    fn insert_closed_with(&self, path: &Path, text: String, disk: Option<DiskState>) -> DocRef {
         let path = normalize(path);
-        if let Some(doc) = self.get(&path) {
-            return doc;
+        if let Some(d) = self.get(&path) {
+            return d;
         }
         let doc = Document::new_closed(path.clone(), text);
         doc.set_scan_config(self.scan_config());
+        if let Some(disk) = disk {
+            doc.saver.set_loaded(None, disk);
+        }
         self.docs.borrow_mut().insert(path, doc.clone());
         doc
     }
 }
 
-/// Decodes `bytes` into `buffer` with GtkSourceView's `FileLoader`, which also records the
-/// encoding and newline type in `file`.
-///
-/// The loader may take a Latin-1 file whose last bytes are not ASCII for broken UTF-8 (an
-/// incomplete character at the end), and then fails with a conversion fallback; such a file is
-/// loaded again with ISO-8859-15 as the only candidate. Files with U+0000 fail either way.
 async fn load(
-    buffer: &sourceview5::Buffer,
+    buf: &sourceview5::Buffer,
     file: &sourceview5::File,
     bytes: &glib::Bytes,
 ) -> Result<(), String> {
-    let mut fallback = None;
+    let mut fb = None;
     loop {
         let stream = gio::MemoryInputStream::from_bytes(bytes);
-        let loader = sourceview5::FileLoader::from_stream(buffer, file, &stream);
-        if let Some(encoding) = &fallback {
-            set_candidate_encodings(&loader, &[encoding]);
+        let loader = sourceview5::FileLoader::from_stream(buf, file, &stream);
+        if let Some(enc) = &fb {
+            set_candidate_encoding(&loader, enc);
         }
-        let (loaded, _progress) = loader.load_future(glib::Priority::DEFAULT);
-        match loaded.await {
+        match loader.load_future(glib::Priority::DEFAULT).0.await {
             Ok(()) => return Ok(()),
             Err(e)
-                if fallback.is_none()
-                    && e.matches(sourceview5::FileLoaderError::ConversionFallback) =>
+                if fb.is_none() && e.matches(sourceview5::FileLoaderError::ConversionFallback) =>
             {
-                fallback = sourceview5::Encoding::from_charset(saver::FALLBACK_CHARSET);
-                if fallback.is_none() {
+                fb = sourceview5::Encoding::from_charset(saver::FALLBACK_CHARSET);
+                if fb.is_none() {
                     return Err(e.message().to_owned());
                 }
             }
@@ -528,17 +422,12 @@ async fn load(
     }
 }
 
-/// `gtk_source_file_loader_set_candidate_encodings`, which the bindings do not wrap.
-fn set_candidate_encodings(loader: &sourceview5::FileLoader, encodings: &[&sourceview5::Encoding]) {
+fn set_candidate_encoding(loader: &sourceview5::FileLoader, enc: &sourceview5::Encoding) {
     use glib::translate::ToGlibPtr;
-    // SAFETY: the list holds borrowed encoding pointers that outlive the call; the loader copies
-    // the list (`transfer none`), and only the list cells are freed afterwards.
+    // SAFETY: borrowed pointer outlives call; loader copies list (`transfer none`).
     unsafe {
-        let mut list: *mut glib::ffi::GSList = std::ptr::null_mut();
-        for encoding in encodings.iter().rev() {
-            let ptr: *const sourceview5::ffi::GtkSourceEncoding = encoding.to_glib_none().0;
-            list = glib::ffi::g_slist_prepend(list, ptr as glib::ffi::gpointer);
-        }
+        let raw: *const sourceview5::ffi::GtkSourceEncoding = enc.to_glib_none().0;
+        let list = glib::ffi::g_slist_prepend(std::ptr::null_mut(), raw as glib::ffi::gpointer);
         sourceview5::ffi::gtk_source_file_loader_set_candidate_encodings(
             loader.to_glib_none().0,
             list,
@@ -547,57 +436,29 @@ fn set_candidate_encodings(loader: &sourceview5::FileLoader, encodings: &[&sourc
     }
 }
 
-/// Reads and decodes the file at `path` (see [`saver::decode`]) and records its state on disk.
-async fn read(path: &Path) -> Result<(saver::Decoded, DiskState), String> {
-    let (bytes, etag) = load_file(path).await.map_err(|e| e.message().to_owned())?;
-    let decoded = saver::decode(&bytes, None)?;
-    Ok((decoded, DiskState::of(&bytes, etag)))
-}
-
-/// The bytes of the file at `path` and its entity tag, as GIO's `load_contents` gives them.
-/// A named pipe, a socket or a device is refused without reading it
-/// (`IOErrorEnum::NotRegularFile`): that would wait for another program to write (or, for
-/// `/dev/zero`, never end). Every read of a document's file comes here, also while the
-/// document is held: its file may have been replaced by a pipe since it was read.
 pub(crate) async fn load_file(
     path: &Path,
 ) -> Result<(glib::Slice<u8>, Option<glib::GString>), glib::Error> {
-    let file = gio::File::for_path(path);
-    let info = file
-        .query_info_future(
-            gio::FILE_ATTRIBUTE_STANDARD_TYPE,
-            gio::FileQueryInfoFlags::NONE,
-            glib::Priority::DEFAULT,
-        )
+    let f = gio::File::for_path(path);
+    let attr = gio::FILE_ATTRIBUTE_STANDARD_TYPE;
+    let info = f
+        .query_info_future(attr, gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
         .await;
-    if info.is_ok_and(|info| info.file_type() == gio::FileType::Special) {
-        return Err(glib::Error::new(
-            gio::IOErrorEnum::NotRegularFile,
-            "it is not a regular file (a named pipe, a socket or a device)",
-        ));
+    if info.is_ok_and(|i| i.file_type() == gio::FileType::Special) {
+        let msg = "it is not a regular file (a named pipe, a socket or a device)";
+        return Err(glib::Error::new(gio::IOErrorEnum::NotRegularFile, msg));
     }
-    file.load_contents_future().await
+    f.load_contents_future().await
 }
 
 thread_local! {
     static NORMALIZED: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How many paths [`normalize`] resolved on the calling thread (each costs one or two
-/// `canonicalize` calls). Tests count the main thread's: it should not touch the file system
-/// for paths it only looks up.
 pub fn normalizations() -> u64 {
     NORMALIZED.with(Cell::get)
 }
 
-/// How many parent directories [`detect_project_root`] walks up looking for `.git` or
-/// `latexmkrc`.
-const MAX_ROOT_DEPTH: usize = 6;
-/// Bytes read from the start of a file to check for `% !TEX root`.
-const MAGIC_PREFIX_BYTES: u64 = 4096;
-
-/// Asynchronous counterpart of [`detect_project_root`], running the filesystem walk on GIO's
-/// blocking thread pool.
 pub async fn detect_project_root_async(path: PathBuf) -> Option<PathBuf> {
     gio::spawn_blocking(move || detect_project_root(&path))
         .await
@@ -605,179 +466,102 @@ pub async fn detect_project_root_async(path: PathBuf) -> Option<PathBuf> {
         .flatten()
 }
 
-/// Cached normalized `(HOME, temp_dir)` boundaries for [`detect_project_root`].
 fn root_boundaries() -> &'static (Option<PathBuf>, PathBuf) {
-    static BOUNDARIES: OnceLock<(Option<PathBuf>, PathBuf)> = OnceLock::new();
-    BOUNDARIES.get_or_init(|| {
+    static B: OnceLock<(Option<PathBuf>, PathBuf)> = OnceLock::new();
+    B.get_or_init(|| {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .map(|p| normalize(&p));
-        let tmp = normalize(&std::env::temp_dir());
-        (home, tmp)
+            .map(|p| normalize(&PathBuf::from(p)));
+        (home, normalize(&std::env::temp_dir()))
     })
 }
 
-/// Finds the project root for `file` (a normalized absolute file path):
-///
-/// 1. If `file` has a `% !TEX root = ...` magic comment pointing to an existing file, that root
-///    file's directory;
-/// 2. The nearest `latexmkrc` or `.latexmkrc` in `file`'s own folder or an ancestor directory (up
-///    to [`MAX_ROOT_DEPTH`] levels above `file`, never `/`, the user's home directory, or the
-///    system temp directory);
-/// 3. Unless `file`'s own folder has `.git`, a parent folder (1–2 levels up, stopping at the same
-///    boundaries) containing a `.tex` file with `\documentclass` that includes `file` (e.g.
-///    `thesis/main.tex` including `chapters/intro.tex` wins over an unrelated outer `.git` repo);
-/// 4. If `file`'s own folder has `.git` or a `.tex` file with `\documentclass`, that folder;
-/// 5. Otherwise, the nearest ancestor directory (up to [`MAX_ROOT_DEPTH`] levels above `file`)
-///    containing `.git`;
-/// 6. Otherwise, `file`'s own parent directory (unless that is `/`).
-///
-/// Keeping one consistent project root whether you open `main.tex` or `chapters/intro.tex`
-/// ensures diff history, pending reviews, sessions and the agent all share the same project,
-/// while a standalone LaTeX project nested inside an unrelated git repository stays rooted at its
-/// own folder.
+fn find_anc(
+    dir: &Path,
+    max: usize,
+    stop: &impl Fn(&Path) -> bool,
+    ok: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .take(max)
+        .take_while(|a| !stop(a))
+        .find(|a| ok(a))
+        .map(Path::to_path_buf)
+}
+
+fn any_tex_root(dir: &Path, cap: u64, ok: impl Fn(&str) -> bool) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        p.extension().is_some_and(|x| x == "tex")
+            && p.is_file()
+            && crate::fsutil::read_regular_prefix(&p, cap)
+                .is_some_and(|t| t.contains("\\documentclass") && ok(&t))
+    })
+}
+
 pub fn detect_project_root(file: &Path) -> Option<PathBuf> {
     let dir = file.parent()?;
-    // `/` is never a project root.
     dir.parent()?;
-
-    // 1. `% !TEX root` magic comment.
-    if let Some(prefix) = crate::fsutil::read_regular_prefix(file, MAGIC_PREFIX_BYTES)
-        && let Some(magic_root) = lemma_syntax::parse_magic(&prefix).root
+    if let Some(pre) = crate::fsutil::read_regular_prefix(file, MAGIC_PREFIX_BYTES)
+        && let Some(mr) = lemma_syntax::parse_magic(&pre).root
     {
-        let target = normalize(&dir.join(magic_root));
-        if target.is_file()
-            && let Some(parent) = target.parent()
-            && parent.parent().is_some()
+        let tgt = normalize(&dir.join(mr));
+        if tgt.is_file()
+            && let Some(p) = tgt.parent().filter(|p| p.parent().is_some())
         {
-            return Some(parent.to_path_buf());
+            return Some(p.to_path_buf());
         }
     }
-
     let (home, tmp) = root_boundaries();
-    let stop_at = |candidate: &Path| -> bool {
-        candidate.parent().is_none()
-            || home.as_deref() == Some(candidate)
-            || candidate == tmp.as_path()
-            || candidate
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("tmp") || n.eq_ignore_ascii_case("temp"))
+    let stop = |c: &Path| {
+        let tmp_name =
+            |n: &std::ffi::OsStr| n.eq_ignore_ascii_case("tmp") || n.eq_ignore_ascii_case("temp");
+        c.parent().is_none()
+            || home.as_deref() == Some(c)
+            || c == tmp
+            || c.file_name().is_some_and(tmp_name)
     };
-
-    // 2. Nearest `latexmkrc` / `.latexmkrc` in `dir` or an ancestor.
-    if has_latexmkrc(dir) {
+    let mkrc = |d: &Path| d.join("latexmkrc").is_file() || d.join(".latexmkrc").is_file();
+    if mkrc(dir) {
         return Some(dir.to_path_buf());
     }
-    for (depth, ancestor) in dir.ancestors().enumerate().skip(1) {
-        if depth > MAX_ROOT_DEPTH || stop_at(ancestor) {
-            break;
-        }
-        if has_latexmkrc(ancestor) {
-            return Some(ancestor.to_path_buf());
-        }
+    if let Some(a) = find_anc(dir, MAX_ROOT_DEPTH, &stop, mkrc) {
+        return Some(a);
     }
-
-    // 3. Parent directory (1–2 levels up) with a `\documentclass` root `.tex` file that includes
-    // `file` (wins over an unrelated outer `.git` repository).
-    let dir_has_git = dir.join(".git").exists();
-    if !dir_has_git {
-        let mut cur = dir;
-        for _ in 0..2 {
-            let Some(parent) = cur.parent() else {
-                break;
-            };
-            if stop_at(parent) {
-                break;
-            }
-            if parent_includes_file(parent, file) {
-                return Some(parent.to_path_buf());
-            }
-            cur = parent;
-        }
+    let has_git = dir.join(".git").exists();
+    if !has_git
+        && let Some(a) = find_anc(dir, 2, &stop, |p| {
+            file.strip_prefix(p).is_ok_and(|rel| {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                let no_ext = s.strip_suffix(".tex").unwrap_or(&s);
+                any_tex_root(p, 128 * 1024, |t| t.contains(&s) || t.contains(no_ext))
+            })
+        })
+    {
+        return Some(a);
     }
-
-    // 4. `dir` itself when it is a git repo or a self-contained LaTeX project (`\documentclass`).
-    if dir_has_git || dir_has_documentclass(dir) {
+    if has_git || any_tex_root(dir, 8192, |_| true) {
         return Some(dir.to_path_buf());
     }
-
-    // 5. Ancestor `.git` directory.
-    for (depth, ancestor) in dir.ancestors().enumerate().skip(1) {
-        if depth > MAX_ROOT_DEPTH || stop_at(ancestor) {
-            break;
-        }
-        if ancestor.join(".git").exists() {
-            return Some(ancestor.to_path_buf());
-        }
-    }
-
-    // 6. Fallback: `file`'s own folder.
-    Some(dir.to_path_buf())
+    find_anc(dir, MAX_ROOT_DEPTH, &stop, |d| d.join(".git").exists())
+        .or_else(|| Some(dir.to_path_buf()))
 }
 
-fn has_latexmkrc(dir: &Path) -> bool {
-    dir.join("latexmkrc").is_file() || dir.join(".latexmkrc").is_file()
-}
-
-fn dir_has_documentclass(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "tex")
-            && path.is_file()
-            && crate::fsutil::read_regular_prefix(&path, 8192)
-                .is_some_and(|t| t.contains("\\documentclass"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn parent_includes_file(parent: &Path, file: &Path) -> bool {
-    let Ok(rel) = file.strip_prefix(parent) else {
-        return false;
-    };
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let rel_no_ext = rel_str.strip_suffix(".tex").unwrap_or(&rel_str);
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.extension().is_some_and(|e| e == "tex") || !path.is_file() {
-            continue;
-        }
-        let Some(text) = crate::fsutil::read_regular_prefix(&path, 128 * 1024) else {
-            continue;
-        };
-        if !text.contains("\\documentclass") {
-            continue;
-        }
-        if text.contains(&rel_str) || text.contains(rel_no_ext) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The workspace key for `path`: absolute, with symlinks and `..` resolved. A file that does not
-/// exist yet is resolved through its parent directory; relative paths are taken against the
-/// current directory.
 pub fn normalize(path: &Path) -> PathBuf {
     NORMALIZED.with(|n| n.set(n.get() + 1));
     if let Ok(p) = lemma_core::canonicalize(path) {
         return p;
     }
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    match (absolute.parent(), absolute.file_name()) {
-        (Some(parent), Some(name)) => {
-            lemma_core::canonicalize(parent).map_or_else(|_| absolute.clone(), |p| p.join(name))
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(p), Some(n)) => {
+            lemma_core::canonicalize(p).map_or_else(|_| abs.clone(), |c| c.join(n))
         }
-        _ => absolute,
+        _ => abs,
     }
 }
 
@@ -785,50 +569,39 @@ pub fn normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[test]
-    fn normalize_resolves_dots_and_missing_files() {
-        let dir = std::env::temp_dir();
-        let canonical = lemma_core::canonicalize(&dir).unwrap();
-        assert_eq!(normalize(&dir.join(".")), canonical);
-        assert_eq!(
-            normalize(&dir.join("lemma-no-such-file.tex")),
-            canonical.join("lemma-no-such-file.tex")
-        );
-        assert!(normalize(Path::new("relative.tex")).is_absolute());
-    }
-
     fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let dir = crate::fsutil::private_temp_dir(&format!("lemma-ws-{name}-")).unwrap();
-        for (file, text) in files {
-            let path = dir.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+        for (f, t) in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
         }
         lemma_core::canonicalize(&dir).unwrap()
     }
 
     #[test]
-    fn walks_breadth_first_without_hidden_skipped_or_linked_entries() {
-        let dir = tree(
-            "walk",
-            &[
-                ("b.tex", ""),
-                ("a.tex", ""),
-                ("sub/deep/x.tex", ""),
-                ("sub/y.bib", ""),
-                ("out/main.pdf", ""),
-                (".git/HEAD", ""),
-                (".hidden.tex", ""),
-            ],
-        );
+    fn workspace_helpers() {
+        let tmp = std::env::temp_dir();
+        let can = lemma_core::canonicalize(&tmp).unwrap();
+        assert_eq!(normalize(&tmp.join(".")), can);
+        assert_eq!(normalize(&tmp.join("no-such.tex")), can.join("no-such.tex"));
+        assert!(normalize(Path::new("rel.tex")).is_absolute());
+
+        let fs = &[
+            ("b.tex", ""),
+            ("a.tex", ""),
+            ("sub/deep/x.tex", ""),
+            ("sub/y.bib", ""),
+            ("out/m.pdf", ""),
+            (".git/HEAD", ""),
+            (".h.tex", ""),
+        ];
+        let dir = tree("walk", fs);
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/etc", dir.join("etc-link")).unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("link")).unwrap();
         let skip = [dir.join("out")];
-        let walk = walk_project(&dir, &skip, 100, 100);
-        let rel = |paths: &[PathBuf]| -> Vec<String> {
-            paths
-                .iter()
-                // `/` on Windows too, as below.
+        let rel = |ps: &[PathBuf]| -> Vec<String> {
+            ps.iter()
                 .map(|p| {
                     p.strip_prefix(&dir)
                         .unwrap()
@@ -837,172 +610,104 @@ mod tests {
                 })
                 .collect()
         };
+        let w = walk_project(&dir, &skip, 100, 100);
         assert_eq!(
-            rel(&walk.files),
+            rel(&w.files),
             ["a.tex", "b.tex", "sub/y.bib", "sub/deep/x.tex"]
         );
-        assert_eq!(rel(&walk.dirs), ["", "sub", "sub/deep"]);
-        assert!(!walk.truncated);
-        let capped = walk_project(&dir, &skip, 2, 100);
-        assert_eq!(rel(&capped.files), ["a.tex", "b.tex"]);
-        assert!(capped.truncated);
-        let dirs = walk_project_dirs(&dir, &skip, 2);
-        assert!(dirs.files.is_empty());
-        assert_eq!(rel(&dirs.dirs), ["", "sub"]);
-        assert!(dirs.truncated);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+        assert!(rel(&w.dirs) == ["", "sub", "sub/deep"] && !w.truncated);
+        let c = walk_project(&dir, &skip, 2, 100);
+        assert!(rel(&c.files) == ["a.tex", "b.tex"] && c.truncated);
+        let d = walk_project_dirs(&dir, &skip, 2);
+        assert!(d.files.is_empty() && d.truncated && rel(&d.dirs) == ["", "sub"]);
+        let _ = std::fs::remove_dir_all(&dir);
 
-    #[test]
-    fn snapshots_sources_outside_the_workspace_within_the_cap() {
-        let dir = tree(
-            "snapshot",
-            &[
-                ("main.tex", "main\n"),
-                ("ch.tex", "chapter\n"),
-                ("refs.bib", "@book{x}\n"),
-                ("big.tex", &"x".repeat(100)),
-                ("notes.md", "notes\n"),
-                ("main.pdf", "%PDF"),
-                ("latin.tex", ""),
-            ],
-        );
+        let big = "x".repeat(100);
+        let sfs = &[
+            ("main.tex", "m\n"),
+            ("ch.tex", "c\n"),
+            ("refs.bib", "@b{x}\n"),
+            ("big.tex", big.as_str()),
+            ("notes.md", "n\n"),
+            ("m.pdf", "%P"),
+            ("latin.tex", ""),
+        ];
+        let dir = tree("snap", sfs);
         std::fs::write(dir.join("latin.tex"), b"caf\xe9\n").unwrap();
-        let open = HashSet::from([dir.join("main.tex")]);
-        let snapshot = take_snapshot(&dir, &open, 40, &[]);
-        let keys: HashSet<String> = snapshot
+        let snap = take_snapshot(&dir, &HashSet::from([dir.join("main.tex")]), 40, &[]);
+        let mut ks: Vec<_> = snap
             .files
             .keys()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        // main.tex is in the workspace; big.tex does not fit; TeX files first, then the rest.
-        assert_eq!(
-            keys,
-            HashSet::from(["ch.tex", "latin.tex", "refs.bib", "notes.md"].map(String::from))
+        ks.sort();
+        assert_eq!(ks, ["ch.tex", "latin.tex", "notes.md", "refs.bib"]);
+        assert_eq!(snap.files[&dir.join("latin.tex")], "café\n");
+        assert!(
+            snap.existed.contains(&dir.join("main.tex"))
+                && snap.existed.contains(&dir.join("big.tex"))
         );
-        assert_eq!(snapshot.files[&dir.join("latin.tex")], "café\n");
-        assert!(snapshot.existed.contains(&dir.join("main.tex")));
-        assert!(snapshot.existed.contains(&dir.join("big.tex")));
-        assert!(!snapshot.existed.contains(&dir.join("main.pdf")));
-        assert!(snapshot.complete);
-        assert!(is_source_file(Path::new("a/b.TEX")));
-        assert!(!is_source_file(Path::new("a/b.aux")));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+        assert!(!snap.existed.contains(&dir.join("m.pdf")) && snap.complete);
+        assert!(is_source_file(Path::new("a/b.TEX")) && !is_source_file(Path::new("a/b.aux")));
+        let _ = std::fs::remove_dir_all(&dir);
 
-    #[test]
-    fn detect_project_root_follows_markers_magic_comments_and_includes() {
-        // 1. `.git` marker in parent.
-        let git_proj = tree(
-            "root-git",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                ("chapters/intro.tex", "\\section{Intro}\n"),
-            ],
-        );
+        let doc = "\\documentclass{book}\n";
+        type RootCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
+        let cases: &[RootCase<'_>] = &[
+            (
+                "git",
+                &[(".git/HEAD", "ref\n"), ("ch/i.tex", "\\section{I}\n")],
+                "ch/i.tex",
+                "",
+            ),
+            (
+                "mag",
+                &[("m.tex", doc), ("s/c.tex", "% !TEX root = ../m.tex\n")],
+                "s/c.tex",
+                "",
+            ),
+            (
+                "inc",
+                &[
+                    ("m.tex", "\\documentclass{book}\n\\input{ch/i}\n"),
+                    ("ch/i.tex", ""),
+                ],
+                "ch/i.tex",
+                "",
+            ),
+            ("solo", &[("n.tex", "hi\n")], "n.tex", ""),
+            (
+                "nest",
+                &[
+                    (".git/HEAD", "r\n"),
+                    ("c/m.tex", "\\documentclass{book}\n\\input{ch/y}\n"),
+                    ("c/ch/y.tex", ""),
+                ],
+                "c/ch/y.tex",
+                "c",
+            ),
+        ];
+        for (n, f, t, w) in cases {
+            let d = tree(n, f);
+            let exp = if w.is_empty() { d.clone() } else { d.join(w) };
+            assert_eq!(
+                detect_project_root(&d.join(t)).as_deref(),
+                Some(exp.as_path()),
+                "{n}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let n = tree("np", &[(".git/HEAD", "r\n"), ("p/a/m.tex", doc)]);
+        let paper = n.join("p/a/m.tex");
         assert_eq!(
-            detect_project_root(&git_proj.join("chapters/intro.tex")).as_deref(),
-            Some(git_proj.as_path())
+            detect_project_root(&paper).as_deref(),
+            Some(n.join("p/a").as_path())
         );
-        std::fs::remove_dir_all(&git_proj).unwrap();
-
-        // 2. `% !TEX root` magic comment points to parent main.tex.
-        let tex_root = tree(
-            "root-magic",
-            &[
-                (
-                    "main.tex",
-                    "\\documentclass{article}\n\\begin{document}\n\\end{document}\n",
-                ),
-                (
-                    "sections/ch1.tex",
-                    "% !TEX root = ../main.tex\n\\section{One}\n",
-                ),
-            ],
-        );
-        assert_eq!(
-            detect_project_root(&tex_root.join("sections/ch1.tex")).as_deref(),
-            Some(tex_root.as_path())
-        );
-        std::fs::remove_dir_all(&tex_root).unwrap();
-
-        // 3. Parent main.tex includes the nested chapter without a magic comment or .git.
-        let parent_inc = tree(
-            "root-include",
-            &[
-                (
-                    "main.tex",
-                    "\\documentclass{book}\n\\begin{document}\n\\input{chapters/intro}\n\\end{document}\n",
-                ),
-                ("chapters/intro.tex", "\\chapter{Intro}\n"),
-            ],
-        );
-        assert_eq!(
-            detect_project_root(&parent_inc.join("chapters/intro.tex")).as_deref(),
-            Some(parent_inc.as_path())
-        );
-        std::fs::remove_dir_all(&parent_inc).unwrap();
-
-        // 4. Standalone file falls back to its own folder.
-        let solo = tree("root-solo", &[("notes.tex", "hello\n")]);
-        assert_eq!(
-            detect_project_root(&solo.join("notes.tex")).as_deref(),
-            Some(solo.as_path())
-        );
-        std::fs::remove_dir_all(&solo).unwrap();
-
-        // 5. A paper with `\documentclass` nested inside an outer `.git` repo stays at its own
-        // folder rather than walking up to the unrelated outer repo.
-        let nested = tree(
-            "root-nested-paper",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                (
-                    "papers/a/main.tex",
-                    "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
-                ),
-            ],
-        );
-        assert_eq!(
-            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
-            Some(nested.join("papers/a").as_path())
-        );
-        // If the outer repo has a `latexmkrc`, it is explicitly a LaTeX project root.
-        std::fs::write(nested.join("latexmkrc"), "$pdf_mode = 1;\n").unwrap();
-        assert_eq!(
-            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
-            Some(nested.as_path())
-        );
-        // Or if the outer `.git` repo has a `\documentclass` root that includes the nested file.
-        std::fs::remove_file(nested.join("latexmkrc")).unwrap();
-        std::fs::write(
-            nested.join("main.tex"),
-            "\\documentclass{book}\n\\subfile{papers/a/main}\n",
-        )
-        .unwrap();
-        assert_eq!(
-            detect_project_root(&nested.join("papers/a/main.tex")).as_deref(),
-            Some(nested.as_path())
-        );
-        std::fs::remove_dir_all(&nested).unwrap();
-
-        // 6. A multi-file LaTeX project nested inside an unrelated outer `.git` repository
-        // stays rooted at the project folder containing `main.tex`, not the outer `.git` repo.
-        let nested_chapter = tree(
-            "root-nested-chapter",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                (
-                    "chapter/main.tex",
-                    "\\documentclass{book}\n\\begin{document}\n\\input{chapters/yoneda}\n\\end{document}\n",
-                ),
-                ("chapter/chapters/yoneda.tex", "\\chapter{Yoneda}\n"),
-            ],
-        );
-        assert_eq!(
-            detect_project_root(&nested_chapter.join("chapter/chapters/yoneda.tex")).as_deref(),
-            Some(nested_chapter.join("chapter").as_path())
-        );
-        std::fs::remove_dir_all(&nested_chapter).unwrap();
+        std::fs::write(n.join("latexmkrc"), "$pdf_mode = 1;\n").unwrap();
+        assert_eq!(detect_project_root(&paper).as_deref(), Some(n.as_path()));
+        std::fs::remove_file(n.join("latexmkrc")).unwrap();
+        std::fs::write(n.join("m.tex"), "\\documentclass{book}\n\\subfile{p/a/m}\n").unwrap();
+        assert_eq!(detect_project_root(&paper).as_deref(), Some(n.as_path()));
+        let _ = std::fs::remove_dir_all(&n);
     }
 }

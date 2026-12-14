@@ -1,62 +1,41 @@
-//! Starting programs: without a console window on Windows, as a [`Job`] / Unix process group,
-//! and [`run_with_timeout`] for bounded, pipe-deadlock-free execution with optional cancellation.
-
-use std::ffi::OsStr;
+//! Process launching (no console on Windows, process groups / job objects) and [`run_with_timeout`].
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{ffi::OsStr, path::*, process::*, sync::*, thread, time::*};
 
-/// Cap on captured stdout bytes (excess is still drained so the child never blocks on a full pipe).
 const MAX_STDOUT_BYTES: usize = 16 << 20;
-/// Cap on captured stderr bytes (excess is still drained so the child never blocks on a full pipe).
 const MAX_STDERR_BYTES: usize = 1 << 20;
-/// Interval for checking an external `cancel: Option<&AtomicBool>` while parked on the watchdog
-/// condvar. Unused (zero polling) when `cancel` is `None`.
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
-/// `Command::new(program)`. On Windows the program gets no console window: Lemma is a GUI
-/// program, and every console program it starts (latexmk, git, node, …) would otherwise open a
-/// window of its own. Elsewhere this is `Command::new`.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut command = Command::new(program);
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(windows::NO_WINDOW);
-    }
-    command
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, windows::NO_WINDOW);
+    cmd
 }
 
-/// Output and termination state returned by [`run_with_timeout`].
-#[derive(Debug)]
-pub struct RunOutput {
-    /// Exit status of the child process, or `None` when timed out or cancelled.
-    pub status: Option<ExitStatus>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub timed_out: bool,
-    pub cancelled: bool,
+crate::pub_types! {
+    #[derive(Debug)]
+    pub struct RunOutput { pub status: Option<ExitStatus>, pub stdout: Vec<u8>, pub stderr: Vec<u8>, pub timed_out: bool, pub cancelled: bool }
 }
 
-/// Runs `cmd` in its own process group (Unix `setpgid(0, 0)`) or job object (Windows
-/// `KILL_ON_JOB_CLOSE`), optionally feeding `stdin` and capturing `stdout`/`stderr` concurrently
-/// inside [`std::thread::scope`] so pipes never deadlock and all I/O threads are joined before
-/// returning.
-///
-/// On timeout or when `cancel` becomes `true`, kills the entire process group / job and reaps
-/// the child process.
+fn read_capped(pipe: Option<impl Read>, cap: usize) -> Vec<u8> {
+    let Some(mut p) = pipe else { return Vec::new() };
+    let mut out = Vec::new();
+    let _ = p.by_ref().take(cap as u64).read_to_end(&mut out);
+    let _ = io::copy(&mut p, &mut io::sink());
+    out
+}
+
 pub fn run_with_timeout(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<RunOutput> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    let is_can = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_can() {
         return Ok(RunOutput {
             status: None,
             stdout: Vec::new(),
@@ -65,7 +44,6 @@ pub fn run_with_timeout(
             cancelled: true,
         });
     }
-
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -73,167 +51,97 @@ pub fn run_with_timeout(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-
     #[cfg(unix)]
     let (mut child, pgid) = {
-        use std::os::unix::process::CommandExt as _;
-        let child = cmd.process_group(0).spawn()?;
-        let pgid = child.id();
-        (child, pgid)
+        let c = std::os::unix::process::CommandExt::process_group(cmd, 0).spawn()?;
+        let id = c.id();
+        (c, id)
     };
     #[cfg(windows)]
     let (mut child, job) = windows::Job::spawn(cmd)?;
-
-    let kill_target = || {
+    let kill = || {
         #[cfg(unix)]
         kill_process_group(pgid);
         #[cfg(windows)]
         job.terminate(1);
     };
-
-    let stdin_pipe = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    struct WatchState {
-        exited: bool,
-        timed_out: bool,
-        cancelled: bool,
+    let (in_p, out_p, err_p) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let watch = (Mutex::new((false, false, false)), Condvar::new());
+    fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    let watch = (
-        Mutex::new(WatchState {
-            exited: false,
-            timed_out: false,
-            cancelled: false,
-        }),
-        Condvar::new(),
-    );
-
     thread::scope(|scope| {
-        if let (Some(mut pipe), Some(input)) = (stdin_pipe, stdin)
-            && let Err(e) = thread::Builder::new()
-                .name("lemma-run-stdin".into())
-                .spawn_scoped(scope, move || {
-                    // Child exiting early closes the pipe; that is not an error here.
-                    let _ = pipe.write_all(input);
-                })
-        {
-            kill_target();
-            let _ = child.wait();
-            return Err(e);
+        macro_rules! scoped {
+            ($n:expr, $b:expr) => {
+                thread::Builder::new()
+                    .name($n.into())
+                    .spawn_scoped(scope, $b)
+                    .inspect_err(|_| {
+                        kill();
+                        let _ = child.wait();
+                    })?
+            };
         }
-
-        let stdout_handle = match thread::Builder::new()
-            .name("lemma-run-stdout".into())
-            .spawn_scoped(scope, move || {
-                stdout_pipe.map_or_else(Vec::new, |p| read_capped_and_drain(p, MAX_STDOUT_BYTES))
-            }) {
-            Ok(h) => h,
-            Err(e) => {
-                kill_target();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let stderr_handle = match thread::Builder::new()
-            .name("lemma-run-stderr".into())
-            .spawn_scoped(scope, move || {
-                stderr_pipe.map_or_else(Vec::new, |p| read_capped_and_drain(p, MAX_STDERR_BYTES))
-            }) {
-            Ok(h) => h,
-            Err(e) => {
-                kill_target();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let deadline = Instant::now().checked_add(timeout);
-        let watch_ref = &watch;
-        let kill_ref = &kill_target;
-        if let Err(e) = thread::Builder::new()
-            .name("lemma-run-watch".into())
-            .spawn_scoped(scope, move || {
-                let (lock, cvar) = watch_ref;
-                let mut state = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !state.exited {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        state.cancelled = true;
-                        kill_ref();
-                        break;
-                    }
-                    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                    if remaining == Some(Duration::ZERO) {
-                        state.timed_out = true;
-                        kill_ref();
-                        break;
-                    }
-                    let wait_for = match (cancel.is_some(), remaining) {
-                        (true, Some(rem)) => Some(rem.min(CANCEL_CHECK_INTERVAL)),
-                        (true, None) => Some(CANCEL_CHECK_INTERVAL),
-                        (false, rem) => rem,
-                    };
-                    state = match wait_for {
-                        Some(dur) => {
-                            cvar.wait_timeout(state, dur)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .0
-                        }
-                        None => cvar
-                            .wait(state)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    };
+        if let (Some(mut p), Some(d)) = (in_p, stdin) {
+            scoped!("lemma-run-stdin", move || {
+                let _ = p.write_all(d);
+            });
+        }
+        let out_h = scoped!("lemma-run-stdout", move || read_capped(
+            out_p,
+            MAX_STDOUT_BYTES
+        ));
+        let err_h = scoped!("lemma-run-stderr", move || read_capped(
+            err_p,
+            MAX_STDERR_BYTES
+        ));
+        let (dl, w) = (Instant::now().checked_add(timeout), &watch);
+        scoped!("lemma-run-watch", move || {
+            let mut st = lk(&w.0);
+            while !st.0 {
+                if is_can() {
+                    (st.2, ()) = (true, kill());
+                    break;
                 }
-            })
-        {
-            kill_target();
-            let _ = child.wait();
-            return Err(e);
-        }
-
+                let rem = dl.map(|d| d.saturating_duration_since(Instant::now()));
+                if rem == Some(Duration::ZERO) {
+                    (st.1, ()) = (true, kill());
+                    break;
+                }
+                let wait = if cancel.is_some() {
+                    Some(rem.map_or(CANCEL_CHECK_INTERVAL, |r| r.min(CANCEL_CHECK_INTERVAL)))
+                } else {
+                    rem
+                };
+                st = match wait {
+                    Some(d) => {
+                        w.1.wait_timeout(st, d)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => w.1.wait(st).unwrap_or_else(PoisonError::into_inner),
+                };
+            }
+        });
+        let mark = || {
+            let mut st = lk(&watch.0);
+            st.0 = true;
+            watch.1.notify_all();
+            (st.1, st.2)
+        };
         #[cfg(unix)]
-        let (wait_res, timed_out, cancelled) = {
-            // Wait without reaping so the zombie reserves `pgid` until the watchdog sees `exited`.
+        let (wait_res, (timed_out, cancelled)) = {
             wait_pid_no_reap(pgid);
-            let (timed_out, cancelled) = {
-                let (lock, cvar) = &watch;
-                let mut state = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.exited = true;
-                cvar.notify_all();
-                (state.timed_out, state.cancelled)
-            };
-            let wait_res = child.wait();
-            (wait_res, timed_out, cancelled)
+            let f = mark();
+            (child.wait(), f)
         };
-
         #[cfg(windows)]
-        let (wait_res, timed_out, cancelled) = {
-            let wait_res = child.wait();
-            let (timed_out, cancelled) = {
-                let (lock, cvar) = &watch;
-                let mut state = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.exited = true;
-                cvar.notify_all();
-                (state.timed_out, state.cancelled)
-            };
-            (wait_res, timed_out, cancelled)
-        };
-
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
-        let status = if timed_out || cancelled {
-            None
-        } else {
-            Some(wait_res?)
-        };
+        let (wait_res, (timed_out, cancelled)) = (child.wait(), mark());
+        let (stdout, stderr) = (
+            out_h.join().unwrap_or_default(),
+            err_h.join().unwrap_or_default(),
+        );
+        let status = (!timed_out && !cancelled).then_some(wait_res).transpose()?;
         Ok(RunOutput {
             status,
             stdout,
@@ -244,38 +152,23 @@ pub fn run_with_timeout(
     })
 }
 
-fn read_capped_and_drain(mut pipe: impl Read, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = pipe.by_ref().take(cap as u64).read_to_end(&mut out);
-    let _ = io::copy(&mut pipe, &mut io::sink());
-    out
-}
-
-/// Sends `SIGKILL` to the process group `pgid` leads.
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {
-    if let Ok(pgid) = libc::pid_t::try_from(pgid)
-        && pgid > 1
+    // SAFETY: killpg targets only the child's own process group (process_group(0)).
+    if let Ok(p) = libc::pid_t::try_from(pgid)
+        && p > 1
     {
-        // SAFETY: killpg only sends a signal to the child's own process group (process_group(0)).
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
+        unsafe { libc::killpg(p, libc::SIGKILL) };
     }
 }
-
-/// Blocks until `pid` exits without reaping it, leaving the zombie to reserve its PID/PGID until
-/// it is unregistered from a watchdog or process registry.
 #[cfg(unix)]
 pub fn wait_pid_no_reap(pid: u32) {
-    let id = pid as libc::id_t;
-    // SAFETY: a zeroed siginfo_t is valid for waitid to populate; WNOWAIT leaves the child
-    // unreaped so its PID/PGID cannot be recycled before the watchdog observes `exited = true`.
+    // SAFETY: zeroed siginfo_t is valid for waitid; WNOWAIT leaves the zombie unreaped.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         while libc::waitid(
             libc::P_PID,
-            id,
+            pid as libc::id_t,
             &raw mut info,
             libc::WEXITED | libc::WNOWAIT,
         ) == -1
@@ -287,22 +180,56 @@ pub fn wait_pid_no_reap(pid: u32) {
     }
 }
 
-/// Whether `path` is a file the user may run: one with an execute bit on Unix; on Windows one
-/// whose extension is in `PATHEXT`.
 pub fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        path.metadata().is_ok_and(|m| {
+            m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+        })
     }
     #[cfg(windows)]
     {
         has_program_extension(path) && path.is_file()
     }
 }
+pub fn program_file(path: &Path) -> Option<PathBuf> {
+    if is_executable(path) {
+        return Some(path.to_path_buf());
+    }
+    #[cfg(windows)]
+    if !has_program_extension(path) {
+        for ext in program_extensions() {
+            let mut n = path.as_os_str().to_owned();
+            n.push(".");
+            n.push(&ext);
+            let c = PathBuf::from(n);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+pub fn find_in_path(program: &OsStr) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return program_file(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|d| program_file(&d.join(path)))
+}
 
-/// Whether the extension of `path` is one of `PATHEXT`'s.
+#[cfg(windows)]
+fn program_extensions() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .map(|e| e.trim().trim_start_matches('.').into())
+        .filter(|e: &String| !e.is_empty())
+        .collect()
+}
 #[cfg(windows)]
 fn has_program_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -312,232 +239,117 @@ fn has_program_extension(path: &Path) -> bool {
     })
 }
 
-/// The program `path` names, if there is one: `path` itself when it is executable, or on Windows
-/// (where `node` means `node.exe` and `npm` means `npm.cmd`) `path` with the first extension of
-/// `PATHEXT` that names a file, when `path` has none of them.
-pub fn program_file(path: &Path) -> Option<PathBuf> {
-    if is_executable(path) {
-        return Some(path.to_path_buf());
-    }
-    #[cfg(windows)]
-    {
-        if !has_program_extension(path) {
-            for extension in program_extensions() {
-                let mut name = path.as_os_str().to_owned();
-                name.push(".");
-                name.push(&extension);
-                let candidate = PathBuf::from(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Finds an executable named `program` directly (when it contains a path separator) or in `PATH`.
-pub fn find_in_path(program: &OsStr) -> Option<PathBuf> {
-    if program.is_empty() {
-        return None;
-    }
-    let path = Path::new(program);
-    if path.components().count() > 1 {
-        return program_file(path);
-    }
-    let dirs = std::env::var_os("PATH")?;
-    std::env::split_paths(&dirs).find_map(|dir| program_file(&dir.join(path)))
-}
-
-/// The extensions of programs, from `PATHEXT` (`.COM;.EXE;.BAT;.CMD` when it is unset), without
-/// their dots.
-#[cfg(windows)]
-fn program_extensions() -> Vec<String> {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    pathext
-        .split(';')
-        .map(|e| e.trim().trim_start_matches('.').to_owned())
-        .filter(|e| !e.is_empty())
-        .collect()
-}
-
 #[cfg(windows)]
 pub use windows::{Job, is_running};
-
 #[cfg(windows)]
 mod windows {
-    use std::io;
-    use std::os::windows::io::AsRawHandle as _;
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Child, Command};
+    use std::os::windows::{io::AsRawHandle as _, process::CommandExt as _};
+    use std::{io, mem::zeroed, process::*, ptr};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, OpenProcess, OpenThread,
-        PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
-    };
+    use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*};
 
-    /// The creation flags of every program Lemma starts (see [`super::command`]).
     pub(super) const NO_WINDOW: u32 = CREATE_NO_WINDOW;
-
-    /// A process and everything it starts: a job object that ends all of them when it is
-    /// terminated or closed (also when Lemma itself ends, however it ends).
     #[derive(Debug)]
     pub struct Job {
         handle: HANDLE,
     }
-
-    // SAFETY: a job object handle may be used from any thread.
     unsafe impl Send for Job {}
-    // SAFETY: as above; every call on it is a plain system call.
     unsafe impl Sync for Job {}
 
     impl Job {
-        /// Starts `command` in a new job. The process starts suspended and only runs once it is
-        /// in the job, so nothing it starts can escape it. Replaces the command's creation flags
-        /// with "no console window" (as [`super::command`] sets them).
         pub fn spawn(command: &mut Command) -> io::Result<(Child, Job)> {
-            let job = Job::new()?;
+            let job = unsafe {
+                let handle = CreateJobObjectW(ptr::null(), ptr::null());
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let (job, mut lim): (_, JOBOBJECT_EXTENDED_LIMIT_INFORMATION) =
+                    (Job { handle }, zeroed());
+                lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let sz = size_of_val(&lim) as u32;
+                if SetInformationJobObject(
+                    job.handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const lim).cast(),
+                    sz,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                job
+            };
             command.creation_flags(NO_WINDOW | CREATE_SUSPENDED);
             let mut child = command.spawn()?;
-            // SAFETY: both handles are valid: the job's is ours, the child's is open while
-            // `child` lives.
-            let assigned =
-                unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) } != 0;
-            let started = if assigned {
+            let res = if unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) } != 0
+            {
                 resume(child.id())
             } else {
                 Err(io::Error::last_os_error())
             };
-            if let Err(e) = started {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Err(e) = res {
+                let _ = (child.kill(), child.wait());
                 return Err(e);
             }
             Ok((child, job))
         }
-
-        fn new() -> io::Result<Job> {
-            // SAFETY: no security attributes and no name: a private, unnamed job.
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let job = Job { handle };
-            // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION means "no limits".
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: `limits` is the structure the information class names, with its size.
-            let set = unsafe {
-                SetInformationJobObject(
-                    job.handle,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if set == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(job)
-        }
-
-        /// Ends every process in the job at once, with exit code `code`.
         pub fn terminate(&self, code: u32) {
-            // SAFETY: plain system call on our own handle.
-            unsafe {
-                TerminateJobObject(self.handle, code);
-            }
+            unsafe { TerminateJobObject(self.handle, code) };
         }
-
-        /// Whether a process in the job is still running.
         pub fn has_processes(&self) -> bool {
-            // SAFETY: an all-zero structure is a valid value for the call to fill in.
-            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is the structure the information class names, with its size.
-            let ok = unsafe {
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+                let sz = size_of_val(&info) as u32;
                 QueryInformationJobObject(
                     self.handle,
                     JobObjectBasicAccountingInformation,
                     (&raw mut info).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    std::ptr::null_mut(),
-                )
-            };
-            ok != 0 && info.ActiveProcesses > 0
+                    sz,
+                    ptr::null_mut(),
+                ) != 0
+                    && info.ActiveProcesses > 0
+            }
         }
     }
-
     impl Drop for Job {
         fn drop(&mut self) {
-            // SAFETY: the handle is ours and closed only here. Closing the last handle ends the
-            // processes still in the job.
-            unsafe {
-                CloseHandle(self.handle);
-            }
+            unsafe { CloseHandle(self.handle) };
         }
     }
-
-    /// Resumes the thread of the suspended new process `pid` (it has exactly one).
     fn resume(pid: u32) -> io::Result<()> {
-        // SAFETY: a thread snapshot of the whole system; the process id is ignored for threads.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: an all-zero THREADENTRY32 with its size set is what Thread32First expects.
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        let mut resumed = false;
-        // SAFETY: `entry` is a valid THREADENTRY32 for the snapshot to fill in.
-        let mut more = unsafe { Thread32First(snapshot, &raw mut entry) } != 0;
-        while more && !resumed {
-            if entry.th32OwnerProcessID == pid {
-                // SAFETY: plain system calls; the thread handle is closed right away.
-                unsafe {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !thread.is_null() {
-                        resumed = ResumeThread(thread) != u32::MAX;
-                        CloseHandle(thread);
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut e: THREADENTRY32 = zeroed();
+            e.dwSize = size_of_val(&e) as u32;
+            let (mut ok, mut more) = (false, Thread32First(snap, &raw mut e) != 0);
+            while more && !ok {
+                if e.th32OwnerProcessID == pid {
+                    let th = OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
+                    if !th.is_null() {
+                        (ok, _) = (ResumeThread(th) != u32::MAX, CloseHandle(th));
                     }
                 }
+                more = Thread32Next(snap, &raw mut e) != 0;
             }
-            // SAFETY: as for Thread32First.
-            more = unsafe { Thread32Next(snapshot, &raw mut entry) } != 0;
-        }
-        // SAFETY: the snapshot handle is ours.
-        unsafe {
-            CloseHandle(snapshot);
-        }
-        if resumed {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "cannot resume the new process {pid}"
-            )))
+            CloseHandle(snap);
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("cannot resume {pid}")))
+            }
         }
     }
-
-    /// Whether the process `pid` exists and has not exited.
     pub fn is_running(pid: u32) -> bool {
-        // SAFETY: plain system calls; the handle is closed right away.
         unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                // Access denied means it exists (another user's process).
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
                 return io::Error::last_os_error().raw_os_error() == Some(5);
             }
             let mut code = 0u32;
-            let ok = GetExitCodeProcess(process, &raw mut code) != 0;
-            CloseHandle(process);
+            let ok = GetExitCodeProcess(p, &raw mut code) != 0;
+            CloseHandle(p);
             ok && code == STILL_ACTIVE as u32
         }
     }
@@ -546,89 +358,71 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[cfg(windows)]
     #[test]
-    fn a_job_ends_the_process_and_its_children() {
-        // cmd waits for its child, ping; terminating the job ends both.
+    fn job_ends_process_and_children() {
         let mut cmd = command("cmd");
         cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"])
-            .stdout(std::process::Stdio::null());
-        let (mut child, job) = Job::spawn(&mut cmd).expect("spawn");
-        assert!(job.has_processes());
-        assert!(is_running(child.id()));
+            .stdout(Stdio::null());
+        let (mut child, job) = Job::spawn(&mut cmd).unwrap();
+        assert!(job.has_processes() && is_running(child.id()));
         job.terminate(1);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while job.has_processes() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        let dl = Instant::now() + Duration::from_secs(5);
+        while job.has_processes() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(!job.has_processes(), "every process in the job ended");
+        assert!(!job.has_processes() && !is_running(u32::MAX - 3));
         let _ = child.wait();
-        assert!(!is_running(u32::MAX - 3));
     }
-
     #[test]
-    fn run_with_timeout_reports_missing_binary() {
-        let mut cmd = command("lemma-no-such-binary-for-test");
-        let err = run_with_timeout(&mut cmd, None, Duration::from_secs(2), None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    fn missing_binary_and_pre_cancel() {
+        let (mut cmd, s2) = (
+            command("lemma-no-such-binary-for-test"),
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            run_with_timeout(&mut cmd, None, s2, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let c = AtomicBool::new(true);
+        let o = run_with_timeout(&mut cmd, None, s2, Some(&c)).unwrap();
+        assert!(o.cancelled && !o.timed_out && o.status.is_none());
     }
-
-    #[test]
-    fn run_with_timeout_pre_cancelled_does_not_spawn() {
-        let cancel = AtomicBool::new(true);
-        let mut cmd = command("lemma-no-such-binary-for-test");
-        let out = run_with_timeout(&mut cmd, None, Duration::from_secs(2), Some(&cancel)).unwrap();
-        assert!(out.cancelled);
-        assert!(!out.timed_out);
-        assert!(out.status.is_none());
-    }
-
     #[cfg(unix)]
     #[test]
-    fn run_with_timeout_captures_stdin_stdout_stderr_and_exit_code() {
-        let mut cmd = command("sh");
-        cmd.args(["-c", "cat; echo err-line >&2; exit 7"]);
-        let input = vec![b'x'; 256 * 1024]; // larger than a 64 KiB OS pipe buffer
-        let out = run_with_timeout(&mut cmd, Some(&input), Duration::from_secs(5), None).unwrap();
-        assert!(!out.timed_out);
-        assert!(!out.cancelled);
-        assert_eq!(out.status.and_then(|s| s.code()), Some(7));
-        assert_eq!(out.stdout, input);
-        assert_eq!(out.stderr, b"err-line\n");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_with_timeout_kills_process_group_on_timeout() {
-        let mut cmd = command("sh");
-        cmd.args(["-c", "sleep 30 & sleep 30"]);
-        let started = Instant::now();
-        let out = run_with_timeout(&mut cmd, None, Duration::from_millis(150), None).unwrap();
-        assert!(out.timed_out);
-        assert!(!out.cancelled);
-        assert!(out.status.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_with_timeout_stops_promptly_on_cancel() {
-        let cancel = AtomicBool::new(false);
-        let started = Instant::now();
+    fn unix_capture_timeout_and_cancel() {
+        let run = |s: &str, inp, ms, c| {
+            let mut cmd = command("sh");
+            cmd.args(["-c", s]);
+            run_with_timeout(&mut cmd, inp, Duration::from_millis(ms), c).unwrap()
+        };
+        let inp = vec![b'x'; 256 * 1024];
+        let o = run("cat; echo err-line >&2; exit 7", Some(&inp), 5000, None);
+        assert!(
+            !o.timed_out
+                && !o.cancelled
+                && o.status.and_then(|s| s.code()) == Some(7)
+                && o.stdout == inp
+                && o.stderr == b"err-line\n"
+        );
+        let (t0, o) = (Instant::now(), run("sleep 30 & sleep 30", None, 150, None));
+        assert!(
+            o.timed_out
+                && !o.cancelled
+                && o.status.is_none()
+                && t0.elapsed() < Duration::from_secs(2)
+        );
+        let (cancel, t0) = (AtomicBool::new(false), Instant::now());
         thread::scope(|s| {
             s.spawn(|| {
                 thread::sleep(Duration::from_millis(80));
                 cancel.store(true, Ordering::Release);
             });
-            let mut cmd = command("sh");
-            cmd.args(["-c", "sleep 30 & sleep 30"]);
-            let out =
-                run_with_timeout(&mut cmd, None, Duration::from_secs(10), Some(&cancel)).unwrap();
-            assert!(out.cancelled);
-            assert!(!out.timed_out);
-            assert!(out.status.is_none());
+            let o = run("sleep 30 & sleep 30", None, 10_000, Some(&cancel));
+            assert!(o.cancelled && !o.timed_out && o.status.is_none());
         });
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }

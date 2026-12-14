@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 lemma-core = { workspace = true }
 lemma-syntax = { workspace = true }
-regex = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

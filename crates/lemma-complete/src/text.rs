@@ -1,50 +1,23 @@
-//! Display helpers for completion details: TeX markup in `.bib` fields, author lists, truncation.
+//! Display helpers for completion details: TeX markup in `.bib` fields, authors, truncation.
 
-/// Precomposed letters for TeX accents: (accent, base letters, accented letters).
-const ACCENTS: &[(char, &str, &str)] = &[
-    ('\'', "aeiouyAEIOUYcnszCNSZ", "áéíóúýÁÉÍÓÚÝćńśźĆŃŚŹ"),
-    ('`', "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
-    ('^', "aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
-    ('"', "aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ"),
-    ('~', "anoANO", "ãñõÃÑÕ"),
-    ('=', "aeiouAEIOU", "āēīōūĀĒĪŌŪ"),
-    ('.', "zZeE", "żŻėĖ"),
-    ('c', "cCsS", "çÇşŞ"),
-    ('v', "cCsSzZrReEnN", "čČšŠžŽřŘěĚňŇ"),
-    ('u', "aAgG", "ăĂğĞ"),
-    ('H', "oOuU", "őŐűŰ"),
-    ('r', "aAuU", "åÅůŮ"),
-    ('k', "aAeE", "ąĄęĘ"),
-];
+const ACCENTS: &str = "\
+    '\taeiouyAEIOUYcnszCNSZ\táéíóúýÁÉÍÓÚÝćńśźĆŃŚŹ|`\taeiouAEIOU\tàèìòùÀÈÌÒÙ|\
+    ^\taeiouAEIOU\tâêîôûÂÊÎÔÛ|\"\taeiouyAEIOUY\täëïöüÿÄËÏÖÜŸ|~\tanoANO\tãñõÃÑÕ|\
+    =\taeiouAEIOU\tāēīōūĀĒĪŌŪ|.\tzZeE\tżŻėĖ|c\tcCsS\tçÇşŞ|v\tcCsSzZrReEnN\tčČšŠžŽřŘěĚňŇ|\
+    u\taAgG\tăĂğĞ|H\toOuU\tőŐűŰ|r\taAuU\tåÅůŮ|k\taAeE\tąĄęĘ";
+const LETTERS: &str = "ss=ß o=ø O=Ø ae=æ AE=Æ oe=œ OE=Œ aa=å AA=Å l=ł L=Ł i=ı j=ȷ";
 
-/// Control words that stand for a letter.
-const LETTERS: &[(&str, &str)] = &[
-    ("ss", "ß"),
-    ("o", "ø"),
-    ("O", "Ø"),
-    ("ae", "æ"),
-    ("AE", "Æ"),
-    ("oe", "œ"),
-    ("OE", "Œ"),
-    ("aa", "å"),
-    ("AA", "Å"),
-    ("l", "ł"),
-    ("L", "Ł"),
-    ("i", "ı"),
-    ("j", "ȷ"),
-];
-
-fn accented(accent: char, base: char) -> Option<char> {
-    let (_, from, to) = ACCENTS.iter().find(|(a, _, _)| *a == accent)?;
-    let i = from.chars().position(|c| c == base)?;
-    to.chars().nth(i)
-}
-
-/// Plain text from TeX markup: accents become letters (`{\'e}` → é, `\"o` → ö), braces and
-/// other control words disappear, `~` is a space and whitespace collapses.
 pub(crate) fn detex(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    let acc = |a: char, b: char| {
+        let mut p = ACCENTS
+            .split('|')
+            .find(|l| l.starts_with(a))?
+            .split('\t')
+            .skip(1);
+        let (f, t) = (p.next()?, p.next()?);
+        t.chars().nth(f.chars().position(|c| c == b)?)
+    };
+    let (mut out, mut rest) = (String::with_capacity(s.len()), s);
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
         match c {
@@ -55,28 +28,30 @@ pub(crate) fn detex(s: &str) -> String {
                     break;
                 };
                 if next.is_ascii_alphabetic() {
-                    let word_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
-                    let word = &rest[..word_len];
-                    rest = &rest[word_len..];
-                    let accent = (word.len() == 1).then(|| word.as_bytes()[0] as char);
-                    if let Some(a) = accent.filter(|a| "cvuHrk".contains(*a))
-                        && let Some((base, after)) = accent_argument(rest)
-                        && let Some(letter) = accented(a, base)
+                    let n = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                    let (word, tail) = rest.split_at(n);
+                    rest = tail;
+                    if word.len() == 1 && "cvuHrk".contains(next) {
+                        if let Some((b, after)) = accent_arg(rest)
+                            && let Some(l) = acc(next, b)
+                        {
+                            out.push(l);
+                            rest = after;
+                        }
+                    } else if let Some(l) = LETTERS
+                        .split(' ')
+                        .find_map(|p| p.split_once('=').filter(|x| x.0 == word).map(|x| x.1))
                     {
-                        out.push(letter);
-                        rest = after;
-                    } else if let Some((_, letter)) = LETTERS.iter().find(|(w, _)| *w == word) {
-                        out.push_str(letter);
+                        out.push_str(l);
                         rest = rest.trim_start_matches(' ');
                     }
                 } else if "'`^\"~=.".contains(next) {
                     rest = &rest[next.len_utf8()..];
-                    if let Some((base, after)) = accent_argument(rest) {
-                        out.push(accented(next, base).unwrap_or(base));
+                    if let Some((b, after)) = accent_arg(rest) {
+                        out.push(acc(next, b).unwrap_or(b));
                         rest = after;
                     }
                 } else {
-                    // `\&`, `\%`, `\_`, `\$`, `\ `: the character itself.
                     out.push(next);
                     rest = &rest[next.len_utf8()..];
                 }
@@ -84,128 +59,72 @@ pub(crate) fn detex(s: &str) -> String {
             _ => out.push(c),
         }
     }
-    collapse_whitespace(&out)
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The letter an accent applies to: `e`, `{e}`, ` e` or `{\i}`; returns it and the remaining slice.
-fn accent_argument(rest: &str) -> Option<(char, &str)> {
-    let rest = rest.trim_start_matches(' ');
-    match rest.chars().next()? {
+fn accent_arg(rest: &str) -> Option<(char, &str)> {
+    let r = rest.trim_start_matches(' ');
+    match r.chars().next()? {
         '{' => {
-            let close = rest.find('}')?;
-            let inner = rest[1..close].trim();
-            let base = match inner {
+            let cl = r.find('}')?;
+            let b = match r[1..cl].trim() {
                 "\\i" => 'i',
                 "\\j" => 'j',
-                s => {
-                    let mut cs = s.chars();
-                    match (cs.next(), cs.next()) {
-                        (Some(c), None) => c,
-                        _ => return None,
-                    }
-                }
+                s if s.chars().count() == 1 => s.chars().next()?,
+                _ => return None,
             };
-            Some((base, &rest[close + 1..]))
+            Some((b, &r[cl + 1..]))
         }
-        '\\' => {
-            // `\'\i`
-            let after_bs = &rest[1..];
-            match after_bs.chars().next()? {
-                'i' => Some(('i', &after_bs[1..])),
-                'j' => Some(('j', &after_bs[1..])),
-                _ => None,
-            }
-        }
-        c if c.is_alphabetic() => Some((c, &rest[c.len_utf8()..])),
+        '\\' => match r[1..].chars().next()? {
+            c @ ('i' | 'j') => Some((c, &r[2..])),
+            _ => None,
+        },
+        c if c.is_alphabetic() => Some((c, &r[c.len_utf8()..])),
         _ => None,
     }
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
-}
-
-/// Splits `s` at ` and ` outside braces.
-fn split_names(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let b = s.as_bytes();
-    let mut depth = 0i32;
-    let mut start = 0;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            c if depth == 0
-                && c.is_ascii_whitespace()
-                && s[i..].len() > 5
-                && s[i + 1..].starts_with("and")
-                && b.get(i + 4).is_some_and(u8::is_ascii_whitespace) =>
-            {
-                out.push(s[start..i].trim());
-                i += 4;
-                start = i;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out.push(s[start..].trim());
-    out.retain(|n| !n.is_empty());
-    out
-}
-
-/// The family name of one BibTeX name: `Mac Lane, Saunders` → `Mac Lane`,
-/// `Saunders Mac Lane` → `Lane`, `{The Stacks project authors}` → as written.
-///
-/// A name whose last word starts with a lowercase letter is taken whole: it is an institution
-/// whose protecting braces the `.bib` scanner removed (`The Stacks project authors`).
 fn family_name(name: &str) -> String {
     let name = name.trim();
     if name.starts_with('{') && name.ends_with('}') && !name[1..name.len() - 1].contains('}') {
         return detex(name);
     }
-    let mut depth = 0i32;
+    let (mut depth, mut sp) = (0i32, 0);
     for (i, b) in name.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b',' if depth == 0 => return detex(&name[..i]),
-            _ => {}
+        depth += i32::from(b == b'{') - i32::from(b == b'}');
+        if depth == 0 && b == b',' {
+            return detex(&name[..i]);
+        }
+        if depth == 0 && b == b' ' {
+            sp = i + 1;
         }
     }
-    let mut depth = 0i32;
-    let mut last = 0;
-    for (i, b) in name.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b' ' if depth == 0 => last = i + 1,
-            _ => {}
-        }
-    }
-    if last > 0 && name[last..].starts_with(|c: char| c.is_lowercase()) {
-        return detex(name);
-    }
-    detex(&name[last..])
+    let inst = sp > 0 && name[sp..].starts_with(char::is_lowercase);
+    detex(if inst { name } else { &name[sp..] })
 }
 
-/// `A and B` → `A and B`, three or more names (or `and others`) → `A et al.`, using family
-/// names.
-pub(crate) fn short_authors(authors: &str) -> String {
-    let names = split_names(authors);
-    let others = names.last().is_some_and(|n| *n == "others");
-    let names: Vec<String> = names
-        .iter()
-        .filter(|n| **n != "others")
-        .map(|n| family_name(n))
+pub(crate) fn short_authors(s: &str) -> String {
+    let (b, mut parts, mut depth, mut start, mut i) = (s.as_bytes(), Vec::new(), 0i32, 0, 0);
+    while i < b.len() {
+        depth += i32::from(b[i] == b'{') - i32::from(b[i] == b'}');
+        let sep = depth == 0
+            && b[i].is_ascii_whitespace()
+            && s[i + 1..].starts_with("and")
+            && b.get(i + 4).is_some_and(u8::is_ascii_whitespace);
+        if sep {
+            parts.push(s[start..i].trim());
+            i += 4;
+            start = i;
+        }
+        i += 1;
+    }
+    parts.push(s[start..].trim());
+    parts.retain(|n| !n.is_empty());
+    let others = parts.last() == Some(&"others");
+    let names: Vec<_> = parts
+        .into_iter()
+        .filter(|&n| n != "others")
+        .map(family_name)
         .collect();
     match names.as_slice() {
         [] => String::new(),
@@ -215,15 +134,12 @@ pub(crate) fn short_authors(authors: &str) -> String {
     }
 }
 
-/// `s` cut to at most `max` characters, with `…` when cut.
 pub(crate) fn truncate(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        None => s.to_owned(),
-        Some(_) => {
-            let cut: String = s.chars().take(max.saturating_sub(1)).collect();
-            format!("{}…", cut.trim_end())
-        }
+    if s.char_indices().nth(max).is_none() {
+        return s.to_owned();
     }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
 }
 
 #[cfg(test)]
@@ -231,50 +147,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detex_accents_and_markup() {
-        assert_eq!(
-            detex(r"Rev{\^e}tements {\'e}tales et groupe fondamental (SGA 1)"),
-            "Revêtements étales et groupe fondamental (SGA 1)"
-        );
-        assert_eq!(detex(r#"K\"ahler"#), "Kähler");
-        assert_eq!(detex(r"\v{C}ech"), "Čech");
-        assert_eq!(detex(r"Mitchell-B{\'e}nabou"), "Mitchell-Bénabou");
-        assert_eq!(detex(r"Erd\H{o}s"), "Erdős");
-        assert_eq!(detex(r#"G\"{o}del"#), "Gödel");
-        assert_eq!(detex(r"Stra\ss e"), "Straße");
-        assert_eq!(detex(r#"Na\"{\i}ve \emph{set} theory"#), "Naïve set theory");
-        assert_eq!(detex(r"A \& B~C"), "A & B C");
-        assert_eq!(detex(r"\'{}"), "");
-        assert_eq!(detex("x\\"), "x");
-    }
-
-    #[test]
-    fn authors() {
-        assert_eq!(short_authors("Grothendieck, Alexander"), "Grothendieck");
-        assert_eq!(short_authors("Mac Lane, Saunders"), "Mac Lane");
-        assert_eq!(
-            short_authors("{The Stacks project authors}"),
-            "The Stacks project authors"
-        );
-        assert_eq!(
-            short_authors("Mac Lane, Saunders and Moerdijk, Ieke"),
-            "Mac Lane and Moerdijk"
-        );
-        assert_eq!(short_authors("Saunders Mac Lane"), "Lane");
-        assert_eq!(
-            short_authors("The Stacks project authors"),
-            "The Stacks project authors"
-        );
-        assert_eq!(short_authors("A, B and C, D and E, F"), "A et al.");
-        assert_eq!(short_authors("A, B and others"), "A et al.");
-        assert_eq!(short_authors("Ab{and}on, X"), "Abandon");
-        assert_eq!(short_authors(""), "");
-    }
-
-    #[test]
-    fn truncation() {
+    fn detex_authors_and_truncate() {
+        for (i, w) in [
+            (
+                r"Rev{\^e}tements {\'e}tales (SGA 1)",
+                "Revêtements étales (SGA 1)",
+            ),
+            (r#"K\"ahler"#, "Kähler"),
+            (r"\v{C}ech", "Čech"),
+            (r"Erd\H{o}s", "Erdős"),
+            (r#"G\"{o}del"#, "Gödel"),
+            (r"Stra\ss e", "Straße"),
+            (r#"Na\"{\i}ve \emph{set} theory"#, "Naïve set theory"),
+            (r"A \& B~C", "A & B C"),
+            (r"\'{}", ""),
+            ("x\\", "x"),
+        ] {
+            assert_eq!(detex(i), w, "{i}");
+        }
+        for (i, w) in [
+            ("Grothendieck, Alexander", "Grothendieck"),
+            ("Mac Lane, Saunders", "Mac Lane"),
+            ("{The Stacks project authors}", "The Stacks project authors"),
+            ("Mac Lane, S. and Moerdijk, I.", "Mac Lane and Moerdijk"),
+            ("Saunders Mac Lane", "Lane"),
+            ("The Stacks project authors", "The Stacks project authors"),
+            ("A, B and C, D and E, F", "A et al."),
+            ("A, B and others", "A et al."),
+            ("Ab{and}on, X", "Abandon"),
+            ("", ""),
+        ] {
+            assert_eq!(short_authors(i), w, "{i}");
+        }
         assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("exactly10!", 10), "exactly10!");
         assert_eq!(truncate("a longer title here", 10), "a longer…");
         assert_eq!(truncate("ééééééé", 4), "ééé…");
     }

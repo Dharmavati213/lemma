@@ -1,873 +1,328 @@
-//! Interactive text selection, quick highlights, and context menu for [`PdfView`].
-//!
-//! - **Page text cache:** keeps extracted [`PageText`] for at most [`MAX_CACHED_PAGES`] (8)
-//!   recently used pages in an LRU cache so scrolling through large textbooks stays low-memory.
-//! - **Selection:** left-click drag selects characters smoothly across lines; double-click
-//!   selects a word; triple-click selects a line; `Ctrl+C` copies clean text (with hyphenated
-//!   line breaks joined); `Escape` clears the selection. Pointer hits over PDF links or
-//!   interactive references are yielded back so drag-select never hijacks link clicks.
-//! - **Context menu:** right-click opens one reusable `gtk::Popover` parented to the [`PdfView`]
-//!   (cleaned up automatically by `PdfView::dispose`) with context-sensitive actions for copying,
-//!   highlighting (4-colour swatches or with a note), editing/removing existing highlights,
-//!   searching in the PDF, jumping to / pinning detected math references, citing in the editor,
-//!   and importing BibTeX from detected DOIs or arXiv IDs.
+//! Interactive text selection, quick highlights, and context menu for `PdfView`.
 
+use super::pdf_controller::Inner as PdfInner;
 use super::pdf_view::{PageRect, PdfView};
-use crate::build_ui::install_css_once;
+use super::{
+    alert, copy_text, hbox, install_pdf_css, lbl, swatch_css_class, truncate_ellipsis, vbox, with,
+};
 use crate::references::annotations::HighlightColor;
+use crate::weak_cb;
 use crate::window::WindowState;
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use lemma_pdf::{DetectedRef, PageText};
+use lemma_pdf::{ByteLru, PageText, PdfCmd};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-/// Maximum number of pages whose [`PageText`] is kept in memory at once.
 pub const MAX_CACHED_PAGES: usize = 8;
-
-/// Minimum pointer movement (logical pixels) before a press becomes a drag selection.
 const DRAG_THRESHOLD: f64 = 3.0;
 
-const CSS: &str = "
-popover.lemma-pdf-context-menu > contents { padding: 6px; }
-.lemma-pdf-context-box { min-width: 190px; }
-.lemma-pdf-context-item {
-    padding: 4px 10px;
-    min-height: 28px;
-    border-radius: 6px;
-    font-weight: normal;
-}
-.lemma-pdf-context-swatch-row { padding: 4px 10px; }
-.lemma-pdf-swatch {
-    min-width: 20px;
-    min-height: 20px;
-    padding: 0;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
-}
-.lemma-pdf-swatch-yellow { background-color: rgba(250, 217, 64, 0.88); }
-.lemma-pdf-swatch-green  { background-color: rgba(92, 209, 115, 0.88); }
-.lemma-pdf-swatch-blue   { background-color: rgba(89, 166, 250, 0.88); }
-.lemma-pdf-swatch-pink   { background-color: rgba(245, 122, 173, 0.88); }
-.lemma-pdf-swatch:checked {
-    box-shadow: 0 0 0 2px var(--accent-bg-color);
-}
-";
-
-/// Callbacks wired by `PdfController` to decouple text selection from the PDF worker,
-/// annotation store, math reference resolver, and citation importer.
-#[allow(clippy::type_complexity)]
-pub struct SelectionCallbacks {
-    /// Requests character layout for a 0-based page (`PdfCmd::PageText { page }`).
-    pub on_request_text: Rc<dyn Fn(u32)>,
-    /// Creates a highlight on `page` with `(rects, text, color, note)`.
-    pub on_highlight: Rc<dyn Fn(u32, Vec<PageRect>, String, HighlightColor, String)>,
-    /// Searches the PDF for the selected text.
-    pub on_search_selection: Rc<dyn Fn(String)>,
-    /// Inserts a citation in the active editor for `page` and optional reference label.
-    pub on_cite_selection: Rc<dyn Fn(u32, Option<String>)>,
-    /// Jumps to a detected math reference or citation.
-    pub on_jump_ref: Rc<dyn Fn(&DetectedRef)>,
-    /// Pins a detected math reference or citation.
-    pub on_pin_ref: Rc<dyn Fn(&DetectedRef)>,
-    /// Returns true if widget point `(x, y)` is over a PDF link or interactive reference so
-    /// drag-select does not hijack clicks.
-    pub on_hit_link: Rc<dyn Fn(f64, f64) -> bool>,
-    /// Detects a mathematical reference or citation on `page` at `char_idx`.
-    pub on_detect_ref: Rc<dyn Fn(u32, usize) -> Option<DetectedRef>>,
-    /// Returns an existing highlight id when `(x_bp, y_bp)` on `page` hits a highlight.
-    pub on_hit_highlight: Rc<dyn Fn(u32, f64, f64) -> Option<u64>>,
-    /// Opens the editor for an existing highlight id.
-    pub on_edit_highlight: Rc<dyn Fn(u64)>,
-    /// Removes an existing highlight id.
-    pub on_remove_highlight: Rc<dyn Fn(u64)>,
-    /// Returns the first detected DOI or arXiv identifier for the current PDF, if any.
-    pub on_import_citation: Rc<dyn Fn() -> Option<String>>,
-    /// Runs BibTeX citation import for the given DOI or arXiv identifier.
-    pub on_run_import_citation: Rc<dyn Fn(String)>,
+struct TextCache(ByteLru<u32, Arc<PageText>>);
+impl Default for TextCache {
+    fn default() -> Self {
+        Self(ByteLru::new(MAX_CACHED_PAGES))
+    }
 }
 
-/// Interactive text selection and context-menu controller for one [`PdfView`].
+#[derive(Default)]
+struct SelData {
+    doc_gen: u64,
+    texts: TextCache,
+    req: HashSet<u32>,
+    dragging: Option<(u32, usize)>,
+    drag_start: (f64, f64),
+    drag_moved: bool,
+    active: Option<(u32, usize, usize)>,
+    popover: Option<gtk::Popover>,
+}
+
 pub struct Selection {
     state: Weak<WindowState>,
+    host: Weak<PdfInner>,
     view: PdfView,
-    generation: Cell<u64>,
-    texts: RefCell<HashMap<u32, Arc<PageText>>>,
-    text_order: RefCell<VecDeque<u32>>,
-    requested: RefCell<HashSet<u32>>,
-    /// Active drag gesture anchor: `(page, anchor_char_idx)`.
-    dragging: Cell<Option<(u32, usize)>>,
-    /// Starting widget coordinates of the active drag gesture.
-    drag_start: Cell<(f64, f64)>,
-    /// True once the active drag moved past [`DRAG_THRESHOLD`].
-    drag_moved: Cell<bool>,
-    /// Current selection span: `(page, start_char, end_char)` (inclusive).
-    active: RefCell<Option<(u32, usize, usize)>>,
-    /// Single reusable context-menu popover parented to `view`.
-    context_popover: RefCell<Option<gtk::Popover>>,
-    callbacks: SelectionCallbacks,
+    d: RefCell<SelData>,
 }
 
 impl Selection {
-    /// Installs selection gestures, keyboard shortcuts (`Ctrl+C`, `Escape`), right-click
-    /// context menu, and visible-page text prefetching on `view`.
-    pub fn new(state: &Rc<WindowState>, view: &PdfView, callbacks: SelectionCallbacks) -> Rc<Self> {
-        install_css_once("pdf-selection", CSS);
-        let sel = Rc::new(Self {
-            state: Rc::downgrade(state),
-            view: view.clone(),
-            generation: Cell::new(0),
-            texts: RefCell::new(HashMap::new()),
-            text_order: RefCell::new(VecDeque::new()),
-            requested: RefCell::new(HashSet::new()),
-            dragging: Cell::new(None),
-            drag_start: Cell::new((0.0, 0.0)),
-            drag_moved: Cell::new(false),
-            active: RefCell::new(None),
-            context_popover: RefCell::new(None),
-            callbacks,
-        });
+    methods! {
+        pub(super) fn new(state: &Rc<WindowState>, view: &PdfView, host: Weak<PdfInner>) -> Rc<Self> = {
+            install_pdf_css();
+            let sel = Rc::new(Self { state: Rc::downgrade(state), host, view: view.clone(), d: RefCell::default() });
 
-        // Primary-button drag selection.
-        let drag = gtk::GestureDrag::builder().button(1).build();
-        let weak = Rc::downgrade(&sel);
-        drag.connect_drag_begin(move |gesture, start_x, start_y| {
-            let Some(sel) = weak.upgrade() else {
-                return;
-            };
-            sel.hide_context_menu();
-            let mods = gesture.current_event_state()
-                & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
-            if !mods.is_empty() {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-                return;
-            }
-            if (sel.callbacks.on_hit_link)(start_x, start_y) {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-                return;
-            }
-            let Some((page, x_bp, y_bp)) = sel.view.page_point(start_x, start_y) else {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-                return;
-            };
-            let Some(text) = sel.page_text(page) else {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-                return;
-            };
-            if let Some(anchor) = text.hit_char(x_bp, y_bp) {
-                sel.dragging.set(Some((page, anchor)));
-                sel.drag_start.set((start_x, start_y));
-                sel.drag_moved.set(false);
-            } else {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-            }
-        });
-
-        let weak = Rc::downgrade(&sel);
-        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
-            let Some(sel) = weak.upgrade() else {
-                return;
-            };
-            let Some((page, anchor)) = sel.dragging.get() else {
-                return;
-            };
-            if !sel.drag_moved.get() {
-                if offset_x.hypot(offset_y) < DRAG_THRESHOLD {
-                    return;
-                }
-                sel.drag_moved.set(true);
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-            }
-            let (sx, sy) = sel.drag_start.get();
-            let (cur_x, cur_y) = (sx + offset_x, sy + offset_y);
-            let Some((hit_page, x_bp, y_bp)) = sel.view.page_point(cur_x, cur_y) else {
-                return;
-            };
-            if hit_page != page {
-                return;
-            }
-            let Some(text) = sel.page_text(page) else {
-                return;
-            };
-            let Some(end) = text
-                .hit_char(x_bp, y_bp)
-                .or_else(|| nearest_char_for_drag(&text, x_bp, y_bp))
-            else {
-                return;
-            };
-            sel.set_active(page, anchor, end, &text);
-        });
-
-        let weak = Rc::downgrade(&sel);
-        drag.connect_drag_end(move |_, _, _| {
-            if let Some(sel) = weak.upgrade() {
-                sel.dragging.set(None);
-                sel.drag_moved.set(false);
-            }
-        });
-        view.add_controller(drag);
-
-        // Single-click clear, double-click word, triple-click line, right-click context menu.
-        let click = gtk::GestureClick::builder().button(0).build();
-        let weak = Rc::downgrade(&sel);
-        click.connect_pressed(move |gesture, presses, x, y| {
-            let Some(sel) = weak.upgrade() else {
-                return;
-            };
-            let button = gesture.current_button();
-            if button == 3 && presses == 1 {
-                sel.view.grab_focus();
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-                sel.show_context_menu(x, y);
-                return;
-            }
-            if button != 1 {
-                return;
-            }
-            sel.hide_context_menu();
-            let mods = gesture.current_event_state()
-                & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
-            if !mods.is_empty() {
-                return;
-            }
-            if presses == 1 {
-                if !(sel.callbacks.on_hit_link)(x, y) {
-                    sel.clear();
-                }
-                return;
-            }
-            if (sel.callbacks.on_hit_link)(x, y) {
-                return;
-            }
-            let Some((page, x_bp, y_bp)) = sel.view.page_point(x, y) else {
-                return;
-            };
-            let Some(text) = sel.page_text(page) else {
-                return;
-            };
-            let Some(idx) = text.hit_char(x_bp, y_bp) else {
-                return;
-            };
-            let (start, end) = match presses {
-                2 => text.word_span_at(idx),
-                _ => text.line_span_at(idx),
-            };
-            sel.set_active(page, start, end, &text);
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-        });
-        view.add_controller(click);
-
-        // Keyboard: Ctrl+C copies selection, Escape closes popover or clears selection.
-        let keys = gtk::EventControllerKey::new();
-        let weak = Rc::downgrade(&sel);
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let Some(sel) = weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let masked = modifiers
-                & (gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK
-                    | gdk::ModifierType::META_MASK);
-            if masked == gdk::ModifierType::CONTROL_MASK
-                && matches!(key, gdk::Key::c | gdk::Key::C)
-                && sel.copy_selection()
-            {
-                return glib::Propagation::Stop;
-            }
-            if key == gdk::Key::Escape && masked.is_empty() {
-                if sel.hide_context_menu() {
-                    return glib::Propagation::Stop;
-                }
-                if sel.active.borrow().is_some() || sel.view.has_selection() {
-                    sel.clear();
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        view.add_controller(keys);
-
-        // Prefetch visible pages' text on scroll/zoom/document change.
-        let weak = Rc::downgrade(&sel);
-        view.connect_changed(move |_| {
-            if let Some(sel) = weak.upgrade() {
-                sel.hide_context_menu();
-                sel.request_visible();
-            }
-        });
-
-        let weak = Rc::downgrade(&sel);
-        view.connect_unmap(move |_| {
-            if let Some(sel) = weak.upgrade() {
-                sel.hide_context_menu();
-            }
-        });
-
-        sel
-    }
-
-    /// Resets cached page text, pending requests, and active selection for a new document
-    /// generation, then prefetches the visible pages.
-    pub fn document_changed(&self, generation: u64) {
-        self.generation.set(generation);
-        self.texts.borrow_mut().clear();
-        self.text_order.borrow_mut().clear();
-        self.requested.borrow_mut().clear();
-        self.dragging.set(None);
-        self.drag_moved.set(false);
-        self.active.replace(None);
-        self.view.clear_selection();
-        self.hide_context_menu();
-        self.request_visible();
-    }
-
-    /// Stores extracted [`PageText`] for `page` in the bounded LRU cache, evicting the oldest
-    /// page when the cache exceeds [`MAX_CACHED_PAGES`].
-    pub fn page_text_arrived(&self, generation: u64, page: u32, text: Arc<PageText>) {
-        if generation != self.generation.get() {
-            return;
-        }
-        let mut texts = self.texts.borrow_mut();
-        let mut order = self.text_order.borrow_mut();
-        if let Some(pos) = order.iter().position(|&p| p == page) {
-            order.remove(pos);
-        }
-        order.push_back(page);
-        texts.insert(page, text);
-
-        let active_page = self.active.borrow().map(|(p, _, _)| p);
-        while texts.len() > MAX_CACHED_PAGES {
-            // Prefer evicting the oldest page that does not hold the active selection.
-            let evict_idx = order
-                .iter()
-                .position(|&p| Some(p) != active_page)
-                .unwrap_or(0);
-            let Some(evicted) = order.remove(evict_idx) else {
-                break;
-            };
-            texts.remove(&evicted);
-            self.requested.borrow_mut().remove(&evicted);
-        }
-    }
-
-    /// Returns cached [`PageText`] for `page`, requesting it asynchronously if missing.
-    pub fn page_text(&self, page: u32) -> Option<Arc<PageText>> {
-        if let Some(text) = self.texts.borrow().get(&page).cloned() {
-            let mut order = self.text_order.borrow_mut();
-            if let Some(pos) = order.iter().position(|&p| p == page) {
-                order.remove(pos);
-                order.push_back(page);
-            }
-            return Some(text);
-        }
-        if self.generation.get() != 0
-            && page < self.view.page_count()
-            && self.requested.borrow_mut().insert(page)
-        {
-            (self.callbacks.on_request_text)(page);
-        }
-        None
-    }
-
-    /// The currently selected `(page, rects_bp, clean_text)`, if any.
-    pub fn selected_text(&self) -> Option<(u32, Vec<PageRect>, String)> {
-        let (page, start, end) = (*self.active.borrow())?;
-        let text = self.texts.borrow().get(&page).cloned()?;
-        let selected = text.selected_text(start, end);
-        if selected.is_empty() {
-            return None;
-        }
-        let rects = text.selection_rects(start, end);
-        Some((page, rects, selected))
-    }
-
-    /// Copies the active selection to the clipboard and shows a confirmation toast.
-    pub fn copy_selection(&self) -> bool {
-        let Some((_, _, text)) = self.selected_text() else {
-            return false;
-        };
-        if let Some(display) = gdk::Display::default() {
-            display.clipboard().set_text(&text);
-        } else {
-            self.view.clipboard().set_text(&text);
-        }
-        if let Some(state) = self.state.upgrade() {
-            state.toast("Copied to clipboard");
-        }
-        true
-    }
-
-    /// Clears the active selection and any in-progress drag.
-    pub fn clear(&self) {
-        self.dragging.set(None);
-        self.drag_moved.set(false);
-        self.active.replace(None);
-        self.view.clear_selection();
-    }
-
-    // ----- internals -----
-
-    fn set_active(&self, page: u32, a: usize, b: usize, text: &PageText) {
-        let (start, end) = (a.min(b), a.max(b));
-        self.active.replace(Some((page, start, end)));
-        let rects = text.selection_rects(start, end);
-        self.view.set_selection_rects(page, rects);
-    }
-
-    fn request_visible(&self) {
-        if self.view.page_count() == 0 || self.generation.get() == 0 {
-            return;
-        }
-        let mut to_request = Vec::new();
-        {
-            let texts = self.texts.borrow();
-            let mut requested = self.requested.borrow_mut();
-            for page in self.view.visible_pages().take(MAX_CACHED_PAGES) {
-                if !texts.contains_key(&page) && requested.insert(page) {
-                    to_request.push(page);
-                }
-            }
-        }
-        for page in to_request {
-            (self.callbacks.on_request_text)(page);
-        }
-    }
-
-    fn ensure_context_popover(&self) -> gtk::Popover {
-        if let Some(popover) = self.context_popover.borrow().as_ref() {
-            return popover.clone();
-        }
-        let popover = gtk::Popover::builder()
-            .has_arrow(false)
-            .autohide(true)
-            .halign(gtk::Align::Start)
-            .css_classes(["menu", "lemma-pdf-context-menu"])
-            .build();
-        popover.set_parent(&self.view);
-        self.context_popover.replace(Some(popover.clone()));
-        popover
-    }
-
-    fn hide_context_menu(&self) -> bool {
-        if let Some(popover) = self.context_popover.borrow().as_ref()
-            && popover.is_visible()
-        {
-            popover.popdown();
-            return true;
-        }
-        false
-    }
-
-    fn show_context_menu(self: &Rc<Self>, x: f64, y: f64) {
-        let page_pt = self.view.page_point(x, y);
-        let selection = self.selected_text();
-        let hit_highlight = page_pt
-            .and_then(|(page, x_bp, y_bp)| (self.callbacks.on_hit_highlight)(page, x_bp, y_bp));
-        let detected_ref = page_pt.and_then(|(page, x_bp, y_bp)| {
-            let text = self.page_text(page)?;
-            let idx = text.hit_char(x_bp, y_bp)?;
-            (self.callbacks.on_detect_ref)(page, idx)
-        });
-        let import_id = (self.callbacks.on_import_citation)();
-
-        let menu_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .css_classes(["lemma-pdf-context-box"])
-            .build();
-
-        let mut sections = 0usize;
-        let add_separator_if_needed = |menu_box: &gtk::Box, sections: &mut usize| {
-            if *sections > 0 {
-                let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-                sep.set_margin_top(4);
-                sep.set_margin_bottom(4);
-                menu_box.append(&sep);
-            }
-            *sections += 1;
-        };
-
-        // Section 1: Active text selection actions.
-        if let Some((sel_page, sel_rects, sel_text)) = selection {
-            add_separator_if_needed(&menu_box, &mut sections);
-
-            let weak = Rc::downgrade(self);
-            menu_box.append(&menu_button("Copy", move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    sel.copy_selection();
-                }
+            let drag = build! { gtk::GestureDrag; button: 1 };
+            drag.connect_drag_begin(weak_cb!(&sel, |s, g, sx, sy| {
+                s.hide_menu();
+                { let mut d = s.d.borrow_mut(); (d.dragging, d.drag_moved) = (None, false); }
+                let m = g.current_event_state() & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+                if m.is_empty() && !s.hit_link(sx, sy)
+                    && let Some((p, xb, yb)) = s.view.page_point(sx, sy)
+                    && let Some(t) = s.page_text(p) && let Some(a) = t.hit_char(xb, yb)
+                { let mut d = s.d.borrow_mut(); (d.dragging, d.drag_start) = (Some((p, a)), (sx, sy)); }
             }));
-
-            // Compact 4-colour highlight swatch row.
-            let swatch_row = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .spacing(6)
-                .css_classes(["lemma-pdf-context-swatch-row"])
-                .build();
-            let swatch_label = gtk::Label::builder()
-                .label("Highlight")
-                .xalign(0.0)
-                .hexpand(true)
-                .build();
-            swatch_row.append(&swatch_label);
-            for color in HighlightColor::ALL {
-                let btn = gtk::Button::builder()
-                    .tooltip_text(format!("Highlight {}", color.label()))
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat", "lemma-pdf-swatch", swatch_css_class(color)])
-                    .build();
-                let weak = Rc::downgrade(self);
-                let rects = sel_rects.clone();
-                let text = sel_text.clone();
-                btn.connect_clicked(move |_| {
-                    if let Some(sel) = weak.upgrade() {
-                        sel.hide_context_menu();
-                        (sel.callbacks.on_highlight)(
-                            sel_page,
-                            rects.clone(),
-                            text.clone(),
-                            color,
-                            String::new(),
-                        );
-                        sel.clear();
+            drag.connect_drag_update(weak_cb!(&sel, |s, g, ox, oy| {
+                let (p, anchor, sx, sy, claim) = {
+                    let mut d = s.d.borrow_mut();
+                    let Some((p, a)) = d.dragging else { return };
+                    let mut claim = false;
+                    if !d.drag_moved {
+                        if ox.hypot(oy) < DRAG_THRESHOLD { return; }
+                        (d.drag_moved, claim) = (true, true);
                     }
-                });
-                swatch_row.append(&btn);
-            }
-            menu_box.append(&swatch_row);
-
-            let weak = Rc::downgrade(self);
-            let rects = sel_rects.clone();
-            let text = sel_text.clone();
-            menu_box.append(&menu_button("Highlight with Note…", move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    sel.prompt_highlight_note(sel_page, rects.clone(), text.clone());
-                }
-            }));
-
-            let weak = Rc::downgrade(self);
-            let search_query = sel_text.clone();
-            menu_box.append(&menu_button("Search in PDF", move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    (sel.callbacks.on_search_selection)(search_query.clone());
-                }
-            }));
-        }
-
-        // Section 2: Existing highlight under pointer.
-        if let Some(hl_id) = hit_highlight {
-            add_separator_if_needed(&menu_box, &mut sections);
-
-            let weak = Rc::downgrade(self);
-            menu_box.append(&menu_button("Edit Highlight Note…", move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    (sel.callbacks.on_edit_highlight)(hl_id);
-                }
-            }));
-
-            let weak = Rc::downgrade(self);
-            let remove_btn = menu_button("Remove Highlight", move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    (sel.callbacks.on_remove_highlight)(hl_id);
-                }
-            });
-            remove_btn.add_css_class("destructive-action");
-            menu_box.append(&remove_btn);
-        }
-
-        // Section 3: Detected math reference or citation under pointer.
-        if let Some(dref) = &detected_ref {
-            add_separator_if_needed(&menu_box, &mut sections);
-
-            let weak = Rc::downgrade(self);
-            let jump_ref = dref.clone();
-            menu_box.append(&menu_button(&format!("Go to {}", dref.label), move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    (sel.callbacks.on_jump_ref)(&jump_ref);
-                }
-            }));
-
-            let weak = Rc::downgrade(self);
-            let pin_ref = dref.clone();
-            menu_box.append(&menu_button(&format!("Pin {}", dref.label), move || {
-                if let Some(sel) = weak.upgrade() {
-                    sel.hide_context_menu();
-                    (sel.callbacks.on_pin_ref)(&pin_ref);
-                }
-            }));
-        }
-
-        // Section 4: Editor citation & BibTeX import actions.
-        let cite_page = page_pt
-            .map(|(p, _, _)| p)
-            .or_else(|| self.active.borrow().map(|(p, _, _)| p));
-        if cite_page.is_some() || import_id.is_some() {
-            add_separator_if_needed(&menu_box, &mut sections);
-
-            if let Some(page) = cite_page {
-                let ref_label = detected_ref.as_ref().map(|r| r.label.clone());
-                let title = match &ref_label {
-                    Some(label) => format!("Cite {label} in Editor"),
-                    None => "Cite in Editor".to_string(),
+                    (p, a, d.drag_start.0, d.drag_start.1, claim)
                 };
-                let weak = Rc::downgrade(self);
-                menu_box.append(&menu_button(&title, move || {
-                    if let Some(sel) = weak.upgrade() {
-                        sel.hide_context_menu();
-                        (sel.callbacks.on_cite_selection)(page, ref_label.clone());
+                if claim { g.set_state(gtk::EventSequenceState::Claimed); }
+                if let Some((hp, xb, yb)) = s.view.page_point(sx + ox, sy + oy) && hp == p
+                    && let Some(t) = s.page_text(p)
+                    && let Some(end) = t.hit_char(xb, yb).or_else(|| nearest_char_for_drag(&t, xb, yb))
+                { s.set_active(p, anchor, end, &t); }
+            }));
+            drag.connect_drag_end(weak_cb!(&sel, |s, _g, _x, _y| { let mut d = s.d.borrow_mut(); (d.dragging, d.drag_moved) = (None, false); }));
+            view.add_controller(drag);
+
+            let click = build! { gtk::GestureClick; button: 0 };
+            click.connect_pressed(weak_cb!(&sel, |s, g, n, x, y| match g.current_button() {
+                3 if n == 1 => { s.view.grab_focus(); g.set_state(gtk::EventSequenceState::Claimed); s.show_menu(x, y); }
+                1 => {
+                    s.hide_menu();
+                    let m = g.current_event_state() & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+                    if !m.is_empty() || s.hit_link(x, y) { return; }
+                    if n == 1 { s.clear(); }
+                    else if let Some((p, xb, yb)) = s.view.page_point(x, y)
+                        && let Some(t) = s.page_text(p) && let Some(i) = t.hit_char(xb, yb)
+                    {
+                        let (a, b) = if n == 2 { t.word_span_at(i) } else { t.line_span_at(i) };
+                        s.set_active(p, a, b, &t);
+                        g.set_state(gtk::EventSequenceState::Claimed);
                     }
-                }));
-            }
-
-            if let Some(id) = import_id {
-                let short = truncate_label(&id, 28);
-                let weak = Rc::downgrade(self);
-                menu_box.append(&menu_button(
-                    &format!("Import BibTeX ({short})"),
-                    move || {
-                        if let Some(sel) = weak.upgrade() {
-                            sel.hide_context_menu();
-                            (sel.callbacks.on_run_import_citation)(id.clone());
-                        }
-                    },
-                ));
-            }
-        }
-
-        if sections == 0 {
-            return;
-        }
-
-        let popover = self.ensure_context_popover();
-        popover.set_child(Some(&menu_box));
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(
-            x.round() as i32,
-            y.round() as i32,
-            1,
-            1,
-        )));
-        popover.popup();
-    }
-
-    fn prompt_highlight_note(
-        self: &Rc<Self>,
-        page: u32,
-        rects: Vec<PageRect>,
-        selected_text: String,
-    ) {
-        let chosen = Rc::new(Cell::new(HighlightColor::Yellow));
-        let swatch_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk::Align::Center)
-            .build();
-        let mut first: Option<gtk::ToggleButton> = None;
-        for color in HighlightColor::ALL {
-            let toggle = gtk::ToggleButton::builder()
-                .tooltip_text(color.label())
-                .active(color == HighlightColor::Yellow)
-                .css_classes(["flat", "lemma-pdf-swatch", swatch_css_class(color)])
-                .build();
-            if let Some(group) = &first {
-                toggle.set_group(Some(group));
-            } else {
-                first = Some(toggle.clone());
-            }
-            let chosen_ref = chosen.clone();
-            toggle.connect_toggled(move |btn| {
-                if btn.is_active() {
-                    chosen_ref.set(color);
                 }
+                _ => {}
+            }));
+            view.add_controller(click);
+
+            let (keys, w) = (gtk::EventControllerKey::new(), Rc::downgrade(&sel));
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                let Some(s) = w.upgrade() else { return glib::Propagation::Proceed };
+                let m = mods & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
+                let handled = (m == gdk::ModifierType::CONTROL_MASK && matches!(key, gdk::Key::c | gdk::Key::C) && s.copy_selection())
+                    || (key == gdk::Key::Escape && m.is_empty() && (s.hide_menu() || s.clear_if_active()));
+                if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed }
             });
-            swatch_row.append(&toggle);
-        }
-
-        let entry = gtk::Entry::builder()
-            .placeholder_text("Optional note…")
-            .hexpand(true)
-            .build();
-
-        let content = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(10)
-            .build();
-        content.append(&swatch_row);
-        content.append(&entry);
-
-        let dialog = adw::AlertDialog::builder()
-            .heading("Highlight with Note")
-            .close_response("cancel")
-            .default_response("save")
-            .build();
-        dialog.add_responses(&[("cancel", "_Cancel"), ("save", "_Highlight")]);
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-        dialog.set_extra_child(Some(&content));
-        dialog.set_focus(Some(&entry));
-
-        let weak = Rc::downgrade(self);
-        let entry_ref = entry.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response == "save"
-                && let Some(sel) = weak.upgrade()
-            {
-                let note = entry_ref.text().trim().to_string();
-                (sel.callbacks.on_highlight)(
-                    page,
-                    rects.clone(),
-                    selected_text.clone(),
-                    chosen.get(),
-                    note,
-                );
-                sel.clear();
+            view.add_controller(keys);
+            view.connect_changed(weak_cb!(&sel, |s, _v| { s.hide_menu(); s.request_visible(); }));
+            view.connect_unmap(weak_cb!(&sel, |s, _v| { s.hide_menu(); }));
+            sel
+        };
+        pub fn document_changed(&self, g: u64) = {
+            { let mut d = self.d.borrow_mut(); d.doc_gen = g; d.texts.0.retain(|_| false); d.req.clear(); }
+            self.clear();
+            self.hide_menu();
+            self.request_visible();
+        };
+        pub fn page_text_arrived(&self, g: u64, page: u32, text: Arc<PageText>) = {
+            let mut d = self.d.borrow_mut();
+            if g != d.doc_gen { return; }
+            with(d.active.filter(|&(p, _, _)| p != page), |(p, _, _)| { d.texts.0.get(&p); });
+            for p in d.texts.0.insert(page, text, 1) { d.req.remove(&p); }
+        };
+        pub fn page_text(&self, page: u32) -> Option<Arc<PageText>> = {
+            let ask = {
+                let mut d = self.d.borrow_mut();
+                if let Some(t) = d.texts.0.get(&page).cloned() { return Some(t); }
+                d.doc_gen != 0 && page < self.view.page_count() && d.req.insert(page)
+            };
+            if ask { with(self.host.upgrade(), |h| h.send(PdfCmd::PageText { page })); }
+            None
+        };
+        pub fn selected_text(&self) -> Option<(u32, Vec<PageRect>, String)> = {
+            let mut d = self.d.borrow_mut();
+            let (p, a, b) = d.active?;
+            let t = d.texts.0.get(&p).cloned()?;
+            let s = t.selected_text(a, b);
+            (!s.is_empty()).then(|| (p, t.selection_rects(a, b), s))
+        };
+        pub fn copy_selection(&self) -> bool = {
+            let Some((_, _, text)) = self.selected_text() else { return false };
+            copy_text(Some(&self.view), &text);
+            with(self.state.upgrade(), |s| s.toast("Copied to clipboard"));
+            true
+        };
+        pub fn clear(&self) = {
+            { let mut d = self.d.borrow_mut(); (d.dragging, d.drag_moved, d.active) = (None, false, None); }
+            self.view.clear_selection();
+        };
+        fn clear_if_active(&self) -> bool = { let has = self.d.borrow().active.is_some() || self.view.has_selection(); if has { self.clear(); } has };
+        fn hit_link(&self, x: f64, y: f64) -> bool = self.host.upgrade().is_some_and(|h| h.links.get().is_some_and(|l| l.has_interactive_hit(x, y)));
+        fn set_active(&self, page: u32, a: usize, b: usize, t: &PageText) = {
+            let (s, e) = (a.min(b), a.max(b));
+            self.d.borrow_mut().active = Some((page, s, e));
+            self.view.set_selection_rects(page, t.selection_rects(s, e));
+        };
+        fn request_visible(&self) = {
+            let pages: Vec<u32> = {
+                let mut d = self.d.borrow_mut();
+                if self.view.page_count() == 0 || d.doc_gen == 0 { return; }
+                self.view.visible_pages().take(MAX_CACHED_PAGES).filter(|&p| d.texts.0.get(&p).is_none() && d.req.insert(p)).collect()
+            };
+            with(self.host.upgrade(), |h| for page in pages { h.send(PdfCmd::PageText { page }); });
+        };
+        fn hide_menu(&self) -> bool = {
+            let pop = self.d.borrow().popover.clone();
+            if let Some(p) = pop.filter(|p| p.is_visible()) { p.popdown(); return true; }
+            false
+        };
+        fn add_btn(self: &Rc<Self>, m: &gtk::Box, title: &str, destr: bool, f: impl Fn(&Rc<Self>, &Rc<PdfInner>) + 'static) = {
+            let (l, b) = (lbl(title, &[]), gtk::Button::new());
+            set! { l => set_xalign(0.0), set_hexpand(true) };
+            let cls: &[&str] = if destr { &["flat", "lemma-pdf-context-item", "destructive-action"] } else { &["flat", "lemma-pdf-context-item"] };
+            set! { b => set_child(Some(&l)), set_css_classes(cls) };
+            b.connect_clicked(weak_cb!(self, |s, _b| { s.hide_menu(); with(s.host.upgrade(), |h| f(&s, &h)); }));
+            m.append(&b);
+        };
+        fn show_menu(self: &Rc<Self>, x: f64, y: f64) = {
+            let Some(host) = self.host.upgrade() else { return };
+            let (pt, sel) = (self.view.page_point(x, y), self.selected_text());
+            let hit_hl = pt.and_then(|(p, xb, yb)| host.annotations.borrow().hit_highlight(p, xb, yb).map(|h| h.id));
+            let det = pt.and_then(|(p, xb, yb)| host.links.get()?.detected_ref_at(p, self.page_text(p)?.hit_char(xb, yb)?).map(|(d, _)| d));
+            let (import_id, menu, mut secs) = (host.first_import_id(), vbox(2, &["lemma-pdf-context-box"]), 0usize);
+            let sep = |m: &gtk::Box, n: &mut usize| {
+                if *n > 0 { let s = gtk::Separator::new(gtk::Orientation::Horizontal); set! { s => set_margin_top(4), set_margin_bottom(4) }; m.append(&s); }
+                *n += 1;
+            };
+            if let Some((sp, rects, text)) = sel {
+                sep(&menu, &mut secs);
+                self.add_btn(&menu, "Copy", false, |s, _| { s.copy_selection(); });
+                let (row, hl) = (hbox(6, &["lemma-pdf-context-swatch-row"]), lbl("Highlight", &[]));
+                set! { hl => set_xalign(0.0), set_hexpand(true) };
+                row.append(&hl);
+                for c in HighlightColor::ALL {
+                    let b = gtk::Button::new();
+                    set! { b => set_tooltip_text(Some(&format!("Highlight {}", c.label()))), set_valign(gtk::Align::Center), set_css_classes(&["flat", "lemma-pdf-swatch", swatch_css_class(c)]) };
+                    let (r, t) = (rects.clone(), text.clone());
+                    b.connect_clicked(weak_cb!(self, |s, _b| {
+                        s.hide_menu();
+                        with(s.host.upgrade(), |h| h.add_highlight(sp, r.clone(), t.clone(), c, String::new()));
+                        s.clear();
+                    }));
+                    row.append(&b);
+                }
+                menu.append(&row);
+                let (r, t) = (rects, text.clone());
+                self.add_btn(&menu, "Highlight with Note…", false, move |s, _| s.prompt_note(sp, r.clone(), t.clone()));
+                self.add_btn(&menu, "Search in PDF", false, move |_, h| with(h.state.upgrade(), |s| super::search::search_now(&s, &text)));
             }
-        });
-
-        let parent: Option<gtk::Widget> = self
-            .view
-            .root()
-            .map(|r| r.upcast())
-            .or_else(|| self.state.upgrade().map(|s| s.window.clone().upcast()));
-        dialog.present(parent.as_ref());
+            if let Some(id) = hit_hl {
+                sep(&menu, &mut secs);
+                self.add_btn(&menu, "Edit Highlight Note…", false, move |_, h| h.edit_highlight_dialog(id));
+                self.add_btn(&menu, "Remove Highlight", true, move |_, h| h.remove_highlight(id));
+            }
+            if let Some(r) = &det {
+                sep(&menu, &mut secs);
+                let (j, p) = (r.clone(), r.clone());
+                self.add_btn(&menu, &format!("Go to {}", r.label), false, move |_, h| h.jump_or_pin_ref(&j, false));
+                self.add_btn(&menu, &format!("Pin {}", r.label), false, move |_, h| h.jump_or_pin_ref(&p, true));
+            }
+            let cp = pt.map(|(p, _, _)| p).or_else(|| self.d.borrow().active.map(|(p, _, _)| p));
+            if cp.is_some() || import_id.is_some() {
+                sep(&menu, &mut secs);
+                if let Some(p) = cp {
+                    let lb = det.as_ref().map(|r| r.label.clone());
+                    let ttl = lb.as_ref().map_or_else(|| "Cite in Editor".into(), |l| format!("Cite {l} in Editor"));
+                    self.add_btn(&menu, &ttl, false, move |_, h| h.cite_label(&lb.clone().unwrap_or_else(|| format!("p. {}", p + 1))));
+                }
+                if let Some(id) = import_id {
+                    let ttl = format!("Import BibTeX ({})", truncate_ellipsis(&id, 28));
+                    self.add_btn(&menu, &ttl, false, move |_, h| h.run_import_citation(&id));
+                }
+            }
+            if secs == 0 { return; }
+            let pop = {
+                let mut d = self.d.borrow_mut();
+                d.popover.get_or_insert_with(|| {
+                    let p = build! { gtk::Popover; has_arrow: false, autohide: true, halign: gtk::Align::Start, css_classes: ["menu", "lemma-pdf-context-menu"] };
+                    p.set_parent(&self.view);
+                    p
+                }).clone()
+            };
+            set! { pop => set_child(Some(&menu)), set_pointing_to(Some(&gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1))), popup() };
+        };
+        fn prompt_note(self: &Rc<Self>, page: u32, rects: Vec<PageRect>, text: String) = {
+            let (chosen, row, mut first) = (Rc::new(Cell::new(HighlightColor::Yellow)), hbox(8, &[]), None::<gtk::ToggleButton>);
+            row.set_halign(gtk::Align::Center);
+            for c in HighlightColor::ALL {
+                let t = gtk::ToggleButton::new();
+                set! { t => set_tooltip_text(Some(c.label())), set_active(c == HighlightColor::Yellow), set_css_classes(&["flat", "lemma-pdf-swatch", swatch_css_class(c)]) };
+                if let Some(g) = &first { t.set_group(Some(g)); } else { first = Some(t.clone()); }
+                let ch = chosen.clone();
+                t.connect_toggled(move |b| if b.is_active() { ch.set(c); });
+                row.append(&t);
+            }
+            let (entry, content) = (build! { gtk::Entry; placeholder_text: "Optional note…", hexpand: true }, vbox(10, &[]));
+            pack!(content, row, entry);
+            let dlg = alert("Highlight with Note", None, Some(&content), &[("cancel", "_Cancel"), ("save", "_Highlight")], "save", "save", None);
+            dlg.set_focus(Some(&entry));
+            dlg.connect_response(None, weak_cb!(self, |s, _d, resp| if resp == "save" {
+                with(s.host.upgrade(), |h| h.add_highlight(page, rects.clone(), text.clone(), chosen.get(), entry.text().trim().into()));
+                s.clear();
+            }));
+            let par: Option<gtk::Widget> = self.view.root().map(|r| r.upcast()).or_else(|| self.state.upgrade().map(|s| s.window.clone().upcast()));
+            dlg.present(par.as_ref());
+        };
     }
 }
 
-fn menu_button(label: &str, on_click: impl Fn() + 'static) -> gtk::Button {
-    let lbl = gtk::Label::builder()
-        .label(label)
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let btn = gtk::Button::builder()
-        .child(&lbl)
-        .css_classes(["flat", "lemma-pdf-context-item"])
-        .build();
-    btn.connect_clicked(move |_| on_click());
-    btn
-}
-
-fn swatch_css_class(color: HighlightColor) -> &'static str {
-    match color {
-        HighlightColor::Yellow => "lemma-pdf-swatch-yellow",
-        HighlightColor::Green => "lemma-pdf-swatch-green",
-        HighlightColor::Blue => "lemma-pdf-swatch-blue",
-        HighlightColor::Pink => "lemma-pdf-swatch-pink",
-    }
-}
-
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// Nearest character index on `text` for drag selection when the pointer leaves the tight
-/// [`PageText::hit_char`] tolerance (for instance into page margins or gaps between paragraphs).
-fn nearest_char_for_drag(text: &PageText, x_bp: f64, y_bp: f64) -> Option<usize> {
-    if !text.has_boxes() || text.lines.is_empty() || !x_bp.is_finite() || !y_bp.is_finite() {
-        return None;
-    }
-    let best_line = text
-        .lines
-        .iter()
-        .filter(|l| l.bbox.2 > l.bbox.0 && l.bbox.3 > l.bbox.1)
-        .min_by(|a, b| {
-            let dy_a = interval_dist(y_bp, a.bbox.1, a.bbox.3);
-            let dy_b = interval_dist(y_bp, b.bbox.1, b.bbox.3);
-            let dx_a = interval_dist(x_bp, a.bbox.0, a.bbox.2);
-            let dx_b = interval_dist(x_bp, b.bbox.0, b.bbox.2);
-            dy_a.total_cmp(&dy_b).then_with(|| dx_a.total_cmp(&dx_b))
+methods! {
+    fn nearest_char_for_drag(text: &PageText, x: f64, y: f64) -> Option<usize> = {
+        if !text.has_boxes() || text.lines.is_empty() || !x.is_finite() || !y.is_finite() { return None; }
+        let dist = |v: f64, lo: f64, hi: f64| if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 };
+        let line = text.lines.iter().filter(|l| l.bbox.2 > l.bbox.0 && l.bbox.3 > l.bbox.1).min_by(|a, b| {
+            dist(y, a.bbox.1, a.bbox.3).total_cmp(&dist(y, b.bbox.1, b.bbox.3))
+                .then_with(|| dist(x, a.bbox.0, a.bbox.2).total_cmp(&dist(x, b.bbox.0, b.bbox.2)))
         })?;
-    if x_bp <= best_line.bbox.0 {
-        return Some(best_line.start);
-    }
-    if x_bp >= best_line.bbox.2 {
-        return Some(best_line.end.saturating_sub(1).max(best_line.start));
-    }
-    (best_line.start..best_line.end)
-        .filter(|&i| {
-            let b = text.boxes[i];
-            b.2 > b.0 || b.3 > b.1
-        })
-        .min_by(|&i, &j| {
-            let bi = text.boxes[i];
-            let bj = text.boxes[j];
-            let ci = 0.5 * (bi.0 + bi.2);
-            let cj = 0.5 * (bj.0 + bj.2);
-            (x_bp - ci).abs().total_cmp(&(x_bp - cj).abs())
-        })
-        .or(Some(best_line.start))
-}
-
-fn interval_dist(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo {
-        lo - v
-    } else if v > hi {
-        v - hi
-    } else {
-        0.0
-    }
+        if x <= line.bbox.0 { return Some(line.start); }
+        if x >= line.bbox.2 { return Some(line.end.saturating_sub(1).max(line.start)); }
+        (line.start..line.end)
+            .filter(|&i| text.boxes[i].2 > text.boxes[i].0 || text.boxes[i].3 > text.boxes[i].1)
+            .min_by(|&i, &j| (x - 0.5 * (text.boxes[i].0 + text.boxes[i].2)).abs().total_cmp(&(x - 0.5 * (text.boxes[j].0 + text.boxes[j].2)).abs()))
+            .or(Some(line.start))
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_page_text() -> PageText {
-        let mut chars = Vec::new();
-        let mut boxes = Vec::new();
+    #[test]
+    fn nearest_char_and_truncate() {
+        let (mut chars, mut boxes) = (Vec::new(), Vec::new());
         for (row, line) in ["Hello world", "Second line"].iter().enumerate() {
             let y1 = 100.0 + row as f64 * 20.0;
-            let y2 = y1 + 10.0;
             for (col, ch) in line.chars().enumerate() {
-                let x1 = 50.0 + col as f64 * 6.0;
                 chars.push(ch);
-                boxes.push((x1, y1, x1 + 6.0, y2));
+                boxes.push((
+                    50.0 + col as f64 * 6.0,
+                    y1,
+                    56.0 + col as f64 * 6.0,
+                    y1 + 10.0,
+                ));
             }
             if row == 0 {
                 chars.push('\n');
                 boxes.push((0.0, 0.0, 0.0, 0.0));
             }
         }
-        PageText::from_parts(chars, boxes)
-    }
-
-    #[test]
-    fn nearest_char_for_drag_handles_margins_and_gaps() {
-        let text = sample_page_text();
-        // Far left margin of line 0 -> first char of line 0 ('H', index 0).
-        assert_eq!(nearest_char_for_drag(&text, 5.0, 105.0), Some(0));
-        // Far right margin of line 0 -> last char of line 0 ('d', index 10).
-        assert_eq!(nearest_char_for_drag(&text, 500.0, 105.0), Some(10));
-        // Below line 1, right margin -> last char of line 1 ('e', index 22).
-        assert_eq!(nearest_char_for_drag(&text, 500.0, 200.0), Some(22));
-        // Left margin of line 1 -> first char of line 1 ('S', index 12).
-        assert_eq!(nearest_char_for_drag(&text, 10.0, 125.0), Some(12));
-    }
-
-    #[test]
-    fn truncate_label_respects_char_limit() {
-        assert_eq!(truncate_label("arXiv:2301.01234", 28), "arXiv:2301.01234");
+        let t = PageText::from_parts(chars, boxes);
         assert_eq!(
-            truncate_label("10.1007/very-long-doi-identifier-string", 12),
+            (
+                nearest_char_for_drag(&t, 5.0, 105.0),
+                nearest_char_for_drag(&t, 500.0, 105.0),
+                nearest_char_for_drag(&t, 500.0, 200.0),
+                nearest_char_for_drag(&t, 10.0, 125.0)
+            ),
+            (Some(0), Some(10), Some(22), Some(12)),
+        );
+        assert_eq!(
+            truncate_ellipsis("10.1007/very-long-doi-identifier-string", 12),
             "10.1007/ver…"
         );
     }

@@ -28,6 +28,7 @@ pub mod review_ui;
 pub mod saver;
 pub mod settings;
 pub mod testmode;
+pub mod ui;
 pub mod window;
 pub mod workspace;
 

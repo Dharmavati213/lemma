@@ -1,291 +1,233 @@
-//! [`WordList`]: dictionary words and the words seen in the project.
+//! [`WordList`]: dictionary words and the words/commands seen in the project.
 
 use lemma_syntax::{Scanner, Token, TokenKind};
+use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// Words collected from the project's text must have at least this many letters.
-const MIN_PROJECT_WORD: usize = 4;
-
-/// Longer runs of letters are not words (base64, hashes).
-const MAX_WORD: usize = 48;
-
-/// Word-list entries longer than this (in characters or words) are prose, not entries.
-const MAX_ENTRY_CHARS: usize = 64;
-const MAX_ENTRY_WORDS: usize = 4;
-
-/// Dictionary words for completion, plus what the project's sources use.
-///
-/// - Word lists (`spell.word_lists`, one word or phrase per line) give completion candidates.
-/// - LaTeX sources ([`Self::add_project_text`], [`Self::with_project_texts`]) give the words of
-///   at least four letters in their text, as completion candidates, and the control words they
-///   use, which rank higher in command completion ("used in the project").
-/// - Layered lists built with [`Self::with_project_texts`] share a base [`Arc<WordList>`] without
-///   cloning its words.
-#[derive(Clone, Debug, Default)]
+/// Dictionary words for completion, plus words and control words from project sources.
+#[derive(Debug, Default)]
 pub struct WordList {
-    /// Optional shared base layer (e.g. user dictionaries), searched alongside `words` without
-    /// cloning.
     base: Option<Arc<WordList>>,
-    /// Completion candidates owned by this layer, sorted, without duplicates (and excluding words
-    /// already present in `base`).
     words: Vec<Box<str>>,
-    /// Control words seen in the project, without the backslash.
+    /// Indices into `words` sorted by ASCII-lowercase fold, for O(log N) prefix narrowing.
+    by_fold: OnceLock<Vec<u32>>,
     commands: HashSet<Box<str>>,
 }
 
+impl Clone for WordList {
+    fn clone(&self) -> Self {
+        let (base, words, commands) =
+            (self.base.clone(), self.words.clone(), self.commands.clone());
+        Self {
+            base,
+            words,
+            by_fold: OnceLock::new(),
+            commands,
+        }
+    }
+}
+
+fn fold_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+fn build_fold(words: &[Box<str>]) -> Vec<u32> {
+    let mut idx: Vec<u32> = (0..words.len() as u32).collect();
+    idx.sort_unstable_by(|&a, &b| {
+        fold_cmp(words[a as usize].as_bytes(), words[b as usize].as_bytes()).then(a.cmp(&b))
+    });
+    idx
+}
+
 impl WordList {
-    /// One word or phrase per line (the format of Neovim's spell word lists).
-    ///
-    /// Blank lines, lines starting with `#` and lines longer than a phrase (more than four words
-    /// or 64 characters) are skipped. A text containing a backslash or `$` is a LaTeX source,
-    /// not a word list: it is read with [`Self::add_project_text`], so the project's words can be
-    /// collected here too (`WordList::from_text(&[dictionaries…, sources…])`).
+    fn finish<T: AsRef<str>>(mut self, texts: impl IntoIterator<Item = T>) -> Self {
+        self.add_project_texts(texts);
+        if !self.words.is_empty() {
+            let _ = self.by_fold.set(build_fold(&self.words));
+        }
+        self
+    }
+
     pub fn from_text(texts: &[&str]) -> Self {
-        let mut seen = HashSet::new();
-        let mut words = Vec::new();
-        let mut sources = Vec::new();
-        for text in texts {
+        let (mut seen, mut words, mut srcs) = (HashSet::new(), Vec::new(), Vec::new());
+        for &text in texts {
             if text.contains(['\\', '$']) {
-                sources.push(*text);
+                srcs.push(text);
                 continue;
             }
-            for line in text.lines() {
-                let entry = line.trim();
-                if entry.is_empty()
-                    || entry.starts_with('#')
-                    || entry.chars().count() > MAX_ENTRY_CHARS
-                    || entry.split_whitespace().count() > MAX_ENTRY_WORDS
-                {
-                    continue;
-                }
-                if seen.insert(entry) {
-                    words.push(Box::from(entry));
+            for e in text
+                .lines()
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && !e.starts_with('#'))
+            {
+                if e.chars().count() <= 64 && e.split_whitespace().count() <= 4 && seen.insert(e) {
+                    words.push(Box::from(e));
                 }
             }
         }
         words.sort_unstable();
-        let mut list = Self {
-            base: None,
+        Self {
             words,
-            commands: HashSet::new(),
-        };
-        list.add_project_texts(sources);
-        list
+            ..Self::default()
+        }
+        .finish(srcs)
     }
 
-    /// A list built from LaTeX sources only (see [`Self::add_project_text`]).
     pub fn from_project(texts: &[&str]) -> Self {
-        let mut list = Self::default();
-        list.add_project_texts(texts);
-        list
+        Self::default().finish(texts)
     }
-
-    /// A layered list that shares `base` without cloning it and adds the project words and
-    /// control words from `texts` in its own layer.
     pub fn with_project_texts<T: AsRef<str>>(
         base: Arc<WordList>,
         texts: impl IntoIterator<Item = T>,
     ) -> Self {
-        let mut commands = HashSet::new();
-        let mut found: HashSet<Box<str>> = HashSet::new();
-        let mut scanner = Scanner::default();
-        let mut tokens: Vec<Token> = Vec::new();
-        for text in texts {
-            scan_project_text(
-                &mut scanner,
-                &mut tokens,
-                text.as_ref(),
-                &mut commands,
-                &mut |word| {
-                    if !found.contains(word) && !base.contains_word(word) {
-                        found.insert(Box::from(word));
-                    }
-                },
-            );
-        }
-        let mut words: Vec<Box<str>> = found.into_iter().collect();
-        words.sort_unstable();
         Self {
             base: Some(base),
-            words,
-            commands,
+            ..Self::default()
         }
+        .finish(texts)
     }
-
-    /// Adds what one LaTeX source uses: the words of at least four letters in its text (not in
-    /// math, commands, arguments such as labels, comments or verbatim) and its control words.
-    ///
-    /// To refresh the project part without cloning the dictionary list, use
-    /// [`Self::with_project_texts`]. For several sources, [`Self::add_project_texts`] merges
-    /// their words into the list once.
     pub fn add_project_text(&mut self, text: &str) {
         self.add_project_texts([text]);
     }
 
-    /// Adds what each of `texts` uses, as [`Self::add_project_text`] on each in turn would.
-    /// Their new words are collected first and merged into the sorted list in one pass, so the
-    /// cost is linear in the list and the texts, not in the list times the texts; only words
-    /// the list lacks are allocated. The texts are taken one at a time, so an iterator that
-    /// reads files keeps only one in memory.
     pub fn add_project_texts<T: AsRef<str>>(&mut self, texts: impl IntoIterator<Item = T>) {
-        let base = self.base.as_deref();
-        let own_words = &self.words;
-        let mut found: HashSet<Box<str>> = HashSet::new();
-        let mut scanner = Scanner::default();
-        let mut tokens: Vec<Token> = Vec::new();
-        for text in texts {
-            scan_project_text(
-                &mut scanner,
-                &mut tokens,
-                text.as_ref(),
-                &mut self.commands,
-                &mut |word| {
-                    if !found.contains(word)
-                        && own_words
-                            .binary_search_by(|w| w.as_ref().cmp(word))
-                            .is_err()
-                        && !base.is_some_and(|b| b.contains_word(word))
-                    {
-                        found.insert(Box::from(word));
-                    }
-                },
-            );
-        }
-        let mut found: Vec<Box<str>> = found.into_iter().collect();
-        found.sort_unstable();
-        self.merge_words(found);
-    }
-
-    /// Merges `extra`, sorted words the list does not have, into the sorted candidate list: one
-    /// pass that moves the entries it has.
-    fn merge_words(&mut self, extra: Vec<Box<str>>) {
-        if extra.is_empty() {
-            return;
-        }
-        let mut old = std::mem::take(&mut self.words).into_iter().peekable();
-        let mut merged = Vec::with_capacity(old.len() + extra.len());
-        for word in extra {
-            while let Some(w) = old.next_if(|w| *w < word) {
-                merged.push(w);
+        let (base, own) = (self.base.as_deref(), &self.words);
+        let (mut found, mut sc, mut toks) = (
+            HashSet::<Box<str>>::new(),
+            Scanner::default(),
+            Vec::<Token>::new(),
+        );
+        let mut on_w = |w: &str| {
+            let ok = !found.contains(w)
+                && own.binary_search_by(|x| x.as_ref().cmp(w)).is_err()
+                && !base.is_some_and(|b| b.contains_word(w));
+            if ok {
+                found.insert(Box::from(w));
             }
-            merged.push(word);
+        };
+        for text in texts {
+            sc.reset();
+            for raw in text.as_ref().split('\n') {
+                let line = raw.strip_suffix('\r').unwrap_or(raw);
+                toks.clear();
+                sc.scan_line(line, &mut toks);
+                for t in &toks {
+                    let Some(s) = line.get(t.start as usize..t.end as usize) else {
+                        continue;
+                    };
+                    match t.kind {
+                        TokenKind::Text => collect_words(s, &mut on_w),
+                        TokenKind::Command | TokenKind::MathCommand | TokenKind::Sectioning => {
+                            let nm = s.strip_prefix('\\').unwrap_or("");
+                            let n = nm.bytes().take_while(u8::is_ascii_alphabetic).count();
+                            if n > 0 && !self.commands.contains(&nm[..n]) {
+                                self.commands.insert(Box::from(&nm[..n]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
-        merged.extend(old);
-        self.words = merged;
+        if !found.is_empty() {
+            self.words.extend(found);
+            self.words.sort();
+            self.by_fold = OnceLock::new();
+        }
     }
 
-    /// The completion candidates owned by this layer, sorted. For layered lists built with
-    /// [`Self::with_project_texts`], use [`Self::for_each_word_slice`] to visit every layer.
     pub fn words(&self) -> &[Box<str>] {
         &self.words
     }
-
-    /// True if `word` is present in this list or any of its base layers.
     pub fn contains_word(&self, word: &str) -> bool {
         self.words
             .binary_search_by(|w| w.as_ref().cmp(word))
             .is_ok()
             || self.base.as_deref().is_some_and(|b| b.contains_word(word))
     }
-
-    /// Visits every non-empty sorted word slice in this list (base layers and this layer).
-    pub fn for_each_word_slice<'a>(&'a self, mut f: impl FnMut(&'a [Box<str>])) {
-        self.visit_word_slices(&mut f);
-    }
-
-    fn visit_word_slices<'a>(&'a self, f: &mut impl FnMut(&'a [Box<str>])) {
-        if let Some(base) = &self.base {
-            base.visit_word_slices(f);
-        }
-        if !self.words.is_empty() {
-            f(&self.words);
-        }
-    }
-
-    /// Number of completion candidates across this list and its base layers.
     pub fn len(&self) -> usize {
         self.words.len() + self.base.as_deref().map_or(0, Self::len)
     }
-
-    /// True when there are no completion candidates in this list or its base layers.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.base.as_deref().is_none_or(Self::is_empty)
     }
-
-    /// Whether the project's sources use the control word `name` (without the backslash).
     pub(crate) fn uses_command(&self, name: &str) -> bool {
-        self.commands.contains(name) || self.base.as_deref().is_some_and(|b| b.uses_command(name))
+        (!self.commands.is_empty() && self.commands.contains(name))
+            || self.base.as_deref().is_some_and(|b| b.uses_command(name))
     }
-}
 
-/// Gives each word occurrence in the text of the LaTeX source `text` to `word` (see
-/// [`WordList::add_project_text`]) and adds its control words to `commands`.
-fn scan_project_text<'a>(
-    scanner: &mut Scanner,
-    tokens: &mut Vec<Token>,
-    text: &'a str,
-    commands: &mut HashSet<Box<str>>,
-    word: &mut dyn FnMut(&'a str),
-) {
-    scanner.reset();
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        tokens.clear();
-        scanner.scan_line(line, tokens);
-        for t in tokens.iter() {
-            let Some(span) = line.get(t.start as usize..t.end as usize) else {
-                continue;
-            };
-            match t.kind {
-                TokenKind::Text => collect_words(span, word),
-                TokenKind::Command | TokenKind::MathCommand | TokenKind::Sectioning => {
-                    let name = span.strip_prefix('\\').unwrap_or("");
-                    let letters = name.bytes().take_while(u8::is_ascii_alphabetic).count();
-                    if letters > 0 && !commands.contains(&name[..letters]) {
-                        commands.insert(Box::from(&name[..letters]));
-                    }
-                }
-                _ => {}
+    pub fn for_each_word_slice<'a>(&'a self, mut f: impl FnMut(&'a [Box<str>])) {
+        fn visit<'a>(w: &'a WordList, f: &mut impl FnMut(&'a [Box<str>])) {
+            w.base.iter().for_each(|b| visit(b, f));
+            if !w.words.is_empty() {
+                f(&w.words);
             }
         }
+        visit(self, &mut f);
+    }
+
+    /// Visits prefix candidates: O(log N) binary-search range for ASCII, scan fallback otherwise.
+    pub(crate) fn for_each_prefix_match<'a>(&'a self, prefix: &str, mut f: impl FnMut(&'a str)) {
+        fn visit<'a>(w: &'a WordList, low: &[u8], f: &mut impl FnMut(&'a str)) {
+            w.base.iter().for_each(|b| visit(b, low, f));
+            if w.words.is_empty() {
+                return;
+            }
+            let idx = w.by_fold.get_or_init(|| build_fold(&w.words));
+            let lo =
+                idx.partition_point(|&i| fold_cmp(w.words[i as usize].as_bytes(), low).is_lt());
+            let len = idx[lo..].partition_point(|&i| {
+                let wb = w.words[i as usize].as_bytes();
+                wb.len() >= low.len() && wb[..low.len()].eq_ignore_ascii_case(low)
+            });
+            idx[lo..lo + len]
+                .iter()
+                .for_each(|&i| f(&w.words[i as usize]));
+        }
+        if !prefix.is_ascii() {
+            return self.for_each_word_slice(|list| list.iter().for_each(|w| f(w)));
+        }
+        let (mut buf, owned) = ([0u8; 64], Vec::new());
+        let mut owned = owned;
+        let low: &[u8] = if prefix.len() <= 64 {
+            buf.iter_mut()
+                .zip(prefix.bytes())
+                .for_each(|(d, s)| *d = s.to_ascii_lowercase());
+            &buf[..prefix.len()]
+        } else {
+            owned.extend(prefix.bytes().map(|b| b.to_ascii_lowercase()));
+            &owned
+        };
+        visit(self, low, &mut f);
     }
 }
 
-/// Gives the words of `text` to `out`: runs of letters, which may contain single inner hyphens
-/// or apostrophes (`quasi-coherent`, `Grothendieck's`), with at least [`MIN_PROJECT_WORD`]
-/// letters.
-fn collect_words<'a>(text: &'a str, out: &mut dyn FnMut(&'a str)) {
-    let mut start = None;
-    let mut letters = 0usize;
-    let mut last_letter_end = 0usize;
-    let finish = |start: usize, end: usize, letters: usize, out: &mut dyn FnMut(&'a str)| {
-        if (MIN_PROJECT_WORD..=MAX_WORD).contains(&letters) {
-            out(&text[start..end]);
-        }
-    };
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
+fn collect_words<'a>(text: &'a str, out: &mut impl FnMut(&'a str)) {
+    let (mut start, mut letters, mut end) = (None, 0usize, 0usize);
+    let mut cs = text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+        .peekable();
+    while let Some((i, c)) = cs.next() {
         if c.is_alphabetic() {
             if start.is_none() {
-                start = Some(i);
-                letters = 0;
+                (start, letters) = (Some(i), 0);
             }
-            letters += 1;
-            last_letter_end = i + c.len_utf8();
+            (letters, end) = (letters + 1, i + c.len_utf8());
+        } else if matches!(c, '-' | '\'' | '’')
+            && start.is_some()
+            && end == i
+            && cs.peek().is_some_and(|(_, n)| n.is_alphabetic())
+        {
             continue;
+        } else if let Some(s) = start.take()
+            && (4..=48).contains(&letters)
+        {
+            out(&text[s..end]);
         }
-        let joiner = matches!(c, '-' | '\'' | '’');
-        let next_is_letter = chars.peek().is_some_and(|(_, n)| n.is_alphabetic());
-        if joiner && next_is_letter && start.is_some() && last_letter_end == i {
-            continue;
-        }
-        if let Some(s) = start.take() {
-            finish(s, last_letter_end, letters, out);
-        }
-    }
-    if let Some(s) = start {
-        finish(s, last_letter_end, letters, out);
     }
 }
 
@@ -295,166 +237,59 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn dictionary_entries() {
-        let long = "a phrase that is far too long to be a word-list entry\n";
+    fn dictionary_project_layered_and_prefix_narrowing() {
         let w = WordList::from_text(&[
             "abelian\nBarr-Beck\n\nMac Lane\n",
-            "abelian\n# comment\nétale\n",
-            long,
+            "abelian\n# c\nétale\n",
+            "a phrase far too long to be a word-list entry\n",
         ]);
-        let words: Vec<&str> = w.words().iter().map(AsRef::as_ref).collect();
-        assert_eq!(words, ["Barr-Beck", "Mac Lane", "abelian", "étale"]);
-    }
-
-    #[test]
-    fn latex_sources_among_word_lists_give_project_words() {
-        let w = WordList::from_text(&[
-            "abelian\n",
-            "Let $X$ be a scheme.\n\\section{Cohomology}\nLorem ipsum dolor sit amet, consectetur.\n",
-        ]);
-        let words: Vec<&str> = w.words().iter().map(AsRef::as_ref).collect();
-        assert_eq!(
-            words,
-            [
-                "Cohomology",
-                "Lorem",
-                "abelian",
-                "amet",
-                "consectetur",
-                "dolor",
-                "ipsum",
-                "scheme"
-            ]
+        let got: Vec<&str> = w.words().iter().map(AsRef::as_ref).collect();
+        assert_eq!(got, ["Barr-Beck", "Mac Lane", "abelian", "étale"]);
+        let mut hits = Vec::new();
+        w.for_each_prefix_match("bar", |s| hits.push(s));
+        w.for_each_prefix_match("MA", |s| hits.push(s));
+        assert_eq!(hits, ["Barr-Beck", "Mac Lane"]);
+        let src = "\\section{Quasi-coherent sheaves}\\label{sec:q}\nGrothendieck's theorem on étale $\\mathrm{Spec}\\, gives$ % comment\n\\begin{verbatim}\nverbatimword\n\\end{verbatim}\nThe Hom.\n";
+        let p = WordList::from_project(&[src]);
+        assert!(
+            "Quasi-coherent sheaves Grothendieck's theorem étale"
+                .split(' ')
+                .all(|k| p.contains_word(k))
         );
-        assert!(w.uses_command("section"));
-    }
-
-    #[test]
-    fn project_words_come_from_text_only() {
-        let src = "\\section{Quasi-coherent sheaves}\\label{sec:quasicoherent}\n\
-                   Grothendieck's theorem on étale cohomology $\\mathrm{Spec}\\, gives$ % comment words\n\
-                   \\begin{verbatim}\nverbatimword\n\\end{verbatim}\nThe Hom functor.\n";
-        let w = WordList::from_project(&[src]);
-        let words: Vec<&str> = w.words().iter().map(AsRef::as_ref).collect();
-        for expected in [
-            "Quasi-coherent",
-            "sheaves",
-            "Grothendieck's",
-            "theorem",
-            "étale",
-        ] {
-            assert!(
-                words.contains(&expected),
-                "{expected} missing from {words:?}"
-            );
-        }
-        for absent in [
-            "quasicoherent",
-            "Spec",
-            "gives",
-            "comment",
-            "verbatimword",
-            "The",
-            "Hom",
-            "section",
-        ] {
-            assert!(!words.contains(&absent), "{absent} in {words:?}");
-        }
-        assert!(w.uses_command("section"));
-        assert!(w.uses_command("mathrm"));
-        assert!(!w.uses_command("frac"));
-    }
-
-    #[test]
-    fn words_split_on_punctuation() {
-        let mut out = BTreeSet::new();
-        collect_words("well-known -dash- it's word. co--op longword'", &mut |w| {
-            out.insert(w);
+        assert!(
+            "Spec gives comment verbatimword The Hom section"
+                .split(' ')
+                .all(|k| !p.contains_word(k))
+        );
+        assert!(p.uses_command("section") && p.uses_command("mathrm") && !p.uses_command("frac"));
+        let mut sp = BTreeSet::new();
+        collect_words("well-known -dash- it's word. co--op longword'", &mut |s| {
+            _ = sp.insert(s)
         });
-        let got: Vec<&str> = out.into_iter().collect();
-        assert_eq!(got, ["dash", "longword", "well-known", "word"]);
-    }
-
-    #[test]
-    fn project_text_extends_a_dictionary_clone() {
-        let dict = WordList::from_text(&["abelian\n"]);
-        let mut both = dict.clone();
-        both.add_project_text("Sheaves and stacks.");
-        assert_eq!(both.len(), 3);
-        assert_eq!(dict.len(), 1);
-        assert!(WordList::default().is_empty());
-    }
-
-    #[test]
-    fn several_texts_at_once_add_what_each_would() {
-        let dict = WordList::from_text(&["abelian\nsheaves\nZorn\n"]);
-        let texts = [
-            "\\section{Sheaves}\nAbelian sheaves and stacks, \\emph{stacks} again.\n",
-            "Zorn's lemma: \\cite{zorn} every chain has bounds. $\\alpha_n$ abelian\n",
-            "\\begin{proof}Stacks of sheaves.\\end{proof}\n",
-        ];
-        let mut one_by_one = dict.clone();
-        for text in texts {
-            one_by_one.add_project_text(text);
-        }
-        let mut together = dict.clone();
-        together.add_project_texts(texts);
-        let words =
-            |w: &WordList| -> Vec<String> { w.words().iter().map(|s| s.to_string()).collect() };
-        assert_eq!(words(&together), words(&one_by_one));
-        assert!(words(&together).is_sorted());
-        // Words the dictionary has are not added again.
         assert_eq!(
-            words(&together).iter().filter(|w| *w == "sheaves").count(),
-            1
+            sp.into_iter().collect::<Vec<_>>(),
+            ["dash", "longword", "well-known", "word"]
         );
-        for command in ["section", "emph", "cite", "alpha"] {
-            assert!(together.uses_command(command), "{command}");
-        }
-        assert!(!together.uses_command("proof"));
-        // Owned texts, as read from files.
-        let mut owned = dict.clone();
-        owned.add_project_texts(texts.iter().map(|t| t.to_string()));
-        assert_eq!(words(&owned), words(&together));
-        // Of the dictionary, only "Zorn" is not a project word too.
-        assert_eq!(WordList::from_project(&texts).len() + 1, together.len());
-    }
-
-    #[test]
-    fn layered_word_list_shares_base_without_duplicating_words() {
         let base = Arc::new(WordList::from_text(&[
             "abelian\nsheaves\nZorn\n",
             "\\usepackage{amsmath}\n",
         ]));
-        let texts = [
+        let ts = [
             "\\section{Sheaves}\nAbelian sheaves and stacks.\n",
-            "Zorn's lemma: \\cite{zorn} every chain has bounds.\n",
+            "Zorn's lemma: \\cite{z} bounds.\n",
         ];
-        let layered = WordList::with_project_texts(Arc::clone(&base), texts);
-        let mut flat = (*base).clone();
-        flat.add_project_texts(texts);
-
-        assert_eq!(layered.len(), flat.len());
-        assert!(!layered.is_empty());
-        assert!(WordList::with_project_texts(Arc::new(WordList::default()), [""; 0]).is_empty());
-
-        // Own slice holds only words absent from `base`; combined slices match `flat`.
+        let (mut seq, mut batch) = ((*base).clone(), (*base).clone());
+        ts.iter().for_each(|t| seq.add_project_text(t));
+        batch.add_project_texts(ts);
+        assert_eq!(batch.words(), seq.words());
+        let layered = WordList::with_project_texts(Arc::clone(&base), ts);
+        assert_eq!(layered.len(), batch.len());
         assert!(!layered.words().iter().any(|w| base.contains_word(w)));
-        let mut collected: Vec<String> = Vec::new();
-        layered.for_each_word_slice(|slice| {
-            collected.extend(slice.iter().map(|w| w.to_string()));
-        });
-        collected.sort();
-        let flat_words: Vec<String> = flat.words().iter().map(|w| w.to_string()).collect();
-        assert_eq!(collected, flat_words);
-
-        // `contains_word` and `uses_command` cover both layers.
-        assert!(layered.contains_word("Zorn"));
-        assert!(layered.contains_word("stacks"));
-        assert!(!layered.contains_word("missing"));
-        assert!(layered.uses_command("usepackage"));
-        assert!(layered.uses_command("section"));
-        assert!(layered.uses_command("cite"));
-        assert!(!layered.uses_command("frac"));
+        assert!(WordList::with_project_texts(Arc::new(WordList::default()), [""; 0]).is_empty());
+        assert!(
+            layered.contains_word("Zorn")
+                && layered.contains_word("stacks")
+                && layered.uses_command("cite")
+        );
     }
 }

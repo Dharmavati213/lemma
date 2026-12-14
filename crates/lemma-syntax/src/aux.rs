@@ -1,59 +1,38 @@
-// Owner: WP1.9 structure
 //! `.aux` parsing for label numbers.
-
-use crate::structure::args::{at, brace, is_letter, skip_space, strip_outer_braces};
+use crate::lex::is_letter;
+use crate::structure::args::{at, delim, strip_outer_braces};
 use std::collections::BTreeMap;
 
-/// Label numbers from the last build.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuxInfo {
-    /// label -> (number, page), from `\newlabel`.
     pub labels: BTreeMap<String, (String, String)>,
 }
-
-/// Reads the `\newlabel` lines of an `.aux` file.
-///
-/// Handles the plain form `\newlabel{name}{{number}{page}}` and hyperref's five-argument form
-/// `{{number}{page}{title}{anchor}{}}`. cleveref's `name@cref` entries and non-label uses such as
-/// amsart's `\newlabel{tocindent0}{13.99pt}` are skipped. A later definition replaces an earlier one,
-/// as in LaTeX. Labels defined in `\include`d files live in their own `.aux`; see [`aux_inputs`].
 pub fn parse_aux(text: &str) -> AuxInfo {
-    let b = text.as_bytes();
-    let mut labels = BTreeMap::new();
+    let (b, mut labels) = (text.as_bytes(), BTreeMap::new());
     for p in memchr::memmem::find_iter(b, b"\\newlabel") {
-        let after = p + "\\newlabel".len();
-        if is_letter(at(b, after)) {
-            continue;
+        if !is_letter(at(b, p + 9))
+            && let Some((nr, e)) = delim(b, p + 9, b'{')
+            && let name = text[nr].trim()
+            && !name.is_empty()
+            && !name.ends_with("@cref")
+            && let Some((data, _)) = delim(b, e, b'{')
+            && let Some((num, e)) = delim(b, data.start, b'{')
+        {
+            let pg = delim(b, e, b'{').filter(|(r, _)| r.end < data.end);
+            let n = strip_outer_braces(text[num].trim()).trim();
+            labels.insert(
+                name.into(),
+                (n.into(), pg.map_or("", |(r, _)| text[r].trim()).into()),
+            );
         }
-        let Some((name, end)) = brace(b, skip_space(b, after)) else {
-            continue;
-        };
-        let name = text[name].trim();
-        if name.is_empty() || name.ends_with("@cref") {
-            continue;
-        }
-        let Some((data, _)) = brace(b, skip_space(b, end)) else {
-            continue;
-        };
-        let Some((number, end)) = brace(b, skip_space(b, data.start)) else {
-            continue;
-        };
-        let page = brace(b, skip_space(b, end))
-            .filter(|(r, _)| r.end < data.end)
-            .map_or("", |(r, _)| text[r].trim());
-        let number = strip_outer_braces(text[number].trim()).trim();
-        labels.insert(name.to_owned(), (number.to_owned(), page.to_owned()));
     }
     AuxInfo { labels }
 }
-
-/// The `.aux` files an `.aux` file pulls in with `\@input{…}` (one per `\include`d file), as
-/// written (relative to the build directory).
 pub fn aux_inputs(text: &str) -> Vec<String> {
     let b = text.as_bytes();
     memchr::memmem::find_iter(b, b"\\@input")
-        .filter_map(|p| brace(b, skip_space(b, p + "\\@input".len())))
-        .map(|(r, _)| text[r].trim().to_owned())
+        .filter_map(|p| delim(b, p + 7, b'{').map(|(r, _)| text[r].trim()))
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect()
 }

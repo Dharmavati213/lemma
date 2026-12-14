@@ -1,10 +1,7 @@
-//! Callback lists for the shell's `connect_*` methods (window, agent controller, saver).
-//!
-//! Callbacks run on a snapshot of the list, so a callback may connect or disconnect others
-//! (including itself) while it runs. Ids are unique per thread, so one `disconnect(id)` can serve
-//! several lists.
+//! Copy-on-write callback lists for shell `connect_*` methods (zero allocation on dispatch).
 
 use std::cell::{Cell, RefCell};
+use std::ops::Deref;
 use std::rc::Rc;
 
 /// Identifies a connected callback; pass it to the matching `disconnect`.
@@ -13,9 +10,7 @@ pub struct HookId(u64);
 
 impl HookId {
     fn next() -> Self {
-        thread_local! {
-            static NEXT: Cell<u64> = const { Cell::new(1) };
-        }
+        thread_local! { static NEXT: Cell<u64> = const { Cell::new(1) }; }
         NEXT.with(|n| {
             let id = n.get();
             n.set(id + 1);
@@ -24,39 +19,99 @@ impl HookId {
     }
 }
 
+/// Zero-allocation snapshot of a [`Hooks`] list.
+pub struct Snapshot<F: ?Sized>(Rc<[Rc<F>]>);
+
+impl<F: ?Sized> Deref for Snapshot<F> {
+    type Target = [Rc<F>];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct SnapshotIter<F: ?Sized> {
+    items: Rc<[Rc<F>]>,
+    idx: usize,
+}
+
+impl<F: ?Sized> Iterator for SnapshotIter<F> {
+    type Item = Rc<F>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.items.get(self.idx)?.clone();
+        self.idx += 1;
+        Some(item)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.items.len() - self.idx;
+        (rem, Some(rem))
+    }
+}
+
+impl<F: ?Sized> ExactSizeIterator for SnapshotIter<F> {}
+
+impl<F: ?Sized> IntoIterator for Snapshot<F> {
+    type Item = Rc<F>;
+    type IntoIter = SnapshotIter<F>;
+    fn into_iter(self) -> Self::IntoIter {
+        SnapshotIter {
+            items: self.0,
+            idx: 0,
+        }
+    }
+}
+
+struct Inner<F: ?Sized> {
+    entries: Vec<(HookId, Rc<F>)>,
+    cached: Rc<[Rc<F>]>,
+}
+
 /// A list of callbacks of type `F` (e.g. `dyn Fn(&Event)`).
-pub struct Hooks<F: ?Sized>(RefCell<Vec<(HookId, Rc<F>)>>);
+pub struct Hooks<F: ?Sized>(RefCell<Inner<F>>);
 
 impl<F: ?Sized> Default for Hooks<F> {
     fn default() -> Self {
-        Self(RefCell::new(Vec::new()))
+        Self(RefCell::new(Inner {
+            entries: Vec::new(),
+            cached: Rc::from([]),
+        }))
     }
 }
 
 impl<F: ?Sized> Hooks<F> {
-    /// Adds `f`; returns its id.
+    fn rebuild(inner: &mut Inner<F>) {
+        inner.cached = inner
+            .entries
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect::<Vec<_>>()
+            .into();
+    }
+
     pub fn add(&self, f: Rc<F>) -> HookId {
         let id = HookId::next();
-        self.0.borrow_mut().push((id, f));
+        let mut inner = self.0.borrow_mut();
+        inner.entries.push((id, f));
+        Self::rebuild(&mut inner);
         id
     }
 
-    /// Removes the callback `id`; returns false when this list does not have it.
     pub fn remove(&self, id: HookId) -> bool {
-        let mut list = self.0.borrow_mut();
-        let before = list.len();
-        list.retain(|(i, _)| *i != id);
-        list.len() != before
+        let mut inner = self.0.borrow_mut();
+        let before = inner.entries.len();
+        inner.entries.retain(|(i, _)| *i != id);
+        let removed = inner.entries.len() != before;
+        if removed {
+            Self::rebuild(&mut inner);
+        }
+        removed
     }
 
-    /// The callbacks, in the order they were added.
-    pub fn snapshot(&self) -> Vec<Rc<F>> {
-        self.0.borrow().iter().map(|(_, f)| f.clone()).collect()
+    pub fn snapshot(&self) -> Snapshot<F> {
+        Snapshot(self.0.borrow().cached.clone())
     }
 
-    /// True when no callback is connected.
     pub fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
+        self.0.borrow().entries.is_empty()
     }
 }
 
@@ -71,16 +126,11 @@ mod tests {
         let a = hooks.add(Rc::new(|x| x + 1));
         let b = hooks.add(Rc::new(|x| x * 10));
         assert_ne!(a, b);
-        let results: Vec<u32> = hooks.snapshot().iter().map(|f| f(2)).collect();
-        assert_eq!(results, [3, 20]);
-        assert!(hooks.remove(a));
-        assert!(!hooks.remove(a));
-        let results: Vec<u32> = hooks.snapshot().iter().map(|f| f(2)).collect();
-        assert_eq!(results, [20]);
-        let other: Hooks<dyn Fn()> = Hooks::default();
-        assert!(
-            !other.remove(b),
-            "ids are not shared between lists by accident"
-        );
+        let res: Vec<u32> = hooks.snapshot().iter().map(|f| f(2)).collect();
+        assert_eq!(res, [3, 20]);
+        assert!(hooks.remove(a) && !hooks.remove(a));
+        let res: Vec<u32> = hooks.snapshot().into_iter().map(|f| f(2)).collect();
+        assert_eq!(res, [20]);
+        assert!(!Hooks::<dyn Fn()>::default().remove(b));
     }
 }

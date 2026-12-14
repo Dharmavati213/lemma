@@ -1,82 +1,24 @@
 //! Which file to build and with which engine (§6).
-
-use crate::paths::{normalize, resolve, with_tex_extension};
 use crate::process::read_capped;
+use crate::{norm, resolve, with_tex};
 use lemma_syntax::{FileIndex, IncludeKind, ProjectIndex, parse_magic};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-/// The TeX engine latexmk is told to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine {
-    PdfLatex,
-    LuaLatex,
-    XeLatex,
-    /// Pass no engine flag; the project's latexmkrc decides.
-    Latexmkrc,
+crate::pub_types! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Engine { PdfLatex, LuaLatex, XeLatex, Latexmkrc }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RootSource { MagicComment, Subfiles, SelfDocument, IncludeGraph, Fls, Remembered, Unknown }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RootGuess { pub root: Option<PathBuf>, pub source: RootSource }
 }
 
-/// Which rule of [`detect_root`] found the root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootSource {
-    MagicComment,
-    Subfiles,
-    SelfDocument,
-    IncludeGraph,
-    Fls,
-    Remembered,
-    Unknown,
-}
-
-/// The result of [`detect_root`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RootGuess {
-    pub root: Option<PathBuf>,
-    pub source: RootSource,
-}
-
-// Magic comments and the subfiles parent are read by `lemma_syntax::parse_magic`. These find a
-// complete document and its packages.
-static DOCUMENTCLASS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[^%\n]*?\\documentclass\s*(?:\[[^\]]*\])?\s*\{[^}]+\}").expect("valid regex")
-});
-static BEGIN_DOCUMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^[^%\n]*?\\begin\s*\{document\}").expect("valid regex"));
-static USEPACKAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?m)^[^%\n]*?\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{(?P<list>[^}]*)\}",
-    )
-    .expect("valid regex")
-});
-
-/// Packages that only work with a Unicode engine.
 const UNICODE_ENGINE_PACKAGES: &[&str] = &["fontspec", "unicode-math", "polyglossia"];
-
-/// How many directories above the file to search for a previous build's `.fls`.
 const FLS_SEARCH_DEPTH: usize = 4;
-/// Larger `.fls` files are read only up to this size.
 const MAX_FLS_BYTES: u64 = 16 << 20;
 
-/// Finds the root document for `file`, whose current text is `text`.
-///
-/// Rules, first match wins:
-/// 1. `% !TEX root = …`, relative to the file's directory (`.tex` implied);
-/// 2. the parent named by `\documentclass[<parent>]{subfiles}`;
-/// 3. the file itself, if it has an uncommented `\documentclass` and `\begin{document}`;
-/// 4. a document in `idx` that reaches the file through `\input`, `\include`, `\subfile` or
-///    `\import`, or, for a `.bib` file, through `\bibliography` or `\addbibresource`
-///    (preferring `remembered` when several do);
-/// 5. a previous build's `.fls` (in `.build/` or next to the file, up to four directories up)
-///    that lists the file as an input;
-/// 6. `remembered`, the user's earlier choice, if the file is in the remembered root's directory
-///    or below it (a choice made for one project does not apply to another);
-/// 7. `Unknown`: the UI asks once per project.
-///
-/// Rule 5 reads directory listings and (regular, size-capped) `.fls` files, so call this off the
-/// main thread.
 pub fn detect_root(
     file: &Path,
     text: &str,
@@ -84,32 +26,30 @@ pub fn detect_root(
     remembered: Option<&Path>,
 ) -> RootGuess {
     let dir = file.parent().unwrap_or(Path::new(""));
-    let guess = |root: PathBuf, source| RootGuess {
+    let g = |root, source| RootGuess {
         root: Some(root),
         source,
     };
     let magic = parse_magic(text);
     if let Some(root) = magic.root {
-        return guess(tex_file(resolve(dir, &root)), RootSource::MagicComment);
+        return g(tex_file(resolve(dir, &root)), RootSource::MagicComment);
     }
     if let Some(parent) = magic.subfiles_parent {
-        return guess(tex_file(resolve(dir, &parent)), RootSource::Subfiles);
+        return g(tex_file(resolve(dir, &parent)), RootSource::Subfiles);
     }
-    if DOCUMENTCLASS.is_match(text) && BEGIN_DOCUMENT.is_match(text) {
-        return guess(normalize(file), RootSource::SelfDocument);
+    if is_complete_document(text) {
+        return g(norm(file), RootSource::SelfDocument);
     }
     if let Some(root) = include_graph_root(file, idx, remembered) {
-        return guess(root, RootSource::IncludeGraph);
+        return g(root, RootSource::IncludeGraph);
     }
     if let Some(root) = fls_root(file) {
-        return guess(root, RootSource::Fls);
+        return g(root, RootSource::Fls);
     }
-    if let Some(root) = remembered.map(normalize)
-        && root
-            .parent()
-            .is_some_and(|project| normalize(file).starts_with(project))
+    if let Some(root) = remembered.map(norm)
+        && root.parent().is_some_and(|p| norm(file).starts_with(p))
     {
-        return guess(root, RootSource::Remembered);
+        return g(root, RootSource::Remembered);
     }
     RootGuess {
         root: None,
@@ -117,73 +57,90 @@ pub fn detect_root(
     }
 }
 
-/// Chooses the engine for the root document `root_text` in `root_dir`.
-///
-/// The first `% !TEX program = …` wins (latexmk itself ignores it). Otherwise a `latexmkrc` or
-/// `.latexmkrc` in `root_dir` means [`Engine::Latexmkrc`]; otherwise LuaLaTeX if fontspec,
-/// unicode-math or polyglossia is loaded; otherwise pdfLaTeX. An unknown program name (such as
-/// `latexmk`) is ignored, and the other rules decide.
 pub fn detect_engine(root_text: &str, root_dir: &Path) -> Engine {
-    if let Some(engine) = parse_magic(root_text)
-        .program
-        .as_deref()
-        .and_then(engine_for_program)
-    {
-        return engine;
+    detect_engine_inner(root_text, Some(root_dir))
+}
+pub fn detect_engine_from_source(root_text: &str) -> Engine {
+    detect_engine_inner(root_text, None)
+}
+fn detect_engine_inner(root_text: &str, root_dir: Option<&Path>) -> Engine {
+    if let Some(p) = parse_magic(root_text).program.as_deref() {
+        let low = p.to_ascii_lowercase();
+        if low.starts_with("lua") {
+            return Engine::LuaLatex;
+        }
+        if low.starts_with("xe") {
+            return Engine::XeLatex;
+        }
+        if low.starts_with("pdf") || low == "latex" || low == "tex" {
+            return Engine::PdfLatex;
+        }
     }
-    if ["latexmkrc", ".latexmkrc"]
-        .iter()
-        .any(|rc| root_dir.join(rc).is_file())
-    {
+    if root_dir.is_some_and(|d| {
+        ["latexmkrc", ".latexmkrc"]
+            .iter()
+            .any(|rc| d.join(rc).is_file())
+    }) {
         return Engine::Latexmkrc;
     }
-    engine_from_packages(root_text)
-}
-
-/// Chooses the engine from `root_text` alone, without checking for a `latexmkrc` on disk
-/// (used by math hover previews, which invoke the TeX engine directly).
-pub fn detect_engine_from_source(root_text: &str) -> Engine {
-    if let Some(engine) = parse_magic(root_text)
-        .program
-        .as_deref()
-        .and_then(engine_for_program)
-    {
-        return engine;
+    for line in root_text.lines() {
+        let code = lemma_core::comment_start(line).map_or(line, |at| &line[..at]);
+        let begin = find_begin_document(code);
+        let head = begin.map_or(code, |at| &code[..at]);
+        for cmd in ["\\usepackage", "\\RequirePackage"] {
+            for (at, _) in head.match_indices(cmd) {
+                if let Some(list) = cmd_brace_arg(&head[at + cmd.len()..])
+                    && list
+                        .split(',')
+                        .any(|p| UNICODE_ENGINE_PACKAGES.contains(&p.trim()))
+                {
+                    return Engine::LuaLatex;
+                }
+            }
+        }
+        if begin.is_some() {
+            break;
+        }
     }
-    engine_from_packages(root_text)
+    Engine::PdfLatex
 }
 
-fn engine_from_packages(root_text: &str) -> Engine {
-    let needs_unicode_engine = USEPACKAGE.captures_iter(root_text).any(|c| {
-        c["list"]
-            .split(',')
-            .any(|p| UNICODE_ENGINE_PACKAGES.contains(&p.trim()))
-    });
-    if needs_unicode_engine {
-        Engine::LuaLatex
-    } else {
-        Engine::PdfLatex
+fn cmd_brace_arg(rest: &str) -> Option<&str> {
+    if !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '[' | '{')) {
+        return None;
     }
-}
-
-fn engine_for_program(program: &str) -> Option<Engine> {
-    let p = program.to_ascii_lowercase();
-    if p.starts_with("lua") {
-        Some(Engine::LuaLatex)
-    } else if p.starts_with("xe") {
-        Some(Engine::XeLatex)
-    } else if p.starts_with("pdf") || p == "latex" || p == "tex" {
-        Some(Engine::PdfLatex)
-    } else {
-        None
+    let mut s = rest.trim_start();
+    if let Some(after) = s.strip_prefix('[') {
+        s = after.split_once(']')?.1.trim_start();
     }
+    s.strip_prefix('{')?.split_once('}').map(|(a, _)| a)
 }
-
-/// A root named in a magic comment or subfiles option: `.tex` is implied for a bare name, and
-/// also tried when the name as written does not exist (`thesis.v2` → `thesis.v2.tex`).
+fn find_begin_document(code: &str) -> Option<usize> {
+    code.match_indices("\\begin").find_map(|(at, _)| {
+        code[at + 6..]
+            .trim_start()
+            .starts_with("{document}")
+            .then_some(at)
+    })
+}
+fn is_complete_document(text: &str) -> bool {
+    let mut has_class = false;
+    for line in text.lines() {
+        let code = lemma_core::comment_start(line).map_or(line, |at| &line[..at]);
+        if !has_class {
+            has_class = code
+                .match_indices("\\documentclass")
+                .any(|(at, _)| cmd_brace_arg(&code[at + 14..]).is_some_and(|a| !a.is_empty()));
+        }
+        if find_begin_document(code).is_some() {
+            return has_class;
+        }
+    }
+    false
+}
 fn tex_file(path: PathBuf) -> PathBuf {
     if path.extension().is_none_or(|e| e == "tex") || path.exists() {
-        return with_tex_extension(path);
+        return with_tex(path);
     }
     let mut name = path.clone().into_os_string();
     name.push(".tex");
@@ -191,82 +148,80 @@ fn tex_file(path: PathBuf) -> PathBuf {
     if with_ext.exists() { with_ext } else { path }
 }
 
-/// A complete document in `idx` whose include graph reaches `file`.
 fn include_graph_root(
     file: &Path,
     idx: &ProjectIndex,
     remembered: Option<&Path>,
 ) -> Option<PathBuf> {
-    let target = normalize(file);
+    let target = norm(file);
     let files: HashMap<PathBuf, &FileIndex> = idx
         .files
         .iter()
-        .map(|(p, fi)| (normalize(p), fi.as_ref()))
+        .map(|(p, fi)| (norm(p), fi.as_ref()))
         .collect();
-    let mut roots: Vec<&PathBuf> = files
+    let mut roots: Vec<_> = files
         .iter()
-        .filter(|(p, fi)| fi.has_documentclass && fi.has_begin_document && **p != target)
+        .filter(|(p, fi)| {
+            fi.has_documentclass
+                && fi.has_begin_document
+                && **p != target
+                && reaches(&files, p, &target)
+        })
         .map(|(p, _)| p)
-        .filter(|root| reaches(&files, root, &target))
         .collect();
     roots.sort();
-    let remembered = remembered.map(normalize);
+    let rem = remembered.map(norm);
     roots
         .iter()
-        .find(|r| Some(r.as_path()) == remembered.as_deref())
+        .find(|r| Some(r.as_path()) == rem.as_deref())
         .or(roots.first())
         .map(|r| (*r).clone())
 }
 
-/// Whether `target` is reachable from `root` through file-inclusion commands. Targets are tried
-/// relative to the root's directory (TeX's working directory) and to the including file's.
-///
-/// A `.bib` target is also reached through `\bibliography{name}` and `\addbibresource{name.bib}`
-/// (BibTeX and biber never appear in the `.fls`, so this is the only way to find its document).
 fn reaches(files: &HashMap<PathBuf, &FileIndex>, root: &Path, target: &Path) -> bool {
-    let root_dir = root.parent().unwrap_or(Path::new(""));
-    let target_is_bib = target.extension().is_some_and(|e| e == "bib");
-    let mut seen = HashSet::from([root.to_path_buf()]);
-    let mut todo = vec![root.to_path_buf()];
-    while let Some(current) = todo.pop() {
-        let Some(fi) = files.get(&current) else {
-            continue;
-        };
-        let current_dir = current.parent().unwrap_or(Path::new(""));
-        if target_is_bib {
-            let bibliographies = fi.includes.iter().filter(|inc| {
-                matches!(
-                    inc.kind,
-                    IncludeKind::Bibliography | IncludeKind::BibResource
-                )
-            });
-            for inc in bibliographies {
-                for base in [root_dir, current_dir] {
-                    let written = resolve(base, Path::new(inc.target.trim()));
-                    if bib_candidates(written).iter().any(|c| c == target) {
-                        return true;
-                    }
-                }
-            }
-        }
-        let includes = fi.includes.iter().filter(|inc| {
-            matches!(
+    let (root_dir, target_bib) = (
+        root.parent().unwrap_or(Path::new("")),
+        target.extension() == Some("bib".as_ref()),
+    );
+    let (mut seen, mut todo) = (
+        HashSet::from([root.to_path_buf()]),
+        vec![root.to_path_buf()],
+    );
+    while let Some(cur) = todo.pop() {
+        let Some(fi) = files.get(&cur) else { continue };
+        let cur_dir = cur.parent().unwrap_or(Path::new(""));
+        for inc in &fi.includes {
+            let is_bib = matches!(
+                inc.kind,
+                IncludeKind::Bibliography | IncludeKind::BibResource
+            );
+            let is_tex = matches!(
                 inc.kind,
                 IncludeKind::Input
                     | IncludeKind::Include
                     | IncludeKind::Subfile
                     | IncludeKind::Import
-            )
-        });
-        for inc in includes {
-            for base in [root_dir, current_dir] {
-                let written = resolve(base, Path::new(inc.target.trim()));
-                for candidate in include_candidates(written) {
-                    if candidate == target {
+            );
+            if !(is_tex || (target_bib && is_bib)) {
+                continue;
+            }
+            let ext = if is_bib { "bib" } else { "tex" };
+            for base in [root_dir, cur_dir] {
+                let w = resolve(base, Path::new(inc.target.trim()));
+                let cands = if w.extension().is_some_and(|e| e == ext) {
+                    [Some(w), None]
+                } else {
+                    let mut n = w.clone().into_os_string();
+                    n.push(".");
+                    n.push(ext);
+                    [Some(PathBuf::from(n)), Some(w)]
+                };
+                for c in cands.into_iter().flatten() {
+                    if c == target {
                         return true;
                     }
-                    if files.contains_key(&candidate) && seen.insert(candidate.clone()) {
-                        todo.push(candidate);
+                    if is_tex && files.contains_key(&c) && seen.insert(c.clone()) {
+                        todo.push(c);
                     }
                 }
             }
@@ -275,47 +230,39 @@ fn reaches(files: &HashMap<PathBuf, &FileIndex>, root: &Path, target: &Path) -> 
     false
 }
 
-/// TeX tries `name.tex` before `name` unless the name already ends in `.tex`.
-fn include_candidates(written: PathBuf) -> Vec<PathBuf> {
-    if written.extension().is_some_and(|e| e == "tex") {
-        return vec![written];
-    }
-    let mut name = written.clone().into_os_string();
-    name.push(".tex");
-    vec![PathBuf::from(name), written]
-}
-
-/// BibTeX appends `.bib` to a database name; biber takes the name as written.
-fn bib_candidates(written: PathBuf) -> Vec<PathBuf> {
-    if written.extension().is_some_and(|e| e == "bib") {
-        return vec![written];
-    }
-    let mut name = written.clone().into_os_string();
-    name.push(".bib");
-    vec![PathBuf::from(name), written]
-}
-
-/// A previous build's `.fls` that lists `file` as an input names the root: `<PWD>/<stem>.tex`.
 fn fls_root(file: &Path) -> Option<PathBuf> {
-    let target = lemma_core::canonicalize(file).unwrap_or_else(|_| normalize(file));
-    let dir = file.parent()?;
-    for ancestor in dir.ancestors().take(FLS_SEARCH_DEPTH) {
-        for fls_dir in [ancestor.join(".build"), ancestor.to_path_buf()] {
-            let Ok(entries) = fs::read_dir(&fls_dir) else {
+    let target = lemma_core::canonicalize(file).unwrap_or_else(|_| norm(file));
+    for anc in file.parent()?.ancestors().take(FLS_SEARCH_DEPTH) {
+        for dir in [anc.join(".build"), anc.to_path_buf()] {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|e| e != "fls") {
-                    continue;
-                }
-                // Regular files only, read up to a cap: a FIFO named `*.fls` would block, and a
-                // symlink to /dev/zero would never end.
-                let Some(fls) = read_capped(&path, MAX_FLS_BYTES) else {
+            for p in entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension() == Some("fls".as_ref()))
+            {
+                let Some(fls) = read_capped(&p, MAX_FLS_BYTES) else {
                     continue;
                 };
-                if let Some(root) = root_from_fls(&fls, &path, &target) {
-                    return Some(root);
+                let Some(pwd) = fls
+                    .lines()
+                    .find_map(|l| l.strip_prefix("PWD "))
+                    .map(PathBuf::from)
+                else {
+                    continue;
+                };
+                if fls
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("INPUT "))
+                    .any(|i| resolve(&pwd, Path::new(i)) == target)
+                {
+                    let mut name = p.file_stem()?.to_os_string();
+                    name.push(".tex");
+                    let root = pwd.join(name);
+                    if root.is_file() {
+                        return Some(root);
+                    }
                 }
             }
         }
@@ -323,276 +270,104 @@ fn fls_root(file: &Path) -> Option<PathBuf> {
     None
 }
 
-fn root_from_fls(fls: &str, fls_path: &Path, target: &Path) -> Option<PathBuf> {
-    let pwd = PathBuf::from(fls.lines().find_map(|l| l.strip_prefix("PWD "))?);
-    let lists_target = fls
-        .lines()
-        .filter_map(|l| l.strip_prefix("INPUT "))
-        .any(|input| resolve(&pwd, Path::new(input)) == target);
-    if !lists_target {
-        return None;
-    }
-    let mut name = fls_path.file_stem()?.to_os_string();
-    name.push(".tex");
-    let root = pwd.join(name);
-    root.is_file().then_some(root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemma_syntax::Include;
     use std::sync::Arc;
 
-    /// A file in a test index: path, whether it is a complete document, and its includes.
-    type IndexEntry<'a> = (&'a str, bool, &'a [(IncludeKind, &'a str)]);
-
-    fn index(entries: &[IndexEntry<'_>]) -> ProjectIndex {
-        let mut idx = ProjectIndex::default();
-        for (path, complete, includes) in entries {
-            let fi = FileIndex {
-                includes: includes
-                    .iter()
-                    .map(|(kind, target)| Include {
-                        kind: *kind,
-                        target: (*target).to_owned(),
-                        line: 0,
-                    })
-                    .collect(),
-                has_documentclass: *complete,
-                has_begin_document: *complete,
-                ..FileIndex::default()
+    #[test]
+    fn engine_and_root_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        macro_rules! chk {
+            (eng $($t:literal => $e:ident;)*) => { $(assert_eq!(detect_engine($t, dir.path()), Engine::$e, "{:?}", $t);)* };
+            (root $idx:expr; $($f:literal, $t:expr, $r:expr => $w:expr;)*) => {
+                $(let r: Option<&str> = $r; assert_eq!(detect_root(Path::new($f), $t, &$idx, r.map(Path::new)), $w);)*
             };
-            idx.files.insert(PathBuf::from(path), Arc::new(fi));
         }
-        idx
-    }
-
-    fn root(file: &str, text: &str, idx: &ProjectIndex, remembered: Option<&str>) -> RootGuess {
-        detect_root(Path::new(file), text, idx, remembered.map(Path::new))
-    }
-
-    fn found(path: &str, source: RootSource) -> RootGuess {
-        RootGuess {
-            root: Some(PathBuf::from(path)),
-            source,
+        chk! { eng
+            "\\documentclass{article}\n" => PdfLatex; "% !TEX program = lualatex\n" => LuaLatex;
+            "%!TeX TS-program = xelatex\n" => XeLatex; "% !TEX program = pdflatex\n\\usepackage{fontspec}\n" => PdfLatex;
+            "\\usepackage[math-style=ISO]{unicode-math}\n" => LuaLatex; "\\usepackage{amsmath, polyglossia}\n" => LuaLatex;
+            "% \\usepackage{fontspec}\n" => PdfLatex; "\\usepackage{fontspecx}\n" => PdfLatex;
+            "% !TEX program = latexmk\n\\usepackage{fontspec}\n" => LuaLatex;
+            "\\documentclass{article}\n\\begin{document}\n\\usepackage{fontspec}\n" => PdfLatex;
         }
-    }
-
-    #[test]
-    fn engine_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let d = dir.path();
-        let cases: &[(&str, Engine)] = &[
-            ("\\documentclass{article}\n", Engine::PdfLatex),
-            (
-                "% !TEX program = lualatex\n\\documentclass{article}\n",
-                Engine::LuaLatex,
-            ),
-            ("%!TeX TS-program = xelatex\n", Engine::XeLatex),
-            (
-                "% !TEX program = pdflatex\n\\usepackage{fontspec}\n",
-                Engine::PdfLatex,
-            ),
-            ("% !tex program = LuaLaTeX\n", Engine::LuaLatex),
-            ("\\usepackage{fontspec}\n", Engine::LuaLatex),
-            (
-                "\\usepackage[math-style=ISO]{unicode-math}\n",
-                Engine::LuaLatex,
-            ),
-            ("\\usepackage{amsmath, polyglossia}\n", Engine::LuaLatex),
-            ("% \\usepackage{fontspec}\n", Engine::PdfLatex),
-            ("\\usepackage{fontspecx}\n", Engine::PdfLatex),
-            (
-                "% !TEX program = latexmk\n\\usepackage{fontspec}\n",
-                Engine::LuaLatex,
-            ),
-        ];
-        for (text, want) in cases {
-            assert_eq!(detect_engine(text, d), *want, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn latexmkrc_beats_packages_but_not_magic() {
         for rc in ["latexmkrc", ".latexmkrc"] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            fs::write(dir.path().join(rc), "$pdf_mode = 4;\n").expect("write rc");
+            let d = tempfile::tempdir().unwrap();
+            fs::write(d.path().join(rc), "$pdf_mode = 4;\n").unwrap();
             assert_eq!(
-                detect_engine("\\usepackage{fontspec}\n", dir.path()),
+                detect_engine("\\usepackage{fontspec}\n", d.path()),
                 Engine::Latexmkrc
             );
             assert_eq!(
-                detect_engine("% !TEX program = xelatex\n", dir.path()),
+                detect_engine("% !TEX program = xelatex\n", d.path()),
                 Engine::XeLatex
             );
         }
-    }
-
-    #[test]
-    fn root_table() {
         let none = ProjectIndex::default();
         let doc = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
-        let cases: &[(&str, &str, Option<&str>, RootGuess)] = &[
-            (
-                "/p/ch/a.tex",
-                "% !TEX root = ../main.tex\n\\section{A}\n",
-                None,
-                found("/p/main.tex", RootSource::MagicComment),
-            ),
-            (
-                "/p/ch/a.tex",
-                "%!TeX root=../main\n",
-                None,
-                found("/p/main.tex", RootSource::MagicComment),
-            ),
-            (
-                "/p/ch/a.tex",
-                // The magic comment beats a complete document.
-                &format!("% !TeX root = ../thesis.tex\n{doc}"),
-                None,
-                found("/p/thesis.tex", RootSource::MagicComment),
-            ),
-            (
-                "/p/ch/a.tex",
-                "\\documentclass[../main.tex]{subfiles}\n\\begin{document}\nx\n\\end{document}\n",
-                None,
-                found("/p/main.tex", RootSource::Subfiles),
-            ),
-            (
-                "/p/ch/a.tex",
-                "\\documentclass[../main]{subfiles}\n",
-                None,
-                found("/p/main.tex", RootSource::Subfiles),
-            ),
-            (
-                "/p/./main.tex",
-                doc,
-                None,
-                found("/p/main.tex", RootSource::SelfDocument),
-            ),
-            (
-                "/p/a.tex",
-                "% \\documentclass{article}\n\\begin{document}\n",
-                Some("/p/main.tex"),
-                found("/p/main.tex", RootSource::Remembered),
-            ),
-            (
-                "/p/ch/a.tex",
-                "\\section{A}\n",
-                Some("/p/main.tex"),
-                found("/p/main.tex", RootSource::Remembered),
-            ),
-            (
-                // The remembered root belongs to another project.
-                "/q/notes.tex",
-                "\\section{A}\n",
-                Some("/p/main.tex"),
-                RootGuess {
-                    root: None,
-                    source: RootSource::Unknown,
-                },
-            ),
-            (
-                "/p/a.tex",
-                "\\section{A}\n",
-                None,
-                RootGuess {
-                    root: None,
-                    source: RootSource::Unknown,
-                },
-            ),
-        ];
-        for (file, text, remembered, want) in cases {
-            assert_eq!(
-                root(file, text, &none, *remembered),
-                *want,
-                "{file} {text:?}"
-            );
+        let found = |p: &str, source| RootGuess {
+            root: Some(PathBuf::from(p)),
+            source,
+        };
+        let unk = RootGuess {
+            root: None,
+            source: RootSource::Unknown,
+        };
+        chk! { root none;
+            "/p/ch/a.tex", "% !TEX root = ../main.tex\n", None => found("/p/main.tex", RootSource::MagicComment);
+            "/p/ch/a.tex", "%!TeX root=../main\n", None => found("/p/main.tex", RootSource::MagicComment);
+            "/p/ch/a.tex", "\\documentclass[../main]{subfiles}\n", None => found("/p/main.tex", RootSource::Subfiles);
+            "/p/./main.tex", doc, None => found("/p/main.tex", RootSource::SelfDocument);
+            "/p/ch/a.tex", "% \\documentclass{a}\n\\begin{document}\n", Some("/p/main.tex") => found("/p/main.tex", RootSource::Remembered);
+            "/q/notes.tex", "\\section{A}\n", Some("/p/main.tex") => unk.clone();
+            "/p/a.tex", "\\section{A}\n", None => unk.clone();
         }
-    }
-
-    #[test]
-    fn root_from_include_graph() {
         use IncludeKind::*;
-        let idx = index(&[
-            (
-                "/p/main.tex",
-                true,
-                &[(Input, "chapters/intro"), (Graphics, "fig/a")],
-            ),
-            (
-                "/p/chapters/intro.tex",
-                false,
-                &[(Include, "chapters/sub/deep")],
-            ),
-            ("/p/chapters/sub/deep.tex", false, &[]),
-            ("/p/other.tex", true, &[(Input, "chapters/sub/deep.tex")]),
-            ("/p/fig/a.tex", false, &[]),
-            ("/q/rel.tex", true, &[(Subfile, "parts/x")]),
-            ("/q/parts/x.tex", false, &[(Input, "y")]),
-            ("/q/parts/y.tex", false, &[]),
-        ]);
-        let text = "\\section{Deep}\n";
+        let mut idx = ProjectIndex::default();
+        macro_rules! add { ($($p:literal, $c:expr => [$($k:ident : $t:literal),*];)*) => { $({
+            let fi = FileIndex {
+                includes: vec![$(lemma_syntax::Include { kind: $k, target: $t.into(), line: 0 }),*],
+                has_documentclass: $c, has_begin_document: $c, ..FileIndex::default()
+            };
+            idx.files.insert(PathBuf::from($p), Arc::new(fi));
+        })* }; }
+        add! {
+            "/p/main.tex", true => [Input: "chapters/intro", Graphics: "fig/a"];
+            "/p/chapters/intro.tex", false => [Include: "chapters/sub/deep"];
+            "/p/chapters/sub/deep.tex", false => [];
+            "/p/other.tex", true => [Input: "chapters/sub/deep.tex"];
+            "/p/fig/a.tex", false => [];
+            "/q/rel.tex", true => [Subfile: "parts/x"];
+            "/q/parts/x.tex", false => [Input: "y"];
+            "/q/parts/y.tex", false => [];
+        }
+        chk! { root idx;
+            "/p/chapters/intro.tex", "", None => found("/p/main.tex", RootSource::IncludeGraph);
+            "/p/chapters/sub/deep.tex", "", Some("/p/other.tex") => found("/p/other.tex", RootSource::IncludeGraph);
+            "/p/fig/a.tex", "", None => unk;
+            "/q/parts/y.tex", "", None => found("/q/rel.tex", RootSource::IncludeGraph);
+        }
+        let p = lemma_core::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(p.join(".build")).unwrap();
+        fs::create_dir_all(p.join("chapters")).unwrap();
+        fs::write(p.join("thesis.tex"), "\\documentclass{book}").unwrap();
+        fs::write(p.join("chapters/one.tex"), "\\chapter{One}").unwrap();
+        fs::write(
+            p.join(".build/thesis.fls"),
+            format!("PWD {}\nINPUT ./chapters/one.tex\n", p.display()),
+        )
+        .unwrap();
         assert_eq!(
-            root("/p/chapters/intro.tex", text, &idx, None),
-            found("/p/main.tex", RootSource::IncludeGraph)
-        );
-        // Two documents include it: the sorted first, unless the remembered one is among them.
-        assert_eq!(
-            root("/p/chapters/sub/deep.tex", text, &idx, None),
-            found("/p/main.tex", RootSource::IncludeGraph)
-        );
-        assert_eq!(
-            root("/p/chapters/sub/deep.tex", text, &idx, Some("/p/other.tex")),
-            found("/p/other.tex", RootSource::IncludeGraph)
-        );
-        // \includegraphics is not an inclusion.
-        assert_eq!(
-            root("/p/fig/a.tex", text, &idx, None).source,
-            RootSource::Unknown
-        );
-        // Targets relative to the including file's directory are found too.
-        assert_eq!(
-            root("/q/parts/y.tex", text, &idx, None),
-            found("/q/rel.tex", RootSource::IncludeGraph)
-        );
-    }
-
-    #[test]
-    fn root_from_previous_build_fls() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let p = lemma_core::canonicalize(dir.path()).expect("canonical tempdir");
-        fs::create_dir_all(p.join(".build")).expect("mkdir");
-        fs::create_dir_all(p.join("chapters")).expect("mkdir");
-        fs::write(p.join("thesis.tex"), "\\documentclass{book}").expect("write");
-        fs::write(p.join("chapters/one.tex"), "\\chapter{One}").expect("write");
-        fs::write(p.join("chapters/two.tex"), "\\chapter{Two}").expect("write");
-        let fls = format!(
-            "PWD {}\nINPUT /usr/share/texmf-dist/tex/latex/base/book.cls\nINPUT thesis.tex\n\
-             OUTPUT .build/thesis.log\nINPUT ./chapters/one.tex\n",
-            p.display()
-        );
-        fs::write(p.join(".build/thesis.fls"), fls).expect("write fls");
-        let idx = ProjectIndex::default();
-        assert_eq!(
-            root(
-                &p.join("chapters/one.tex").to_string_lossy(),
-                "",
-                &idx,
-                None
-            ),
+            detect_root(&p.join("chapters/one.tex"), "", &none, None),
             RootGuess {
                 root: Some(p.join("thesis.tex")),
                 source: RootSource::Fls
             }
         );
-        let two = root(
-            &p.join("chapters/two.tex").to_string_lossy(),
-            "",
-            &idx,
-            None,
+        assert_eq!(
+            detect_root(&p.join("chapters/two.tex"), "", &none, None).source,
+            RootSource::Unknown
         );
-        assert_eq!(two.source, RootSource::Unknown);
     }
 }

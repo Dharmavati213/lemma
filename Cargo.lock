@@ -1232,7 +1232,6 @@ dependencies = [
  "lemma-core",
  "lemma-syntax",
  "libc",
- "regex",
  "tempfile",
 ]
 
@@ -1259,6 +1258,7 @@ name = "lemma-core"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "memchr",
  "proptest",
  "serde",
  "tempfile",
@@ -1301,7 +1301,6 @@ dependencies = [
  "lemma-build",
  "lemma-core",
  "lemma-syntax",
- "libc",
  "poppler-rs",
  "proptest",
  "tempfile",
@@ -2709,6 +2708,7 @@ name = "xtask"
 version = "2.0.0"
 dependencies = [
  "ruzstd",
+ "serde",
  "serde_json",
 ]
 

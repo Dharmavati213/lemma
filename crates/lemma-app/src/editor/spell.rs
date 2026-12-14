@@ -1,232 +1,78 @@
-//! Spell checking (WP2.9b; ARCHITECTURE §5 "Spell check", §7 lazy loading).
-//!
-//! # What it does
-//!
-//! The shell calls [`attach_after_first_frame`] once an editor's view has drawn its first frame,
-//! so the spelling library and its dictionary load only after the window is on screen. While
-//! checking is on, each editor gets:
-//!
-//! - a `libspelling::TextBufferAdapter` on its buffer with its own `libspelling::Checker` for
-//!   `spell.language` (a language without an installed dictionary falls back to the default
-//!   one, with a toast). Misspelled words get the adapter's wavy underline. Text tagged
-//!   [`super::highlight::NO_SPELL_TAG`] by the scanner highlighter is skipped: commands, math,
-//!   comments, verbatim, and the arguments of labels, references, citations, `\begin`/`\end`,
-//!   packages and files; text arguments such as `\emph{…}` and `\caption{…}` are checked.
-//!   libspelling rechecks a range when that tag is applied or removed. The highlighter tags only
-//!   lines that have been on screen, so the rest is guarded as well (see "Text that is not
-//!   prose" below);
-//! - the adapter's `spelling` action group on the view, and its menu (suggestions, Add to
-//!   Dictionary, Ignore, the per-document Check Spelling switch and Languages) as the **first**
-//!   section of the editor's context menu. A right click moves the cursor to the clicked word
-//!   (unless it is inside the selection) and fills in the suggestions; so do the Menu key and
-//!   Shift+F10, for the word at the cursor (an observing key controller on the view, outside
-//!   the key layer).
-//!
-//! `.bib` documents are not checked (keys, names and field names would all be flagged).
-//!
-//! # Words libspelling skips
-//!
-//! libspelling 0.4 never checks the last word of a range it checks (probed in WP2.9b), nor the
-//! first word of the buffer. Its ranges end where a no-spell range starts, so with the scanner's
-//! ranges every word directly before `}` (`\emph{word}`, `\section{Title}`), a command
-//! (`word\footnote{…}`), `~` (`Lemma~\ref{…}`) or `$` would never be underlined; and after an
-//! edit it clears and rechecks the edited words plus one on each side, so a misspelled word
-//! right after an edit would lose its underline. `EdgeWords` checks exactly those words itself,
-//! split as libspelling splits words (letters, digits and `’`; an ASCII `'` separates words),
-//! with the same checker, and gives the misspelled ones the adapter's own underline tag. It looks
-//! only where something changed: the words before the no-spell ranges of edited lines and of
-//! lines whose tags changed (the highlighter tags lines as they come into view), the last word
-//! of every range libspelling clears, the word left when the cursor moves away (like
-//! libspelling, it does not underline the word being typed), and everything when checking
-//! starts. It runs before the next frame, so libspelling's recheck of a range never makes such
-//! an underline flicker.
-//!
-//! The dictionary is asked purely asynchronously on a jobs thread (deduplicating words per pass),
-//! so the main loop never stalls waiting on enchant's lock while libspelling checks a long text.
-//! When the answers return, they are applied to the words that still match their marks if the
-//! pass's generation is still current and spell checking is still enabled.
-//!
-//! # Text that is not prose
-//!
-//! libspelling checks the whole buffer in the background, also lines the highlighter never
-//! tagged. So in a LaTeX buffer every underline is checked against the scanner before it is
-//! applied (a handler on the buffer's `apply-tag`, ahead of GTK's own): a word in a token that
-//! is not text (`TokenKind::no_spell`) is never underlined, whether its line has been on screen
-//! or not. That costs nothing per line, only a scan of the flagged word's line (one line's
-//! tokens are kept for the next word), and it adds no tags, so underlines no longer pile up on
-//! the commands of a long file. Checking starts once the scanner states exist (a large file
-//! builds them on the jobs thread first). When a change moves lines in or out of math, a
-//! comment or verbatim without editing them (an `\end{align}` deleted above them), the lines
-//! that are not tagged and not in the highlighter's window are handed to libspelling again (the
-//! no-spell tag applied and removed over them, which makes it recheck them); tagged lines get
-//! the same from the highlighter's own retagging. While GTK's lines and the document's differ (a
-//! lone `\r`), positions are not cheap to map and underlines are not filtered.
-//!
-//! # The user's word lists
-//!
-//! Every file in `spell.word_lists` (`~` expanded; none by default; read only, never written)
-//! is read on a worker thread. Each line is split on blanks and hyphens (`Barr-Beck` → `Barr`,
-//! `Beck`; `Mac Lane` → `Mac`, `Lane`), parts of one letter are dropped, and capitalised parts
-//! also get their `'s` form (`Grothendieck's`), as a Neovim spell file built from such a list
-//! does, and their `’s` form (libspelling reads `Grothendieck’s` as one word, `Grothendieck's`
-//! as two); see [`list_words`].
-//! The words are ignored through the checker (enchant's session list of that language, shared by
-//! every document; enchant accepts an all-lowercase word in any capitalisation and a
-//! capitalised one in capitals too, as Vim does). A document starts being checked once the
-//! lists are loaded. Lists that change (or new lists) are read again on every config reload, when
-//! another language is chosen and when another document starts being checked; whenever that
-//! adds words, every document checked in that language (in every window) is checked again.
-//! Words removed from a list stay accepted until Lemma restarts (enchant cannot forget a session
-//! word).
-//!
-//! # Switching it on and off
-//!
-//! `win.toggle-spell` ("Check Spelling" in the main menu's view section, added with the first
-//! editor) switches checking for the whole window; it starts as `spell.enabled`, and a config
-//! reload that changes `spell.enabled` sets it again. Switching off removes every adapter (and
-//! its underlines and menu section); nothing of libspelling is loaded while it is off. A reload
-//! that changes `spell.language` re-creates the adapters for the new language; any other reload
-//! reads the word lists that changed (or are new) and rechecks.
-//!
-//! [`detach`] removes everything from an editor when its tab closes (the buffer may live on as a
-//! closed document's text); the window's `destroy` does the same for all of its editors.
-//! Tests use [`adapter`], [`misspelled`], [`is_checking`], [`language`],
-//! [`prepare_context_menu`], [`menu_key_pressed`] and [`set_edge_wait`].
+//! Lazy LaTeX-aware spell checking via `libspelling`, edge-word backfill, and prose filtering.
 
-use super::highlight::{self, NO_SPELL_TAG};
-use super::{Editor, TexView};
+use super::{
+    Editor, TexView,
+    highlight::{self, NO_SPELL_TAG},
+};
 use crate::app::{self, ShortcutGroup};
 use crate::document::{Document, ObserverId};
-use crate::hooks::HookId;
-use crate::settings::ConfigFile;
-use crate::window::WindowState;
-use gtk::gdk;
-use gtk::prelude::*;
+use crate::ui::{Debouncer, IdleCoalescer, SignalGroup, add_action};
+use crate::{hooks::HookId, settings::ConfigFile, weak_cb, window::WindowState};
+use gtk::{gdk, prelude::*};
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, SystemTime};
 
-/// A word [`EdgeWords`] asks the dictionary about.
-struct Asked {
-    start: gtk::TextIter,
-    end: gtk::TextIter,
-    word: String,
+pub const TOGGLE_ACTION: &str = "toggle-spell";
+pub const NEXT_ACTION: &str = "spell-next";
+pub const PREV_ACTION: &str = "spell-prev";
+const EDGE_DEBOUNCE: Duration = Duration::from_millis(40);
+const OFFSCREEN_RECHECK_MARGIN: u32 = 500;
+
+type Asked = (gtk::TextIter, gtk::TextIter, String);
+type Late = Vec<(gtk::TextMark, gtk::TextMark, usize)>;
+type Stamp = (u64, Option<SystemTime>);
+
+macro_rules! set {
+    ($w:expr; $($m:ident($($a:expr),*)),* $(,)?) => {{ let w = $w; $(w.$m($($a),*);)* w }};
 }
 
-/// Words whose answers are in flight on a jobs thread: their places and index into the pass's
-/// deduplicated word list.
-type Late = Vec<(gtk::TextMark, gtk::TextMark, usize)>;
-
-/// A checker's dictionary, for a jobs thread that asks it about words or gives it words to
-/// ignore: neither then waits on the main loop for libspelling's own check, which holds the
-/// dictionary's lock for a whole stretch of a text.
-struct SharedDictionary(libspelling::Dictionary);
-
-// SAFETY: a `SpellingDictionary` is made to be used from several threads: libspelling's own
-// checks run on its jobs threads, and `spelling_dictionary_contains_word` and
-// `spelling_dictionary_ignore_word`, the two things this type does with it, work under the
-// dictionary's mutex. The reference count is atomic, and the reference dropped on the other
-// thread is never the last one: the provider keeps every dictionary it loaded for as long as
-// the process lives ([`shared_dictionary`] hands out only such a dictionary).
-unsafe impl Send for SharedDictionary {}
-
-impl SharedDictionary {
-    fn misspelled(&self, word: &str) -> bool {
-        !self.0.contains_word(word)
-    }
-
-    fn ignore(&self, word: &str) {
+struct SharedDict(libspelling::Dictionary);
+unsafe impl Send for SharedDict {}
+impl SharedDict {
+    fn ignore_word(&self, word: &str) {
         self.0.ignore_word(word);
     }
+    fn contains_word(&self, word: &str) -> bool {
+        self.0.contains_word(word)
+    }
 }
 
-/// `checker`'s own dictionary, when the provider hands it out: it keeps one object per
-/// language, which is how the checker got its own, and then two requests give the same one.
-/// `None` when it does not (the checker alone reaches its dictionary then), or has none.
-fn shared_dictionary(checker: &libspelling::Checker) -> Option<libspelling::Dictionary> {
-    let language = checker.language()?;
-    let provider = checker.provider();
-    provider
-        .load_dictionary(&language)
-        .filter(|dictionary| provider.load_dictionary(&language).as_ref() == Some(dictionary))
+#[rustfmt::skip]
+fn shared_dict(c: &libspelling::Checker) -> Option<libspelling::Dictionary> {
+    let (lang, p) = (c.language()?, c.provider());
+    p.load_dictionary(&lang).filter(|d| p.load_dictionary(&lang).as_ref() == Some(d))
 }
 
-/// The window action that switches spell checking.
-pub const TOGGLE_ACTION: &str = "toggle-spell";
-/// The window action that jumps to the next misspelled word.
-pub const NEXT_ACTION: &str = "spell-next";
-/// The window action that jumps to the previous misspelled word.
-pub const PREV_ACTION: &str = "spell-prev";
-/// Its label in the main menu.
-const TOGGLE_LABEL: &str = "Check Spelling";
-/// Word lists larger than this are not read.
-const MAX_LIST_BYTES: u64 = 16 << 20;
-
-// ───────────── Word lists (pure) ─────────────
-
-/// The words a word list makes acceptable, in order and without duplicates: each line split on
-/// blanks and hyphens, parts of one character dropped, and the `'s` form added for parts that
-/// start with an upper-case letter (and the `’s` form: libspelling reads `’` as part of a word,
-/// while an ASCII `'` ends one).
+#[rustfmt::skip]
 pub fn list_words(text: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let mut add = |word: String, out: &mut Vec<String>| {
-        if seen.insert(word.clone()) {
-            out.push(word);
-        }
-    };
-    // A byte-order mark (Notepad's "UTF-8 with BOM") is no part of the first word.
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    let mut add = |w: String| { if seen.insert(w.clone()) { out.push(w); } };
     for part in text.split(|c: char| c.is_whitespace() || c == '-' || c == '\u{feff}') {
-        let mut chars = part.chars();
-        let Some(first) = chars.next() else {
-            continue;
-        };
-        if chars.next().is_none() {
-            continue;
-        }
-        add(part.to_owned(), &mut out);
-        if first.is_uppercase() {
-            add(format!("{part}'s"), &mut out);
-            add(format!("{part}’s"), &mut out);
-        }
+        let mut ch = part.chars();
+        let Some(first) = ch.next() else { continue };
+        if ch.next().is_none() { continue; }
+        add(part.to_owned());
+        if first.is_uppercase() { add(format!("{part}'s")); add(format!("{part}’s")); }
     }
     out
 }
 
-/// A list file as last read: its size and modification time.
-type Stamp = (u64, Option<SystemTime>);
-
-/// The stamp of `path`, `None` when it cannot be read.
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
-}
-
-/// Reads the lists whose stamp differs from `known` (worker thread): `(path, stamp, words)`.
+#[rustfmt::skip]
 fn read_lists(lists: Vec<(PathBuf, Option<Stamp>)>) -> Vec<(PathBuf, Stamp, Vec<String>)> {
     let mut out = Vec::new();
     for (path, known) in lists {
-        let Some(now) = stamp(&path) else {
-            tracing::debug!("spell: no word list at {}", path.display());
-            continue;
+        let Some(now) = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok())) else {
+            tracing::debug!("spell: no word list at {}", path.display()); continue;
         };
-        if known == Some(now) {
-            continue;
-        }
-        if now.0 > MAX_LIST_BYTES {
-            tracing::warn!(
-                "spell: {} is too large to read as a word list",
-                path.display()
-            );
-            continue;
-        }
+        if known == Some(now) { continue; }
+        if now.0 > 16 << 20 { tracing::warn!("spell: {} is too large to read as a word list", path.display()); continue; }
         match std::fs::read(&path) {
-            Ok(bytes) => out.push((path, now, list_words(&String::from_utf8_lossy(&bytes)))),
+            Ok(b) => out.push((path, now, list_words(&String::from_utf8_lossy(&b)))),
             Err(e) => tracing::warn!("spell: cannot read {}: {e}", path.display()),
         }
     }
@@ -234,1583 +80,631 @@ fn read_lists(lists: Vec<(PathBuf, Option<Stamp>)>) -> Vec<(PathBuf, Stamp, Vec<
 }
 
 thread_local! {
-    /// Per language: the lists whose words the dictionary of that language ignores, with the
-    /// stamp they had then.
-    static LOADED: RefCell<HashMap<String, HashMap<PathBuf, Stamp>>> =
-        RefCell::new(HashMap::new());
+    static LOADED: RefCell<HashMap<String, HashMap<PathBuf, Stamp>>> = RefCell::new(HashMap::new());
+    static WINDOWS: RefCell<Vec<Rc<WindowSpell>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Makes `checker` (of `language`) ignore the words of `lists` that it does not ignore yet
-/// (reading changed lists on a worker thread). Resolves to the number of words added.
-async fn load_lists(checker: libspelling::Checker, language: String, lists: Vec<PathBuf>) -> usize {
-    let wanted: Vec<(PathBuf, Option<Stamp>)> = LOADED.with_borrow(|loaded| {
-        let known = loaded.get(&language);
-        lists
-            .iter()
-            .map(|p| (p.clone(), known.and_then(|k| k.get(p)).copied()))
-            .collect()
+#[rustfmt::skip]
+async fn load_lists(checker: libspelling::Checker, lang: String, lists: Vec<PathBuf>) -> usize {
+    let wanted: Vec<_> = LOADED.with_borrow(|m| {
+        let k = m.get(&lang);
+        lists.iter().map(|p| (p.clone(), k.and_then(|k| k.get(p)).copied())).collect()
     });
-    let read = gio::spawn_blocking(move || read_lists(wanted))
-        .await
-        .unwrap_or_default();
-    let words: Vec<String> = read
-        .iter()
-        .flat_map(|(_, _, words)| words.iter().cloned())
-        .collect();
+    let read = gio::spawn_blocking(move || read_lists(wanted)).await.unwrap_or_default();
+    let words: Vec<String> = read.iter().flat_map(|(_, _, ws)| ws.iter().cloned()).collect();
     let added = words.len();
-    match shared_dictionary(&checker).map(SharedDictionary) {
-        _ if words.is_empty() => {}
-        // On a jobs thread: libspelling's check of another document may hold the dictionary.
-        Some(dictionary) => {
-            let ignored = gio::spawn_blocking(move || {
-                for word in &words {
-                    dictionary.ignore(word);
-                }
-            });
-            if ignored.await.is_err() {
+    if !words.is_empty() {
+        match shared_dict(&checker).map(SharedDict) {
+            Some(dict) => if gio::spawn_blocking(move || words.iter().for_each(|w| dict.ignore_word(w))).await.is_err() {
                 tracing::warn!("the spelling word lists were not all taken");
-            }
-        }
-        None => {
-            for word in &words {
-                checker.ignore_word(word);
-            }
+            },
+            None => words.iter().for_each(|w| checker.ignore_word(w)),
         }
     }
-    for (path, stamp, _) in read {
-        LOADED.with_borrow_mut(|loaded| {
-            loaded
-                .entry(language.clone())
-                .or_default()
-                .insert(path, stamp);
-        });
-    }
+    LOADED.with_borrow_mut(|m| { let e = m.entry(lang).or_default(); read.into_iter().for_each(|(p, st, _)| { e.insert(p, st); }); });
     added
 }
 
-/// [`load_lists`], then, when that added words, [`recheck_language`].
-async fn load_and_recheck(checker: libspelling::Checker, language: String, lists: Vec<PathBuf>) {
-    if load_lists(checker, language.clone(), lists).await > 0 {
-        recheck_language(&language);
-    }
+#[rustfmt::skip]
+async fn load_and_recheck(c: libspelling::Checker, lang: String, lists: Vec<PathBuf>) {
+    if load_lists(c, lang.clone(), lists).await > 0 { recheck_language(&lang); }
 }
 
-/// Checks again every document (of every window) that is checked in `language`: its words
-/// changed.
-fn recheck_language(language: &str) {
-    let adapters: Vec<libspelling::TextBufferAdapter> = WINDOWS.with_borrow(|windows| {
-        windows
-            .iter()
-            .flat_map(|w| w.live_editors())
-            .filter_map(|entry| {
-                let checking = entry.checking.borrow();
-                let adapter = &checking.as_ref()?.adapter;
-                (adapter.is_enabled() && adapter.language().as_deref() == Some(language))
-                    .then(|| adapter.clone())
-            })
-            .collect()
+#[rustfmt::skip]
+fn recheck_language(lang: &str) {
+    let adapters: Vec<_> = WINDOWS.with_borrow(|ws| {
+        ws.iter().flat_map(|w| w.live_editors()).filter_map(|e| {
+            let c = e.checking.borrow(); let a = &c.as_ref()?.adapter;
+            (a.is_enabled() && a.language().as_deref() == Some(lang)).then(|| a.clone())
+        }).collect()
     });
-    for adapter in adapters {
-        adapter.invalidate_all();
-    }
+    adapters.iter().for_each(|a| a.invalidate_all());
 }
 
-// ───────────── Checkers ─────────────
-
-/// The spelling provider (enchant), created on first use.
-fn provider() -> libspelling::Provider {
-    libspelling::Provider::default()
-}
-
-/// `wanted` when the provider has a dictionary for it, else the provider's default language
-/// (with a message for the user); `None` when no dictionary is installed at all.
+#[rustfmt::skip]
 fn resolve_language(wanted: &str) -> Option<(String, Option<String>)> {
-    let provider = provider();
-    if !wanted.is_empty() && provider.supports_language(wanted) {
-        return Some((wanted.to_owned(), None));
-    }
-    let fallback = provider
-        .default_code()
-        .map(|c| c.to_string())
-        .filter(|c| provider.supports_language(c))?;
-    let message =
-        format!("Spell checking: no dictionary for “{wanted}” is installed; using {fallback}");
-    Some((fallback, Some(message)))
+    let p = libspelling::Provider::default();
+    if !wanted.is_empty() && p.supports_language(wanted) { return Some((wanted.to_owned(), None)); }
+    let fb = p.default_code()?.to_string();
+    p.supports_language(&fb)
+        .then(|| (fb.clone(), Some(format!("Spell checking: no dictionary for “{wanted}” is installed; using {fb}"))))
 }
 
-/// Characters of a word as libspelling splits words: letters, digits and `’` (an ASCII `'` ends
-/// a word there).
-fn word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '’'
-}
-
-/// The `spell.word_lists` of `state`'s configuration, `~` expanded.
+#[rustfmt::skip]
+fn word_char(c: char) -> bool { c.is_alphanumeric() || c == '’' }
+#[rustfmt::skip]
 pub(crate) fn configured_lists(state: &WindowState) -> Vec<PathBuf> {
-    let home = state
-        .paths
-        .as_ref()
-        .map(|p| p.home.clone())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    state
-        .config
-        .spell
-        .word_lists
-        .iter()
-        .map(|p| match &home {
-            Some(home) => lemma_config::expand_tilde(p, home),
-            None => p.clone(),
-        })
-        .collect()
+    let home = state.paths.as_ref().map(|p| p.home.clone()).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    state.config.spell.word_lists.iter().map(|p| home.as_ref().map_or_else(|| p.clone(), |h| lemma_config::expand_tilde(p, h))).collect()
+}
+#[rustfmt::skip]
+fn del_mark(buf: &sourceview5::Buffer, m: &gtk::TextMark) { if !m.is_deleted() { buf.delete_mark(m); } }
+
+#[derive(Default)]
+#[rustfmt::skip]
+struct EdgeState {
+    no_spell: Option<gtk::TextTag>, dirty: Option<(i32, i32)>, ends: Vec<gtk::TextMark>,
+    skipped: Option<gtk::TextMark>, dict: Option<(String, Option<libspelling::Dictionary>)>,
+    late: HashMap<u64, Late>, passes: u64, epoch: u64, signals: SignalGroup,
 }
 
-// ───────────── Per editor ─────────────
-
-/// Spell checking of one editor while it is on.
-struct Checking {
-    adapter: libspelling::TextBufferAdapter,
-    menu: gio::MenuModel,
-    gesture: gtk::GestureClick,
-    menu_key: gtk::EventControllerKey,
-    language_handler: Option<glib::SignalHandlerId>,
-    enabled_handler: Option<glib::SignalHandlerId>,
-    edges: Option<Rc<EdgeWords>>,
-    filter: Option<Rc<ProseFilter>>,
-}
-
-/// Checks the words libspelling skips (see the module docs, "Words libspelling skips").
+#[rustfmt::skip]
 struct EdgeWords {
-    buffer: sourceview5::Buffer,
-    adapter: glib::WeakRef<libspelling::TextBufferAdapter>,
-    /// The adapter's underline tag.
-    tag: gtk::TextTag,
-    /// The highlighter's no-spell tag, once it exists.
-    no_spell: RefCell<Option<gtk::TextTag>>,
-    /// GTK lines `first..=last` to look at.
-    dirty: Cell<Option<(i32, i32)>>,
-    idle: RefCell<Option<glib::SourceId>>,
-    /// True while this pass changes tags (its own signals are not news).
-    busy: Cell<bool>,
-    /// Where words end that must be checked: the ends of the ranges libspelling cleared.
-    ends: RefCell<Vec<gtk::TextMark>>,
-    /// The end of the word left alone because the cursor was in it.
-    skipped: RefCell<Option<gtk::TextMark>>,
-    /// The checker's dictionary of a language, or that the provider does not share it
-    /// ([`EdgeWords::shared_dictionary`]).
-    dictionary: RefCell<Option<(String, Option<libspelling::Dictionary>)>>,
-    /// The words whose answers are still to come, by the number of their pass.
-    late: RefCell<HashMap<u64, Late>>,
-    passes: Cell<u64>,
-    /// Bumped on shutdown, language change, and enabled change so stale async passes are dropped.
-    generation: Cell<u64>,
-    handlers: RefCell<Vec<glib::SignalHandlerId>>,
+    buffer: sourceview5::Buffer, adapter: glib::WeakRef<libspelling::TextBufferAdapter>,
+    tag: gtk::TextTag, debounce: Debouncer, busy: Cell<bool>, st: RefCell<EdgeState>,
 }
 
+#[rustfmt::skip]
 impl EdgeWords {
-    fn new(
-        buffer: &sourceview5::Buffer,
-        adapter: &libspelling::TextBufferAdapter,
-    ) -> Option<Rc<Self>> {
-        let tag = adapter.tag()?;
+    fn new(buf: &sourceview5::Buffer, adapter: &libspelling::TextBufferAdapter) -> Option<Rc<Self>> {
         let edges = Rc::new(Self {
-            buffer: buffer.clone(),
-            adapter: adapter.downgrade(),
-            tag,
-            no_spell: RefCell::new(None),
-            dirty: Cell::new(None),
-            idle: RefCell::new(None),
-            busy: Cell::new(false),
-            ends: RefCell::default(),
-            skipped: RefCell::new(None),
-            dictionary: RefCell::new(None),
-            late: RefCell::default(),
-            passes: Cell::new(0),
-            generation: Cell::new(0),
-            handlers: RefCell::default(),
+            buffer: buf.clone(), adapter: adapter.downgrade(), tag: adapter.tag()?,
+            debounce: Debouncer::new(), busy: Cell::new(false), st: RefCell::default(),
         });
-        let mut handlers = Vec::new();
-        let weak = Rc::downgrade(&edges);
-        handlers.push(buffer.connect_insert_text(move |_, at, text| {
-            if let Some(edges) = weak.upgrade() {
-                let lines = i32::try_from(text.matches('\n').count()).unwrap_or(i32::MAX);
-                edges.mark(at.line(), at.line().saturating_add(lines));
+        let mut s = SignalGroup::new();
+        let i1 = buf.connect_insert_text(weak_cb!(&edges, |e, _, at, text| {
+            let (o, len) = (at.offset(), i32::try_from(text.chars().count()).unwrap_or(i32::MAX));
+            e.mark(o.saturating_sub(1), o.saturating_add(len).saturating_add(1));
+        }));
+        let i2 = buf.connect_delete_range(weak_cb!(&edges, |e, _, a, b| e.mark(a.offset().saturating_sub(1), b.offset().saturating_add(1))));
+        let i3 = buf.connect_apply_tag(weak_cb!(&edges, |e, _, t, a, b| e.tag_changed(t, a, b)));
+        let i4 = buf.connect_remove_tag(weak_cb!(&edges, |e, b, t, a, z| {
+            if *t == e.tag && !e.busy.get() {
+                let m = b.create_mark(None, z, true);
+                e.st.borrow_mut().ends.push(m);
+            }
+            e.tag_changed(t, a, z);
+        }));
+        let i5 = buf.connect_cursor_position_notify(weak_cb!(&edges, |e, b| {
+            let Some(m) = e.st.borrow().skipped.clone() else { return };
+            let (a, z) = e.scan_word(&b.iter_at_mark(&m), true, true);
+            if !(a.offset()..=z.offset()).contains(&b.cursor_position()) {
+                { let mut st = e.st.borrow_mut(); st.skipped = None; st.ends.push(m); }
+                e.mark(a.offset(), z.offset());
             }
         }));
-        let weak = Rc::downgrade(&edges);
-        handlers.push(buffer.connect_delete_range(move |_, start, end| {
-            if let Some(edges) = weak.upgrade() {
-                edges.mark(start.line(), end.line());
-            }
-        }));
-        let weak = Rc::downgrade(&edges);
-        handlers.push(buffer.connect_apply_tag(move |_, tag, start, end| {
-            if let Some(edges) = weak.upgrade() {
-                edges.tag_changed(tag, start, end);
-            }
-        }));
-        let weak = Rc::downgrade(&edges);
-        handlers.push(buffer.connect_remove_tag(move |buffer, tag, start, end| {
-            let Some(edges) = weak.upgrade() else {
-                return;
-            };
-            if *tag == edges.tag && !edges.busy.get() {
-                // libspelling clears a range before checking it again, and skips its last word.
-                let mark = buffer.create_mark(None, end, true);
-                edges.ends.borrow_mut().push(mark);
-            }
-            edges.tag_changed(tag, start, end);
-        }));
-        let weak = Rc::downgrade(&edges);
-        handlers.push(buffer.connect_cursor_position_notify(move |buffer| {
-            let Some(edges) = weak.upgrade() else {
-                return;
-            };
-            let skipped = edges.skipped.borrow().clone();
-            if let Some(mark) = skipped {
-                let (start, end) = edges.word_around(&buffer.iter_at_mark(&mark));
-                let cursor = buffer.cursor_position();
-                if !(start.offset()..=end.offset()).contains(&cursor) {
-                    edges.skipped.replace(None);
-                    let line = start.line();
-                    edges.ends.borrow_mut().push(mark);
-                    edges.mark(line, line);
-                }
-            }
-        }));
-        edges.handlers.replace(handlers);
+        for id in [i1, i2, i3, i4, i5] { s.push(buf, id); }
+        edges.st.borrow_mut().signals = s;
         Some(edges)
     }
-
-    fn tag_changed(
-        self: &Rc<Self>,
-        tag: &gtk::TextTag,
-        start: &gtk::TextIter,
-        end: &gtk::TextIter,
-    ) {
-        if self.busy.get() {
-            return;
-        }
-        let ours = *tag == self.tag || self.no_spell().is_some_and(|n| n == *tag);
-        if ours {
-            self.mark(start.line(), end.line());
+    fn tag_changed(self: &Rc<Self>, tag: &gtk::TextTag, a: &gtk::TextIter, b: &gtk::TextIter) {
+        if !self.busy.get() && (*tag == self.tag || self.no_spell().is_some_and(|n| n == *tag)) {
+            self.mark(a.offset().saturating_sub(1), b.offset().saturating_add(1));
         }
     }
-
-    /// The highlighter's no-spell tag (looked up once it exists).
     fn no_spell(&self) -> Option<gtk::TextTag> {
-        if self.no_spell.borrow().is_none() {
-            let found = self.buffer.tag_table().lookup(NO_SPELL_TAG);
-            self.no_spell.replace(found);
-        }
-        self.no_spell.borrow().clone()
+        let mut st = self.st.borrow_mut();
+        if st.no_spell.is_none() { st.no_spell = self.buffer.tag_table().lookup(NO_SPELL_TAG); }
+        st.no_spell.clone()
     }
-
-    /// Looks at lines `first..=last` before the next frame.
     fn mark(self: &Rc<Self>, first: i32, last: i32) {
-        let (first, last) = match self.dirty.get() {
-            Some((a, b)) => (a.min(first), b.max(last)),
-            None => (first, last),
-        };
-        self.dirty.set(Some((first, last)));
-        if self.idle.borrow().is_some() {
-            return;
-        }
+        { let mut st = self.st.borrow_mut(); st.dirty = Some(match st.dirty { Some((a, b)) => (a.min(first), b.max(last)), None => (first, last) }); }
         let weak = Rc::downgrade(self);
-        let id = glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-            if let Some(edges) = weak.upgrade() {
-                edges.idle.take();
-                edges.run();
-            }
-            glib::ControlFlow::Break
-        });
-        self.idle.replace(Some(id));
+        self.debounce.trigger(EDGE_DEBOUNCE, move || { if let Some(e) = weak.upgrade() { e.run(); } });
     }
-
-    /// Looks at the whole buffer.
-    fn mark_all(self: &Rc<Self>) {
-        self.mark(0, self.buffer.line_count());
-    }
-
-    /// Checks the words right before the no-spell ranges that start on the dirty lines.
+    fn bump(&self) { let mut st = self.st.borrow_mut(); st.epoch = st.epoch.wrapping_add(1); }
     fn run(self: &Rc<Self>) {
-        let Some((first, last)) = self.dirty.take() else {
+        let Some((first, last)) = self.st.borrow_mut().dirty.take() else { return };
+        let Some(checker) = self.adapter.upgrade().filter(|a| a.is_enabled()).and_then(|a| a.checker()) else {
+            let ends = std::mem::take(&mut self.st.borrow_mut().ends);
+            ends.iter().for_each(|m| del_mark(&self.buffer, m));
             return;
         };
-        if !self.adapter.upgrade().is_some_and(|a| a.is_enabled()) {
-            self.forget_ends();
-            return;
-        }
-        let Some(checker) = self.adapter.upgrade().and_then(|a| a.checker()) else {
-            self.forget_ends();
-            return;
-        };
-        let no_spell = self.no_spell();
-        let lines = self.buffer.line_count();
-        let mut it = self
-            .buffer
-            .iter_at_line(first.clamp(0, lines - 1))
-            .unwrap_or_else(|| self.buffer.start_iter());
-        let end = if last + 1 < lines {
-            self.buffer
-                .iter_at_line(last + 1)
-                .unwrap_or_else(|| self.buffer.end_iter())
-        } else {
-            self.buffer.end_iter()
-        };
-        let cursor = self.buffer.cursor_position();
-        let mut asked = Vec::new();
+        let (ns, max_off) = (self.no_spell(), self.buffer.char_count());
+        let first = first.clamp(0, max_off);
+        let mut it = self.buffer.iter_at_offset(first);
+        while it.offset() > 0 && { let mut p = it; p.backward_char() && word_char(p.char()) } { it.backward_char(); }
+        let mut end = self.buffer.iter_at_offset(last.clamp(first, max_off));
+        while !end.is_end() && word_char(end.char()) { end.forward_char(); }
+        if !end.is_end() { end.forward_char(); }
+        let (cursor, mut asked) = (self.buffer.cursor_position(), Vec::new());
         self.busy.set(true);
-        if first <= 0 {
-            self.check_first(no_spell.as_ref(), cursor, &mut asked);
+        if it.offset() == 0 {
+            let (a, z) = self.scan_word(&self.buffer.start_iter(), false, true);
+            self.check_range(&a, &z, cursor, &mut asked);
         }
-        for mark in self.ends.take() {
-            if !mark.is_deleted() {
-                let (start, end) = self.word_around(&self.buffer.iter_at_mark(&mark));
-                self.buffer.delete_mark(&mark);
-                self.check_range(&start, &end, cursor, &mut asked);
+        let ends = std::mem::take(&mut self.st.borrow_mut().ends);
+        for m in ends {
+            if !m.is_deleted() {
+                let (a, z) = self.scan_word(&self.buffer.iter_at_mark(&m), true, true);
+                del_mark(&self.buffer, &m);
+                self.check_range(&a, &z, cursor, &mut asked);
             }
         }
-        if let Some(no_spell) = no_spell {
+        if let Some(ns) = ns {
             while it < end {
-                if !it.starts_tag(Some(&no_spell)) {
-                    if !it.forward_to_tag_toggle(Some(&no_spell)) {
-                        break;
-                    }
+                if !it.starts_tag(Some(&ns)) {
+                    if !it.forward_to_tag_toggle(Some(&ns)) { break; }
                     continue;
                 }
-                self.check_before(&it, &no_spell, cursor, &mut asked);
-                if !it.forward_to_tag_toggle(Some(&no_spell)) {
-                    break;
-                }
+                let (a, z) = self.scan_word(&it, true, false);
+                self.check_range(&a, &z, cursor, &mut asked);
+                if !it.forward_to_tag_toggle(Some(&ns)) { break; }
             }
         }
         self.decide(asked, &checker);
         self.busy.set(false);
     }
-
-    /// Bumps the generation counter so any in-flight async pass is discarded when it completes.
-    fn bump_generation(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
-    }
-
-    /// Asks the dictionary about the words `asked` and underlines the misspelled ones
-    /// asynchronously on a jobs thread (never blocking the main thread).
     fn decide(self: &Rc<Self>, asked: Vec<Asked>, checker: &libspelling::Checker) {
-        if asked.is_empty() {
-            return;
-        }
-        let mut unique: Vec<String> = Vec::new();
-        let mut index_by_word: HashMap<String, usize> = HashMap::new();
-        let Some(dictionary) = self.shared_dictionary(checker) else {
-            // Only the checker reaches its dictionary: deduplicate checks on the main thread.
-            let mut results: Vec<bool> = Vec::new();
-            for item in &asked {
-                let idx = match index_by_word.get(item.word.as_str()) {
-                    Some(&idx) => idx,
-                    None => {
-                        let idx = unique.len();
-                        results.push(!checker.check_word(&item.word));
-                        index_by_word.insert(item.word.clone(), idx);
-                        unique.push(item.word.clone());
-                        idx
-                    }
-                };
-                self.flag(&item.start, &item.end, results[idx]);
+        if asked.is_empty() { return; }
+        let (mut unique, mut by_word) = (Vec::<String>::new(), HashMap::<String, usize>::new());
+        let Some(dict) = self.shared_dict(checker) else {
+            let mut res = Vec::new();
+            for (s, e, w) in &asked {
+                let i = *by_word.entry(w.clone()).or_insert_with(|| { res.push(!checker.check_word(w)); unique.push(w.clone()); unique.len() - 1 });
+                self.flag(s, e, res[i]);
             }
             return;
         };
         let mut late: Late = Vec::with_capacity(asked.len());
-        for item in asked {
-            let idx = match index_by_word.get(item.word.as_str()) {
-                Some(&idx) => idx,
-                None => {
-                    let idx = unique.len();
-                    index_by_word.insert(item.word.clone(), idx);
-                    unique.push(item.word);
-                    idx
-                }
-            };
-            late.push((
-                self.buffer.create_mark(None, &item.start, true),
-                self.buffer.create_mark(None, &item.end, false),
-                idx,
-            ));
+        for (s, e, w) in asked {
+            let i = *by_word.entry(w.clone()).or_insert_with(|| { unique.push(w); unique.len() - 1 });
+            late.push((self.buffer.create_mark(None, &s, true), self.buffer.create_mark(None, &e, false), i));
         }
-        drop(index_by_word);
-
-        let dictionary = SharedDictionary(dictionary);
-        let pass = self.passes.get() + 1;
-        self.passes.set(pass);
-        let generation = self.generation.get();
-        self.late.borrow_mut().insert(pass, late);
-        let answers = gio::spawn_blocking(move || {
-            let misspelled: Vec<bool> = unique
-                .iter()
-                .map(|word| dictionary.misspelled(word))
-                .collect();
-            (unique, misspelled)
-        });
+        let (pass, epoch) = { let mut st = self.st.borrow_mut(); st.passes += 1; let p = st.passes; st.late.insert(p, late); (p, st.epoch) };
+        let dict = SharedDict(dict);
+        let ans = gio::spawn_blocking(move || { let bad: Vec<bool> = unique.iter().map(|w| !dict.contains_word(w)).collect(); (unique, bad) });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let (unique, misspelled) = answers.await.unwrap_or_default();
-            if let Some(edges) = weak.upgrade() {
-                edges.decide_late(pass, generation, &unique, &misspelled);
-            }
+            let (unique, bad) = ans.await.unwrap_or_default();
+            if let Some(e) = weak.upgrade() { e.decide_late(pass, epoch, &unique, &bad); }
         });
     }
-
-    /// Applies the asynchronous answers of pass `pass` when `generation` still matches and spell
-    /// checking is still enabled, always deleting the pass's marks.
-    fn decide_late(&self, pass: u64, generation: u64, unique: &[String], misspelled: &[bool]) {
-        let Some(late) = self.late.borrow_mut().remove(&pass) else {
-            return;
-        };
-        let apply = self.generation.get() == generation
-            && self.adapter.upgrade().is_some_and(|a| a.is_enabled());
-        let cursor = self.buffer.cursor_position();
-        let busy = self.busy.replace(true);
-        for (start, end, word_idx) in late {
-            if apply
-                && !start.is_deleted()
-                && !end.is_deleted()
-                && let (Some(word), Some(&is_misspelled)) =
-                    (unique.get(word_idx), misspelled.get(word_idx))
-            {
-                let (from, to) = (
-                    self.buffer.iter_at_mark(&start),
-                    self.buffer.iter_at_mark(&end),
-                );
-                if self.buffer.text(&from, &to, false) == *word {
-                    if (from.offset()..=to.offset()).contains(&cursor) {
-                        self.skip(&to);
-                    } else {
-                        self.flag(&from, &to, is_misspelled);
-                    }
+    fn decide_late(&self, pass: u64, epoch: u64, unique: &[String], bad: &[bool]) {
+        let (late, cur_epoch) = { let mut st = self.st.borrow_mut(); (st.late.remove(&pass), st.epoch) };
+        let Some(late) = late else { return };
+        let apply = cur_epoch == epoch && self.adapter.upgrade().is_some_and(|a| a.is_enabled());
+        let (cursor, prev) = (self.buffer.cursor_position(), self.busy.replace(true));
+        for (s, e, idx) in late {
+            if apply && !s.is_deleted() && !e.is_deleted() && let (Some(w), Some(&is_bad)) = (unique.get(idx), bad.get(idx)) {
+                let (a, z) = (self.buffer.iter_at_mark(&s), self.buffer.iter_at_mark(&e));
+                if self.buffer.text(&a, &z, false) == *w {
+                    if (a.offset()..=z.offset()).contains(&cursor) { self.skip(&z); } else { self.flag(&a, &z, is_bad); }
                 }
             }
-            for mark in [start, end] {
-                if !mark.is_deleted() {
-                    self.buffer.delete_mark(&mark);
-                }
-            }
+            del_mark(&self.buffer, &s); del_mark(&self.buffer, &e);
         }
-        self.busy.set(busy);
+        self.busy.set(prev);
     }
-
-    /// [`shared_dictionary`] of `checker`, looked up once per language.
-    fn shared_dictionary(&self, checker: &libspelling::Checker) -> Option<libspelling::Dictionary> {
-        let language = checker.language()?.to_string();
-        if let Some((known, dictionary)) = &*self.dictionary.borrow()
-            && *known == language
-        {
-            return dictionary.clone();
-        }
-        let dictionary = shared_dictionary(checker);
-        self.dictionary
-            .replace(Some((language, dictionary.clone())));
-        dictionary
+    fn shared_dict(&self, checker: &libspelling::Checker) -> Option<libspelling::Dictionary> {
+        let lang = checker.language()?;
+        let mut st = self.st.borrow_mut();
+        if let Some((known, dict)) = &st.dict && known.as_str() == lang.as_str() { return dict.clone(); }
+        let dict = shared_dict(checker);
+        st.dict = Some((lang.to_string(), dict.clone()));
+        dict
     }
-
-    /// The word around `at` (touching it on either side): letters, digits and `’`, without
-    /// no-spell text. Empty (`start == end`) when there is none.
-    fn word_around(&self, at: &gtk::TextIter) -> (gtk::TextIter, gtk::TextIter) {
-        let no_spell = self.no_spell();
-        let in_word = |i: &gtk::TextIter| {
-            word_char(i.char()) && !no_spell.as_ref().is_some_and(|t| i.has_tag(t))
-        };
-        let mut start = *at;
-        loop {
-            let mut prev = start;
-            if !prev.backward_char() || !in_word(&prev) {
-                break;
-            }
-            start = prev;
-        }
-        let mut end = *at;
-        while !end.is_end() && in_word(&end) {
-            end.forward_char();
-        }
-        (start, end)
+    fn scan_word(&self, at: &gtk::TextIter, back: bool, fwd: bool) -> (gtk::TextIter, gtk::TextIter) {
+        let ns = self.no_spell();
+        let ok = |i: &gtk::TextIter| word_char(i.char()) && !ns.as_ref().is_some_and(|t| i.has_tag(t));
+        let (mut s, mut e) = (*at, *at);
+        if back { loop { let mut p = s; if !p.backward_char() || !ok(&p) { break; } s = p; } }
+        if fwd { while !e.is_end() && ok(&e) { e.forward_char(); } }
+        (s, e)
     }
-
-    /// Drops the pending range ends.
-    fn forget_ends(&self) {
-        for mark in self.ends.take() {
-            if !mark.is_deleted() {
-                self.buffer.delete_mark(&mark);
-            }
-        }
+    fn check_range(&self, start: &gtk::TextIter, end: &gtk::TextIter, cursor: i32, asked: &mut Vec<Asked>) {
+        let (mut s, mut e) = (*start, *end);
+        while s < e && s.char() == '’' { s.forward_char(); }
+        while s < e && { let mut l = e; l.backward_char(); l.char() == '’' } { e.backward_char(); }
+        if e.offset() - s.offset() < 2 { return; }
+        if (s.offset()..=e.offset()).contains(&cursor) { return self.skip(&e); }
+        let w = self.buffer.text(&s, &e, false).to_string();
+        if w.chars().any(char::is_numeric) { self.flag(&s, &e, false); } else { asked.push((s, e, w)); }
     }
-
-    /// Asks about the word that ends at `run` (where a no-spell range starts), if any.
-    fn check_before(
-        &self,
-        run: &gtk::TextIter,
-        no_spell: &gtk::TextTag,
-        cursor: i32,
-        asked: &mut Vec<Asked>,
-    ) {
-        let end = *run;
-        let mut start = end;
-        loop {
-            let mut prev = start;
-            if !prev.backward_char() || prev.has_tag(no_spell) || !word_char(prev.char()) {
-                break;
-            }
-            start = prev;
-        }
-        self.check_range(&start, &end, cursor, asked);
-    }
-
-    /// Asks about the first word of the buffer.
-    fn check_first(&self, no_spell: Option<&gtk::TextTag>, cursor: i32, asked: &mut Vec<Asked>) {
-        let start = self.buffer.start_iter();
-        let mut end = start;
-        while !end.is_end()
-            && word_char(end.char())
-            && !no_spell.is_some_and(|tag| end.has_tag(tag))
-        {
-            end.forward_char();
-        }
-        self.check_range(&start, &end, cursor, asked);
-    }
-
-    /// Puts `start..end` (one word) among the words `asked` about, which [`EdgeWords::decide`]
-    /// underlines when they are misspelled. Words of one character are left alone, words with
-    /// digits are never underlined, and the word at the cursor waits (until the cursor moves
-    /// away).
-    fn check_range(
-        &self,
-        start: &gtk::TextIter,
-        end: &gtk::TextIter,
-        cursor: i32,
-        asked: &mut Vec<Asked>,
-    ) {
-        // A `’` only inside a word.
-        let mut start = *start;
-        let mut end = *end;
-        while start < end && start.char() == '’' {
-            start.forward_char();
-        }
-        while start < end && {
-            let mut last = end;
-            last.backward_char();
-            last.char() == '’'
-        } {
-            end.backward_char();
-        }
-        if end.offset() - start.offset() < 2 {
-            return;
-        }
-        if (start.offset()..=end.offset()).contains(&cursor) {
-            self.skip(&end);
-            return;
-        }
-        let word = self.buffer.text(&start, &end, false).to_string();
-        if word.chars().any(|c| c.is_numeric()) {
-            self.flag(&start, &end, false);
-        } else {
-            asked.push(Asked { start, end, word });
-        }
-    }
-
-    /// The word that ends at `end` is being typed: left alone until the cursor moves away, as
-    /// libspelling does.
     fn skip(&self, end: &gtk::TextIter) {
-        let mark = self.buffer.create_mark(None, end, true);
-        if let Some(old) = self.skipped.replace(Some(mark))
-            && !old.is_deleted()
-        {
-            self.buffer.delete_mark(&old);
-        }
+        let m = self.buffer.create_mark(None, end, true);
+        let old = self.st.borrow_mut().skipped.replace(m);
+        if let Some(old) = old { del_mark(&self.buffer, &old); }
     }
-
-    /// Underlines the word `start..end` when it is `misspelled`, and removes its underline
-    /// when it is not.
-    fn flag(&self, start: &gtk::TextIter, end: &gtk::TextIter, misspelled: bool) {
-        let mut toggle = *start;
-        let fully = start.has_tag(&self.tag)
-            && (!toggle.forward_to_tag_toggle(Some(&self.tag)) || toggle >= *end);
-        let partly = fully || {
-            let mut t = *start;
-            t.forward_to_tag_toggle(Some(&self.tag)) && t < *end
-        };
-        if misspelled && !fully {
-            self.buffer.apply_tag(&self.tag, start, end);
-        } else if !misspelled && partly {
-            self.buffer.remove_tag(&self.tag, start, end);
-        }
+    fn flag(&self, s: &gtk::TextIter, e: &gtk::TextIter, misspelled: bool) {
+        let mut t = *s;
+        let fully = s.has_tag(&self.tag) && (!t.forward_to_tag_toggle(Some(&self.tag)) || t >= *e);
+        let partly = fully || { let mut t = *s; t.forward_to_tag_toggle(Some(&self.tag)) && t < *e };
+        if misspelled && !fully { self.buffer.apply_tag(&self.tag, s, e); }
+        else if !misspelled && partly { self.buffer.remove_tag(&self.tag, s, e); }
     }
-
     fn shutdown(&self) {
-        self.bump_generation();
-        for id in self.handlers.take() {
-            self.buffer.disconnect(id);
-        }
-        if let Some(id) = self.idle.take() {
-            id.remove();
-        }
-        for (start, end, _) in self.late.take().into_values().flatten() {
-            for mark in [start, end] {
-                if !mark.is_deleted() {
-                    self.buffer.delete_mark(&mark);
-                }
-            }
-        }
-        self.forget_ends();
-        if let Some(mark) = self.skipped.take()
-            && !mark.is_deleted()
-        {
-            self.buffer.delete_mark(&mark);
-        }
+        self.debounce.cancel();
+        let mut st = std::mem::take(&mut *self.st.borrow_mut());
+        st.epoch = st.epoch.wrapping_add(1);
+        st.signals.clear();
+        for (s, e, _) in st.late.into_values().flatten() { del_mark(&self.buffer, &s); del_mark(&self.buffer, &e); }
+        st.ends.iter().for_each(|m| del_mark(&self.buffer, m));
+        if let Some(m) = st.skipped { del_mark(&self.buffer, &m); }
     }
 }
 
-/// Keeps the underline off text that is not prose (see the module docs, "Text that is not
-/// prose").
+#[rustfmt::skip]
 struct ProseFilter {
-    editor: Weak<Editor>,
-    doc: Weak<Document>,
-    buffer: sourceview5::Buffer,
-    /// The adapter's underline tag.
-    tag: gtk::TextTag,
-    /// The tokens of the line last asked about: (document version, line, tokens). A version of
-    /// `u64::MAX` marks them stale: the scanner states of their line changed without an edit (a
-    /// rebuild with other rules, `[editor] math_envs`).
-    tokens: RefCell<(u64, u32, Vec<lemma_syntax::Token>)>,
-    /// Lines whose scanner states changed since the last recheck (`start..end`, kept in step
-    /// with later changes).
-    pending: Cell<Option<(u32, u32)>>,
-    idle: RefCell<Option<glib::SourceId>>,
-    handler: RefCell<Option<glib::SignalHandlerId>>,
-    observers: RefCell<Vec<ObserverId>>,
+    editor: Weak<Editor>, doc: Weak<Document>, buffer: sourceview5::Buffer,
+    tokens: RefCell<(u64, u32, Vec<lemma_syntax::Token>)>, pending: Cell<Option<(u32, u32)>>,
+    idle: IdleCoalescer, signals: RefCell<SignalGroup>, observers: RefCell<Vec<ObserverId>>,
 }
 
+#[rustfmt::skip]
 impl ProseFilter {
-    /// The filter of `editor`'s buffer (LaTeX buffers only: others have no scanner tokens).
     fn new(editor: &Rc<Editor>, tag: gtk::TextTag) -> Option<Rc<Self>> {
         highlight::highlighter(editor)?;
         let doc = editor.document();
-        let filter = Rc::new(Self {
-            editor: Rc::downgrade(editor),
-            doc: Rc::downgrade(doc),
-            buffer: editor.buffer().clone(),
-            tag,
-            tokens: RefCell::new((u64::MAX, 0, Vec::new())),
-            pending: Cell::new(None),
-            idle: RefCell::new(None),
-            handler: RefCell::new(None),
-            observers: RefCell::default(),
+        let f = Rc::new(Self {
+            editor: Rc::downgrade(editor), doc: Rc::downgrade(doc), buffer: editor.buffer().clone(),
+            tokens: RefCell::new((u64::MAX, 0, Vec::new())), pending: Cell::new(None),
+            idle: IdleCoalescer::new(), signals: RefCell::default(), observers: RefCell::default(),
         });
-        let weak = Rc::downgrade(&filter);
-        let handler = filter
-            .buffer
-            .connect_apply_tag(move |buffer, tag, start, end| {
-                if let Some(filter) = weak.upgrade()
-                    && *tag == filter.tag
-                    && !filter.is_prose(start, end)
-                {
-                    // Before GTK's own handler applies it.
-                    buffer.stop_signal_emission_by_name("apply-tag");
-                }
-            });
-        filter.handler.replace(Some(handler));
-        let mut observers = Vec::new();
-        let weak = Rc::downgrade(&filter);
-        observers.push(doc.connect_lines_changed(move |first, removed, added| {
-            if let Some(filter) = weak.upgrade() {
-                filter.lines_changed(first, removed, added);
-            }
-        }));
-        let weak = Rc::downgrade(&filter);
-        observers.push(doc.connect_retag(move |lines| {
-            if let Some(filter) = weak.upgrade() {
-                filter.retagged(lines);
-            }
-        }));
-        filter.observers.replace(observers);
-        Some(filter)
+        let weak = Rc::downgrade(&f);
+        let id = f.buffer.connect_apply_tag(move |buf, t, s, e| {
+            if *t == tag && weak.upgrade().is_some_and(|f| !f.is_prose(s, e)) { buf.stop_signal_emission_by_name("apply-tag"); }
+        });
+        f.signals.borrow_mut().push(&f.buffer, id);
+        f.observers.replace(vec![
+            doc.connect_lines_changed(weak_cb!(&f, |f, a, r, add| f.lines_changed(a, r, add))),
+            doc.connect_retag(weak_cb!(&f, |f, ls| f.retagged(ls))),
+        ]);
+        Some(f)
     }
-
-    /// Whether `start..end` (a word) is prose for the scanner: no part of it is in a token that is
-    /// not text. True when that cannot be told cheaply (no scanner states yet, or GTK's lines
-    /// are not the document's).
     fn is_prose(&self, start: &gtk::TextIter, end: &gtk::TextIter) -> bool {
-        let Some(doc) = self.doc.upgrade() else {
-            return true;
-        };
-        let Ok(states) = doc.line_states.try_borrow() else {
-            return true;
-        };
-        let Some(states) = states.as_ref() else {
-            return true;
-        };
-        if !doc.gtk_lines_match() {
-            return true;
-        }
+        let Some(doc) = self.doc.upgrade().filter(|d| d.gtk_lines_match()) else { return true };
+        let Ok(states) = doc.line_states.try_borrow() else { return true };
+        let Some(states) = states.as_ref() else { return true };
         let count = doc.line_index().line_count();
         let (first, last) = (start.line().max(0) as u32, end.line().max(0) as u32);
+        let mut cached = self.tokens.borrow_mut();
         for line in first..=last.min(count.saturating_sub(1)) {
-            let from = if line == first {
-                start.line_index().max(0) as u32
-            } else {
-                0
-            };
-            let to = if line == last {
-                end.line_index().max(0) as u32
-            } else {
-                u32::MAX
-            };
-            let mut cached = self.tokens.borrow_mut();
-            let (version, at, tokens) = &mut *cached;
-            if *version != doc.version() || *at != line {
-                let Some(text) = doc.line_text(line) else {
-                    return true;
-                };
-                tokens.clear();
-                states.tokens(line, &text, tokens);
-                (*version, *at) = (doc.version(), line);
+            let from = if line == first { start.line_index().max(0) as u32 } else { 0 };
+            let to = if line == last { end.line_index().max(0) as u32 } else { u32::MAX };
+            if cached.0 != doc.version() || cached.1 != line {
+                let Some(text) = doc.line_text(line) else { return true };
+                cached.2.clear(); states.tokens(line, &text, &mut cached.2); (cached.0, cached.1) = (doc.version(), line);
             }
-            if tokens
-                .iter()
-                .any(|t| t.kind.no_spell() && t.start < to && from < t.end)
-            {
-                return false;
-            }
+            if cached.2.iter().any(|t| t.kind.no_spell() && t.start < to && from < t.end) { return false; }
         }
         true
     }
-
-    /// After a change: the pending lines follow the text.
-    fn lines_changed(&self, first: u32, removed: u32, added: u32) {
-        let Some((start, end)) = self.pending.get() else {
-            return;
-        };
-        let map = |line: u32, past: u32| {
-            if line >= first + removed {
-                line - removed + added
-            } else if line > first {
-                past
-            } else {
-                line
-            }
-        };
-        self.pending
-            .set(Some((map(start, first), map(end, first + added))));
+    fn lines_changed(&self, first: u32, rem: u32, add: u32) {
+        let Some((s, e)) = self.pending.get() else { return };
+        let map = |l: u32, p: u32| if l >= first + rem { l - rem + add } else if l > first { p } else { l };
+        self.pending.set(Some((map(s, first), map(e, first + add))));
     }
-
-    /// The scanner states of `lines` changed: recheck them (see the module docs) before the
-    /// next frame.
     fn retagged(self: &Rc<Self>, lines: Range<u32>) {
-        {
-            let mut cached = self.tokens.borrow_mut();
-            if lines.contains(&cached.1) {
-                cached.0 = u64::MAX;
-            }
-        }
-        let range = match self.pending.get() {
-            Some((start, end)) => (start.min(lines.start), end.max(lines.end)),
-            None => (lines.start, lines.end),
-        };
-        self.pending.set(Some(range));
-        if self.idle.borrow().is_some() {
-            return;
-        }
+        if lines.contains(&self.tokens.borrow().1) { self.tokens.borrow_mut().0 = u64::MAX; }
+        let r = match self.pending.get() { Some((s, e)) => (s.min(lines.start), e.max(lines.end)), None => (lines.start, lines.end) };
+        self.pending.set(Some(r));
         let weak = Rc::downgrade(self);
-        let id = glib::idle_add_local_full(glib::Priority::DEFAULT_IDLE, move || {
-            if let Some(filter) = weak.upgrade() {
-                filter.idle.take();
-                filter.recheck();
-            }
-            glib::ControlFlow::Break
-        });
-        self.idle.replace(Some(id));
+        self.idle.schedule(glib::Priority::DEFAULT_IDLE, move || { if let Some(f) = weak.upgrade() { f.recheck(); } });
     }
-
-    /// Hands the pending lines that the highlighter does not keep tagged to libspelling again.
     fn recheck(&self) {
-        let Some((start, end)) = self.pending.take() else {
-            return;
-        };
-        let (Some(editor), Some(doc)) = (self.editor.upgrade(), self.doc.upgrade()) else {
-            return;
-        };
-        let Some(highlighter) = highlight::highlighter(&editor) else {
-            return;
-        };
-        let Some(no_spell) = self.buffer.tag_table().lookup(NO_SPELL_TAG) else {
-            return;
-        };
-        if !doc.gtk_lines_match() {
-            return;
-        }
-        let count = doc.line_index().line_count();
-        let window = highlighter.window().map_or(0..0, |w| w.tagged);
-        let end = end.min(count);
-        let mut line = start.min(end);
-        while line < end {
-            // A run of lines the highlighter leaves alone.
-            let skip = |l: u32| window.contains(&l) || highlighter.is_current(l);
-            if skip(line) {
-                line += 1;
-                continue;
-            }
+        let Some((start, end)) = self.pending.take() else { return };
+        let (Some(ed), Some(doc)) = (self.editor.upgrade(), self.doc.upgrade()) else { return };
+        let (Some(h), Some(ns)) = (highlight::highlighter(&ed), self.buffer.tag_table().lookup(NO_SPELL_TAG)) else { return };
+        if !doc.gtk_lines_match() { return; }
+        let (count, win) = (doc.line_index().line_count(), h.window().map_or(0..0, |w| w.tagged));
+        let lo = start.max(win.start.saturating_sub(OFFSCREEN_RECHECK_MARGIN));
+        let hi = end.min(count).min(win.end.saturating_add(OFFSCREEN_RECHECK_MARGIN));
+        let mut line = lo.min(hi);
+        while line < hi {
+            let skip = |l: u32| win.contains(&l) || h.is_current(l);
+            if skip(line) { line += 1; continue; }
             let run = line;
-            while line < end && !skip(line) {
-                line += 1;
-            }
-            let Some(from) = self.buffer.iter_at_line(run as i32) else {
-                break;
-            };
-            let to = self
-                .buffer
-                .iter_at_line(line as i32)
-                .filter(|_| line < count)
-                .unwrap_or_else(|| self.buffer.end_iter());
-            // libspelling checks a range again when the no-spell tag changes on it.
-            self.buffer.apply_tag(&no_spell, &from, &to);
-            self.buffer.remove_tag(&no_spell, &from, &to);
+            while line < hi && !skip(line) { line += 1; }
+            let Some(from) = self.buffer.iter_at_line(run as i32) else { break };
+            let to = self.buffer.iter_at_line(line as i32).filter(|_| line < count).unwrap_or_else(|| self.buffer.end_iter());
+            self.buffer.apply_tag(&ns, &from, &to);
+            self.buffer.remove_tag(&ns, &from, &to);
         }
     }
-
     fn shutdown(&self) {
-        if let Some(id) = self.handler.take() {
-            self.buffer.disconnect(id);
-        }
-        if let Some(id) = self.idle.take() {
-            id.remove();
-        }
-        if let Some(doc) = self.doc.upgrade() {
-            for id in self.observers.take() {
-                doc.disconnect(id);
-            }
-        }
+        self.signals.borrow_mut().clear(); self.idle.cancel();
+        if let Some(d) = self.doc.upgrade() { self.observers.take().into_iter().for_each(|id| d.disconnect(id)); }
     }
 }
 
-/// One editor of a window.
+#[rustfmt::skip]
+struct Checking {
+    adapter: libspelling::TextBufferAdapter, menu: gio::MenuModel, controllers: [gtk::EventController; 2],
+    signals: SignalGroup, edges: Option<Rc<EdgeWords>>, filter: Option<Rc<ProseFilter>>,
+}
+#[rustfmt::skip]
 struct EditorSpell {
-    editor: Weak<Editor>,
-    view: glib::WeakRef<TexView>,
-    checking: RefCell<Option<Checking>>,
-    /// One-shot `connect_retag` observer waiting for initial scanner states before enabling.
-    wait_retag: RefCell<Option<(Weak<Document>, ObserverId)>>,
-    /// Bumped whenever checking is (re)created or removed, so a word-list load that finishes
-    /// late does not switch on an adapter that was replaced meanwhile.
-    generation: Cell<u64>,
+    editor: Weak<Editor>, view: glib::WeakRef<TexView>, checking: RefCell<Option<Checking>>,
+    wait_retag: RefCell<Option<(Weak<Document>, ObserverId)>>, epoch: Cell<u64>,
 }
-
-/// The spell-checking state of one window.
+#[rustfmt::skip]
 struct WindowSpell {
-    window: Weak<WindowState>,
-    action: gio::SimpleAction,
-    /// Whether checking is on (the action's state).
-    enabled: Cell<bool>,
-    /// The `[spell]` values last applied, to tell what a reload changed.
-    applied: RefCell<lemma_config::SpellCfg>,
-    /// Languages already reported as missing.
-    reported: RefCell<HashSet<String>>,
-    editors: RefCell<Vec<Rc<EditorSpell>>>,
-    hook: Cell<Option<HookId>>,
+    window: Weak<WindowState>, action: gio::SimpleAction, enabled: Cell<bool>,
+    applied: RefCell<lemma_config::SpellCfg>, reported: RefCell<HashSet<String>>,
+    editors: RefCell<Vec<Rc<EditorSpell>>>, hook: Cell<Option<HookId>>,
 }
 
-thread_local! {
-    static WINDOWS: RefCell<Vec<Rc<WindowSpell>>> = const { RefCell::new(Vec::new()) };
-}
-
+#[rustfmt::skip]
 fn window_spell(state: &WindowState) -> Option<Rc<WindowSpell>> {
-    WINDOWS.with_borrow_mut(|windows| {
-        windows.retain(|w| w.window.strong_count() > 0);
-        windows
-            .iter()
-            .find(|w| std::ptr::eq(w.window.as_ptr(), state))
-            .cloned()
-    })
+    WINDOWS.with_borrow_mut(|ws| { ws.retain(|w| w.window.strong_count() > 0); ws.iter().find(|w| std::ptr::eq(w.window.as_ptr(), state)).cloned() })
 }
 
-/// The window's spell state, created (with its action, menu item and reload hook) on first use.
+#[rustfmt::skip]
 fn window_spell_for(state: &Rc<WindowState>) -> Rc<WindowSpell> {
-    if let Some(ws) = window_spell(state) {
-        return ws;
-    }
-    let enabled = state.config.spell.enabled;
-    let action = gio::SimpleAction::new_stateful(TOGGLE_ACTION, None, &enabled.to_variant());
+    if let Some(ws) = window_spell(state) { return ws; }
+    let on = state.config.spell.enabled;
+    let action = gio::SimpleAction::new_stateful(TOGGLE_ACTION, None, &on.to_variant());
     let ws = Rc::new(WindowSpell {
-        window: Rc::downgrade(state),
-        action: action.clone(),
-        enabled: Cell::new(enabled),
-        applied: RefCell::new(state.config.spell.clone()),
-        reported: RefCell::default(),
-        editors: RefCell::default(),
-        hook: Cell::new(None),
+        window: Rc::downgrade(state), action: action.clone(), enabled: Cell::new(on),
+        applied: RefCell::new(state.config.spell.clone()), reported: RefCell::default(),
+        editors: RefCell::default(), hook: Cell::new(None),
     });
-    let weak = Rc::downgrade(&ws);
-    action.connect_activate(move |_, _| {
-        if let Some(ws) = weak.upgrade() {
-            ws.set_enabled(!ws.enabled.get());
-        }
-    });
-    let weak = Rc::downgrade(&ws);
-    action.connect_change_state(move |_, value| {
-        if let (Some(ws), Some(on)) = (weak.upgrade(), value.and_then(|v| v.get::<bool>())) {
-            ws.set_enabled(on);
-        }
-    });
+    action.connect_activate(weak_cb!(&ws, |w, _, _| w.set_enabled(!w.enabled.get())));
+    action.connect_change_state(weak_cb!(&ws, |w, _, v| if let Some(on) = v.and_then(|v| v.get::<bool>()) { w.set_enabled(on); }));
     state.window.add_action(&action);
-    for &(name, label, forward) in &[
-        (NEXT_ACTION, "Next Misspelling", true),
-        (PREV_ACTION, "Previous Misspelling", false),
-    ] {
-        let nav = gio::SimpleAction::new(name, None);
-        let weak_state = Rc::downgrade(state);
-        nav.connect_activate(move |_, _| {
-            if let Some(state) = weak_state.upgrade() {
-                jump_misspelling(&state, forward);
-            }
-        });
-        state.window.add_action(&nav);
-        app::describe_action(&format!("win.{name}"), label, ShortcutGroup::Editing, None);
+    for &(name, lbl, fwd) in &[(NEXT_ACTION, "Next Misspelling", true), (PREV_ACTION, "Previous Misspelling", false)] {
+        add_action(&state.window, name, weak_cb!(state, |st| { jump_misspelling(&st, fwd); }));
+        app::describe_action(&format!("win.{name}"), lbl, ShortcutGroup::Editing, None);
     }
-    app::set_default_accels(
-        state,
-        &[
-            ("win.spell-next", &["F7"]),
-            ("win.spell-prev", &["<Shift>F7"]),
-        ],
-    );
-    state
-        .header
-        .menu_view
-        .append(Some(TOGGLE_LABEL), Some(&format!("win.{TOGGLE_ACTION}")));
-    ws.hook
-        .set(Some(state.connect_config_changed(|state, file| {
-            if file == ConfigFile::Config
-                && let Some(ws) = window_spell(state)
-            {
-                ws.config_changed(state);
-            }
-        })));
-    let weak = Rc::downgrade(&ws);
-    state.window.connect_destroy(move |_| {
-        if let Some(ws) = weak.upgrade() {
-            ws.shutdown();
-        }
-    });
-    WINDOWS.with_borrow_mut(|windows| windows.push(ws.clone()));
+    app::set_default_accels(state, &[("win.spell-next", &["F7"]), ("win.spell-prev", &["<Shift>F7"])]);
+    state.header.menu_view.append(Some("Check Spelling"), Some(&format!("win.{TOGGLE_ACTION}")));
+    ws.hook.set(Some(state.connect_config_changed(|st, file| {
+        if file == ConfigFile::Config && let Some(w) = window_spell(st) { w.config_changed(st); }
+    })));
+    state.window.connect_destroy(weak_cb!(&ws, |w, _| w.shutdown()));
+    WINDOWS.with_borrow_mut(|l| l.push(ws.clone()));
     ws
 }
 
-/// Starts spell checking in `editor` (see the module docs).
+#[rustfmt::skip]
 pub fn attach_after_first_frame(state: &Rc<WindowState>, editor: &Rc<Editor>) {
-    if is_bib(editor) {
-        return;
-    }
+    let is_bib = editor.buffer().language().is_some_and(|l| l.id() == "bibtex")
+        || editor.document().path().extension().is_some_and(|e| e.eq_ignore_ascii_case("bib"));
+    if is_bib { return; }
     let ws = window_spell_for(state);
-    if ws.find(editor).is_some() {
-        return;
-    }
+    if ws.find(editor).is_some() { return; }
     let entry = Rc::new(EditorSpell {
-        editor: Rc::downgrade(editor),
-        view: editor.view().downgrade(),
-        checking: RefCell::new(None),
-        wait_retag: RefCell::new(None),
-        generation: Cell::new(0),
+        editor: Rc::downgrade(editor), view: editor.view().downgrade(),
+        checking: RefCell::default(), wait_retag: RefCell::default(), epoch: Cell::new(0),
     });
     ws.editors.borrow_mut().push(entry.clone());
-    if ws.enabled.get() {
-        ws.start(state, &entry);
-    }
+    if ws.enabled.get() { ws.start(state, &entry); }
 }
 
-/// Stops it (see the module docs). Safe when [`attach_after_first_frame`] never ran.
+#[rustfmt::skip]
 pub fn detach(state: &Rc<WindowState>, editor: &Rc<Editor>) {
-    let Some(ws) = window_spell(state) else {
-        return;
-    };
+    let Some(ws) = window_spell(state) else { return };
     let removed = {
-        let mut editors = ws.editors.borrow_mut();
-        let at = editors
-            .iter()
-            .position(|e| std::ptr::eq(e.editor.as_ptr(), Rc::as_ptr(editor)));
-        at.map(|i| editors.remove(i))
+        let mut eds = ws.editors.borrow_mut();
+        eds.iter().position(|e| std::ptr::eq(e.editor.as_ptr(), Rc::as_ptr(editor))).map(|i| eds.remove(i))
     };
-    if let Some(entry) = removed {
-        stop(&entry, Some(editor));
-    }
+    if let Some(e) = removed { stop(&e, Some(editor)); }
 }
 
-/// Whether `editor` shows a BibTeX file.
-fn is_bib(editor: &Editor) -> bool {
-    let bib_language = editor
-        .buffer()
-        .language()
-        .is_some_and(|l| l.id() == "bibtex");
-    bib_language
-        || editor
-            .document()
-            .path()
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
-}
-
+#[rustfmt::skip]
 impl WindowSpell {
-    fn find(&self, editor: &Editor) -> Option<Rc<EditorSpell>> {
-        self.editors
-            .borrow()
-            .iter()
-            .find(|e| std::ptr::eq(e.editor.as_ptr(), editor))
-            .cloned()
-    }
-
-    /// The editors that are still open.
-    fn live_editors(&self) -> Vec<Rc<EditorSpell>> {
-        self.editors
-            .borrow_mut()
-            .retain(|e| e.editor.strong_count() > 0);
-        self.editors.borrow().clone()
-    }
-
-    /// Switches checking on or off in every editor of the window.
+    fn find(&self, ed: &Editor) -> Option<Rc<EditorSpell>> { self.editors.borrow().iter().find(|e| std::ptr::eq(e.editor.as_ptr(), ed)).cloned() }
+    fn live_editors(&self) -> Vec<Rc<EditorSpell>> { self.editors.borrow_mut().retain(|e| e.editor.strong_count() > 0); self.editors.borrow().clone() }
     fn set_enabled(&self, on: bool) {
         self.action.set_state(&on.to_variant());
-        if self.enabled.replace(on) == on {
-            return;
-        }
-        let Some(state) = self.window.upgrade() else {
-            return;
-        };
-        for entry in self.live_editors() {
-            if on {
-                self.start(&state, &entry);
-            } else {
-                stop(&entry, None);
-            }
-        }
+        if self.enabled.replace(on) == on { return; }
+        let Some(st) = self.window.upgrade() else { return };
+        for e in self.live_editors() { if on { self.start(&st, &e); } else { stop(&e, None); } }
     }
-
-    /// Applies what a config reload changed in `[spell]`.
     fn config_changed(&self, state: &Rc<WindowState>) {
-        let new = state.config.spell.clone();
-        let old = self.applied.replace(new.clone());
-        if new.enabled != old.enabled {
-            self.set_enabled(new.enabled);
-        }
-        if !self.enabled.get() {
+        let (new, old) = (state.config.spell.clone(), self.applied.replace(state.config.spell.clone()));
+        if new.enabled != old.enabled { self.set_enabled(new.enabled); }
+        if !self.enabled.get() { return; }
+        if new.language != old.language {
+            for e in self.live_editors() { stop(&e, None); self.start(state, &e); }
             return;
         }
-        if new.language != old.language {
-            // New checkers for the new language.
-            for entry in self.live_editors() {
-                stop(&entry, None);
-                self.start(state, &entry);
-            }
-        } else {
-            // The lists may have changed on disk, or their paths: read what changed, once per
-            // language in use.
-            let lists = configured_lists(state);
-            let mut languages = HashSet::new();
-            for entry in self.live_editors() {
-                let checker = {
-                    let checking = entry.checking.borrow();
-                    let Some(checking) = checking.as_ref() else {
-                        continue;
-                    };
-                    checking.adapter.checker()
-                };
-                let Some(checker) = checker else {
-                    continue;
-                };
-                let language = checker
-                    .language()
-                    .map(|l| l.to_string())
-                    .unwrap_or_default();
-                if languages.insert(language.clone()) {
-                    glib::spawn_future_local(load_and_recheck(checker, language, lists.clone()));
-                }
-            }
+        let (lists, mut langs) = (configured_lists(state), HashSet::new());
+        for e in self.live_editors() {
+            let Some(c) = e.checking.borrow().as_ref().and_then(|c| c.adapter.checker()) else { continue };
+            let lang = c.language().map(|l| l.to_string()).unwrap_or_default();
+            if langs.insert(lang.clone()) { glib::spawn_future_local(load_and_recheck(c, lang, lists.clone())); }
         }
     }
-
-    /// Creates the adapter of `entry` (see the module docs); it starts checking once the word
-    /// lists are loaded.
     fn start(&self, state: &Rc<WindowState>, entry: &Rc<EditorSpell>) {
-        let (Some(editor), Some(view)) = (entry.editor.upgrade(), entry.view.upgrade()) else {
+        let (Some(editor), Some(view)) = (entry.editor.upgrade(), entry.view.upgrade()) else { return };
+        if entry.checking.borrow().is_some() { return; }
+        let Some((lang, msg)) = resolve_language(&state.config.spell.language) else {
+            let first = self.reported.borrow_mut().insert(String::new());
+            if first { state.toast("Spell checking: no dictionary is installed"); }
             return;
         };
-        if entry.checking.borrow().is_some() {
-            return;
+        if let Some(msg) = msg {
+            let first = self.reported.borrow_mut().insert(state.config.spell.language.clone());
+            if first { tracing::warn!("{msg}"); state.toast(&msg); }
         }
-        let Some((language, message)) = resolve_language(&state.config.spell.language) else {
-            if self.reported.borrow_mut().insert(String::new()) {
-                state.toast("Spell checking: no dictionary is installed");
-            }
-            return;
-        };
-        if let Some(message) = message
-            && self
-                .reported
-                .borrow_mut()
-                .insert(state.config.spell.language.clone())
-        {
-            tracing::warn!("{message}");
-            state.toast(&message);
-        }
-        let checker = libspelling::Checker::new(Some(&provider()), Some(&language));
-        let buffer = editor.buffer();
-        let adapter = libspelling::TextBufferAdapter::new(buffer, &checker);
+        let (checker, buf) = (libspelling::Checker::new(Some(&libspelling::Provider::default()), Some(&lang)), editor.buffer());
+        let adapter = libspelling::TextBufferAdapter::new(buf, &checker);
         adapter.set_enabled(false);
         let menu = adapter.menu_model();
         view.insert_action_group("spelling", Some(&adapter));
         editor.extra_menu().insert_section(0, None, &menu);
 
-        // A right click: the clicked word's suggestions.
-        let gesture = gtk::GestureClick::new();
-        gesture.set_button(gdk::BUTTON_SECONDARY);
-        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(&editor);
-        gesture.connect_pressed(move |_, _, x, y| {
-            if let Some(editor) = weak.upgrade() {
-                let view = editor.view();
-                let (bx, by) =
-                    view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-                let at = view.iter_at_location(bx, by);
-                prepare_context_menu(&editor, at.as_ref());
-            }
-        });
-        view.add_controller(gesture.clone());
-        // The Menu key and Shift+F10: the suggestions for the word at the cursor. An observing
-        // controller on the view (it never stops a key, so its place among the view's
-        // controllers does not matter, and the key layer stays free of it).
-        let menu_key = gtk::EventControllerKey::new();
-        menu_key.set_name(Some("lemma-spell-menu-key"));
-        menu_key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(&editor);
-        menu_key.connect_key_pressed(move |_, keyval, _, state| {
-            if let Some(editor) = weak.upgrade() {
-                menu_key_pressed(&editor, keyval, state);
-            }
-            glib::Propagation::Proceed
-        });
-        view.add_controller(menu_key.clone());
-        // Before EdgeWords and libspelling apply anything.
-        let filter = adapter.tag().and_then(|tag| ProseFilter::new(&editor, tag));
-        let edges = EdgeWords::new(buffer, &adapter);
-        // Another language from the menu: load the word lists (as configured now) for it too.
-        let lists = configured_lists(state);
-        let language_handler = {
-            let window = Rc::downgrade(state);
-            let edges_weak = edges.as_ref().map(Rc::downgrade);
-            adapter.connect_language_notify(move |adapter| {
-                if let Some(edges) = edges_weak.as_ref().and_then(Weak::upgrade) {
-                    edges.bump_generation();
-                }
-                let (Some(checker), Some(language), Some(state)) =
-                    (adapter.checker(), adapter.language(), window.upgrade())
-                else {
-                    return;
-                };
-                glib::spawn_future_local(load_and_recheck(
-                    checker,
-                    language.to_string(),
-                    configured_lists(&state),
-                ));
-            })
-        };
-        // Checking switched on (also from the menu's own Check Spelling): look at everything.
-        let enabled_handler = edges.as_ref().map(|edges| {
-            let weak = Rc::downgrade(edges);
-            adapter.connect_enabled_notify(move |adapter| {
-                if let Some(edges) = weak.upgrade() {
-                    edges.bump_generation();
-                    if adapter.is_enabled() {
-                        edges.mark_all();
-                    }
-                }
-            })
-        });
-        let generation = entry.generation.get() + 1;
-        entry.generation.set(generation);
-        entry.checking.replace(Some(Checking {
-            adapter: adapter.clone(),
-            menu,
-            gesture,
-            menu_key,
-            language_handler: Some(language_handler),
-            enabled_handler,
-            edges,
-            filter,
+        let click = set!(gtk::GestureClick::new(); set_button(gdk::BUTTON_SECONDARY), set_propagation_phase(gtk::PropagationPhase::Capture));
+        click.connect_pressed(weak_cb!(&editor, |ed, _, _, x, y| {
+            let v = ed.view();
+            let (bx, by) = v.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+            prepare_context_menu(&ed, v.iter_at_location(bx, by).as_ref());
         }));
-        let weak = Rc::downgrade(entry);
-        let doc = Rc::downgrade(editor.document());
-        // The task must not keep the adapter: one that `stop` let go of while this waits would
-        // go on listening to the buffer without its underline tag (the highlighter's next
-        // no-spell tag made it remove that tag: a GTK critical).
-        let adapter = adapter.downgrade();
-        glib::spawn_future_local(async move {
-            if load_lists(checker, language.clone(), lists).await > 0 {
-                // Words other documents of the language did not accept so far.
-                recheck_language(&language);
-            }
-            let current = || {
-                weak.upgrade().is_some_and(|entry| {
-                    entry.generation.get() == generation && entry.checking.borrow().is_some()
-                })
-            };
-            if !current() {
-                return;
-            }
-            let Some(doc_rc) = doc.upgrade() else {
-                return;
-            };
-            // The scanner states first (a large file builds them on the jobs thread): without
-            // them, text that is not prose cannot be told.
-            if !doc_rc.is_open() || doc_rc.has_line_states() {
-                if let Some(adapter) = adapter.upgrade() {
-                    adapter.set_enabled(true);
-                }
-                return;
-            }
-            let slot: Rc<Cell<Option<ObserverId>>> = Rc::new(Cell::new(None));
-            let slot_cb = slot.clone();
-            let doc_weak = doc.clone();
-            let weak_cb = weak.clone();
-            let adapter_cb = adapter.clone();
-            let id = doc_rc.connect_retag(move |_| {
-                let Some(d) = doc_weak.upgrade() else {
-                    return;
-                };
-                let still_current = weak_cb.upgrade().is_some_and(|entry| {
-                    entry.generation.get() == generation && entry.checking.borrow().is_some()
-                });
-                if !still_current || !d.is_open() || d.has_line_states() {
-                    if let Some(id) = slot_cb.take() {
-                        d.disconnect(id);
-                    }
-                    if let Some(entry) = weak_cb.upgrade() {
-                        entry.wait_retag.replace(None);
-                    }
-                    if still_current && d.has_line_states() {
-                        let weak_idle = weak_cb.clone();
-                        let adapter_idle = adapter_cb.clone();
-                        glib::idle_add_local_once(move || {
-                            if weak_idle.upgrade().is_some_and(|entry| {
-                                entry.generation.get() == generation
-                                    && entry.checking.borrow().is_some()
-                            }) && let Some(adapter) = adapter_idle.upgrade()
-                            {
-                                adapter.set_enabled(true);
-                            }
-                        });
-                    }
-                }
-            });
-            slot.set(Some(id));
-            if let Some(entry) = weak.upgrade() {
-                entry.wait_retag.replace(Some((doc, id)));
+        let mkey = set!(gtk::EventControllerKey::new(); set_name(Some("lemma-spell-menu-key")), set_propagation_phase(gtk::PropagationPhase::Capture));
+        let wed = Rc::downgrade(&editor);
+        mkey.connect_key_pressed(move |_, k, _, s| { if let Some(ed) = wed.upgrade() { menu_key_pressed(&ed, k, s); } glib::Propagation::Proceed });
+        view.add_controller(click.clone()); view.add_controller(mkey.clone());
+
+        let (filter, edges, mut signals) = (adapter.tag().and_then(|t| ProseFilter::new(&editor, t)), EdgeWords::new(buf, &adapter), SignalGroup::new());
+        let (win, ew) = (Rc::downgrade(state), edges.as_ref().map(Rc::downgrade));
+        let id = adapter.connect_language_notify(move |a| {
+            if let Some(e) = ew.as_ref().and_then(Weak::upgrade) { e.bump(); }
+            if let (Some(c), Some(l), Some(st)) = (a.checker(), a.language(), win.upgrade()) {
+                glib::spawn_future_local(load_and_recheck(c, l.to_string(), configured_lists(&st)));
             }
         });
+        signals.push(&adapter, id);
+        if let Some(e) = &edges {
+            let id = adapter.connect_enabled_notify(weak_cb!(e, |e, a| { e.bump(); if a.is_enabled() { e.mark(0, e.buffer.char_count()); } }));
+            signals.push(&adapter, id);
+        }
+        let epoch = entry.epoch.replace(entry.epoch.get() + 1) + 1;
+        entry.checking.replace(Some(Checking { adapter: adapter.clone(), menu, controllers: [click.upcast(), mkey.upcast()], signals, edges, filter }));
+        let (lists, weak, doc, aw) = (configured_lists(state), Rc::downgrade(entry), Rc::downgrade(editor.document()), adapter.downgrade());
+        glib::spawn_future_local(async move { load_and_recheck(checker, lang, lists).await; enable_when_ready(weak, doc, aw, epoch); });
     }
-
-    /// Removes checking from every editor (the window is going away).
     fn shutdown(&self) {
-        for entry in self.editors.take() {
-            stop(&entry, None);
-        }
-        if let (Some(state), Some(id)) = (self.window.upgrade(), self.hook.take()) {
-            state.disconnect(id);
-        }
+        self.editors.take().iter().for_each(|e| stop(e, None));
+        if let (Some(st), Some(id)) = (self.window.upgrade(), self.hook.take()) { st.disconnect(id); }
     }
 }
 
-/// Removes `entry`'s adapter, its underlines, menu section, actions and controllers.
-fn stop(entry: &EditorSpell, editor: Option<&Rc<Editor>>) {
-    entry.generation.set(entry.generation.get() + 1);
-    if let Some((doc, id)) = entry.wait_retag.take()
-        && let Some(doc) = doc.upgrade()
-    {
-        doc.disconnect(id);
-    }
-    let Some(checking) = entry.checking.take() else {
+#[rustfmt::skip]
+fn enable_when_ready(weak: Weak<EditorSpell>, doc: Weak<Document>, adapter: glib::WeakRef<libspelling::TextBufferAdapter>, epoch: u64) {
+    let ok = move |w: &Weak<EditorSpell>| w.upgrade().is_some_and(|e| e.epoch.get() == epoch && e.checking.borrow().is_some());
+    let Some(doc_rc) = doc.upgrade().filter(|_| ok(&weak)) else { return };
+    if !doc_rc.is_open() || doc_rc.has_line_states() {
+        if let Some(a) = adapter.upgrade() { a.set_enabled(true); }
         return;
-    };
-    if let Some(id) = checking.language_handler {
-        checking.adapter.disconnect(id);
     }
-    if let Some(id) = checking.enabled_handler {
-        checking.adapter.disconnect(id);
-    }
-    if let Some(edges) = &checking.edges {
-        edges.shutdown();
-    }
-    if let Some(filter) = &checking.filter {
-        filter.shutdown();
-    }
-    // Off first: the adapter removes its tags from the buffer.
-    checking.adapter.set_enabled(false);
-    // Then its underline tag leaves the tag table, which libspelling does not do: every
-    // switching off and on (or another language) left one more tag in the buffer, and each tag
-    // there slows every tag operation of GTK's (the highlighter's, every keystroke's).
-    //
-    // Only once the adapter is gone, though. It keeps a plain pointer to its tag, which the tag
-    // table alone owns, and uses it for as long as it lives (whenever the no-spell tag is
-    // applied to its buffer, and when it is switched): something else may hold the adapter a
-    // little longer than this (its menu model in an open menu, a pending check). With the tag
-    // freed under it, the next highlighted line made GTK log criticals about a text tag that
-    // is none, or crashed.
-    if let (Some(tag), Some(buffer)) = (checking.adapter.tag(), checking.adapter.buffer()) {
-        let buffer = buffer.downgrade();
-        checking.adapter.add_weak_ref_notify_local(move || {
-            // After the adapter's own clean-up, not in the middle of it.
-            glib::idle_add_local_once(move || {
-                if let Some(buffer) = buffer.upgrade() {
-                    buffer.tag_table().remove(&tag);
-                }
-            });
+    let slot: Rc<Cell<Option<ObserverId>>> = Rc::default();
+    let (sc, dw, wc, ac) = (slot.clone(), doc.clone(), weak.clone(), adapter);
+    let id = doc_rc.connect_retag(move |_| {
+        let Some(d) = dw.upgrade() else { return };
+        let cur = ok(&wc);
+        if !cur || !d.is_open() || d.has_line_states() {
+            if let Some(id) = sc.take() { d.disconnect(id); }
+            if let Some(e) = wc.upgrade() { e.wait_retag.replace(None); }
+            if cur && d.has_line_states() {
+                let (w2, a2) = (wc.clone(), ac.clone());
+                glib::idle_add_local_once(move || { if ok(&w2) && let Some(a) = a2.upgrade() { a.set_enabled(true); } });
+            }
+        }
+    });
+    slot.set(Some(id));
+    if let Some(e) = weak.upgrade() { e.wait_retag.replace(Some((doc, id))); }
+}
+
+#[rustfmt::skip]
+fn stop(entry: &EditorSpell, editor: Option<&Rc<Editor>>) {
+    entry.epoch.set(entry.epoch.get() + 1);
+    if let Some((d, id)) = entry.wait_retag.take() && let Some(d) = d.upgrade() { d.disconnect(id); }
+    let Some(mut c) = entry.checking.take() else { return };
+    c.signals.clear();
+    if let Some(e) = &c.edges { e.shutdown(); }
+    if let Some(f) = &c.filter { f.shutdown(); }
+    c.adapter.set_enabled(false);
+    if let (Some(tag), Some(buf)) = (c.adapter.tag(), c.adapter.buffer()) {
+        let buf = buf.downgrade();
+        c.adapter.add_weak_ref_notify_local(move || {
+            glib::idle_add_local_once(move || { if let Some(b) = buf.upgrade() { b.tag_table().remove(&tag); } });
         });
     }
-    let editor = editor.cloned().or_else(|| entry.editor.upgrade());
-    if let Some(view) = entry.view.upgrade() {
-        view.remove_controller(&checking.menu_key);
-        view.remove_controller(&checking.gesture);
-        view.insert_action_group("spelling", None::<&gio::ActionGroup>);
+    if let Some(v) = entry.view.upgrade() {
+        c.controllers.iter().for_each(|ctrl| v.remove_controller(ctrl));
+        v.insert_action_group("spelling", None::<&gio::ActionGroup>);
     }
-    if let Some(editor) = editor {
-        let menu = editor.extra_menu();
-        let section = (0..menu.n_items())
-            .find(|&i| menu.item_link(i, "section").as_ref() == Some(&checking.menu));
-        if let Some(i) = section {
-            menu.remove(i);
-        }
+    if let Some(ed) = editor.cloned().or_else(|| entry.editor.upgrade()) {
+        let menu = ed.extra_menu();
+        if let Some(i) = (0..menu.n_items()).find(|&i| menu.item_link(i, "section").as_ref() == Some(&c.menu)) { menu.remove(i); }
     }
 }
 
-// ───────────── API for the context menu and tests ─────────────
-
-fn checking_of<R>(editor: &Editor, f: impl FnOnce(&Checking) -> R) -> Option<R> {
-    let entry = WINDOWS.with_borrow(|windows| windows.iter().find_map(|w| w.find(editor)))?;
-    let checking = entry.checking.borrow();
-    checking.as_ref().map(f)
-}
-
-/// Fills in the suggestions of the context menu for the word at `at` (moving the cursor there,
-/// unless `at` is inside the selection), or for the word at the cursor.
+#[rustfmt::skip]
 pub fn prepare_context_menu(editor: &Editor, at: Option<&gtk::TextIter>) {
-    let Some(adapter) = adapter(editor) else {
-        return;
-    };
+    let Some(a) = adapter(editor) else { return };
     if let Some(at) = at {
-        let buffer = editor.buffer();
-        let inside = buffer
-            .selection_bounds()
-            .is_some_and(|(start, end)| at.in_range(&start, &end) || *at == end);
-        if !inside {
-            buffer.place_cursor(at);
-        }
+        let buf = editor.buffer();
+        if !buf.selection_bounds().is_some_and(|(s, e)| at.in_range(&s, &e) || *at == e) { buf.place_cursor(at); }
     }
-    adapter.update_corrections();
+    a.update_corrections();
 }
-
-/// What the Menu key and Shift+F10 do before GTK opens the context menu: fill in the suggestions
-/// for the word at the cursor. True for those keys.
-pub fn menu_key_pressed(editor: &Editor, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
-    let shift_f10 = keyval == gdk::Key::F10 && state.contains(gdk::ModifierType::SHIFT_MASK);
-    let menu = keyval == gdk::Key::Menu || shift_f10;
-    if menu {
-        prepare_context_menu(editor, None);
-    }
+#[rustfmt::skip]
+pub fn menu_key_pressed(editor: &Editor, key: gdk::Key, state: gdk::ModifierType) -> bool {
+    let menu = key == gdk::Key::Menu || (key == gdk::Key::F10 && state.contains(gdk::ModifierType::SHIFT_MASK));
+    if menu { prepare_context_menu(editor, None); }
     menu
 }
-
-/// The spelling adapter of `editor` while checking is on.
+#[rustfmt::skip]
 pub fn adapter(editor: &Editor) -> Option<libspelling::TextBufferAdapter> {
-    checking_of(editor, |c| c.adapter.clone())
+    let e = WINDOWS.with_borrow(|ws| ws.iter().find_map(|w| w.find(editor)))?;
+    e.checking.borrow().as_ref().map(|c| c.adapter.clone())
 }
+#[rustfmt::skip]
+pub fn is_checking(editor: &Editor) -> bool { adapter(editor).is_some_and(|a| a.is_enabled()) }
 
-/// Whether `editor`'s adapter exists and is checking (its word lists are loaded).
-pub fn is_checking(editor: &Editor) -> bool {
-    adapter(editor).is_some_and(|a| a.is_enabled())
-}
-
-/// Jumps to the next (`forward == true`) or previous (`forward == false`) misspelled word in
-/// `state`'s active editor, wrapping around with a toast when needed. Never instantiates
-/// `libspelling::Provider` when spell checking is off.
+#[rustfmt::skip]
 pub fn jump_misspelling(state: &WindowState, forward: bool) -> bool {
-    let Some(editor) = state.active_editor() else {
-        return false;
-    };
-    let Some(adapter) = adapter(&editor) else {
-        state.toast("Spell checking is off");
-        return false;
-    };
-    if !adapter.is_enabled() {
-        state.toast("Spell checking is off");
-        return false;
+    let Some(ed) = state.active_editor() else { return false };
+    let Some(a) = adapter(&ed).filter(|a| a.is_enabled()) else { state.toast("Spell checking is off"); return false; };
+    let Some(tag) = a.tag() else { state.toast("No misspellings found"); return false; };
+    let buf = ed.buffer();
+    let mut it = match buf.selection_bounds() { Some((s, e)) => if forward { e } else { s }, None => buf.iter_at_mark(&buf.get_insert()) };
+    if it.has_tag(&tag) {
+        if forward { let _ = it.forward_to_tag_toggle(Some(&tag)); }
+        else if !it.starts_tag(Some(&tag)) { let _ = it.backward_to_tag_toggle(Some(&tag)); }
     }
-    let Some(tag) = adapter.tag() else {
-        state.toast("No misspellings found");
-        return false;
-    };
-    let buffer = editor.buffer();
-    let mut iter = match buffer.selection_bounds() {
-        Some((start, end)) => {
-            if forward {
-                end
-            } else {
-                start
-            }
-        }
-        None => buffer.iter_at_mark(&buffer.get_insert()),
-    };
-
-    let found = if forward {
-        if iter.has_tag(&tag) {
-            let _ = iter.forward_to_tag_toggle(Some(&tag));
-        }
-        let mut target = None;
+    let scan = |mut it: gtk::TextIter| -> Option<gtk::TextIter> {
         loop {
-            if iter.starts_tag(Some(&tag)) {
-                target = Some((iter, false));
-                break;
-            }
-            if !iter.forward_to_tag_toggle(Some(&tag)) {
-                break;
-            }
+            if forward && it.starts_tag(Some(&tag)) { return Some(it); }
+            if !(if forward { it.forward_to_tag_toggle(Some(&tag)) } else { it.backward_to_tag_toggle(Some(&tag)) }) { return None; }
+            if !forward && it.starts_tag(Some(&tag)) { return Some(it); }
         }
-        target.or_else(|| {
-            let mut wrap = buffer.start_iter();
-            loop {
-                if wrap.starts_tag(Some(&tag)) {
-                    return Some((wrap, true));
-                }
-                if !wrap.forward_to_tag_toggle(Some(&tag)) {
-                    return None;
-                }
-            }
-        })
-    } else {
-        if iter.has_tag(&tag) && !iter.starts_tag(Some(&tag)) {
-            let _ = iter.backward_to_tag_toggle(Some(&tag));
-        }
-        let mut target = None;
-        while iter.backward_to_tag_toggle(Some(&tag)) {
-            if iter.starts_tag(Some(&tag)) {
-                target = Some((iter, false));
-                break;
-            }
-        }
-        target.or_else(|| {
-            let mut wrap = buffer.end_iter();
-            while wrap.backward_to_tag_toggle(Some(&tag)) {
-                if wrap.starts_tag(Some(&tag)) {
-                    return Some((wrap, true));
-                }
-            }
-            None
-        })
     };
-
-    let Some((mut target, wrapped)) = found else {
-        state.toast("No misspellings found");
-        return false;
-    };
-    buffer.place_cursor(&target);
-    editor
-        .view()
-        .scroll_to_iter(&mut target, 0.15, false, 0.0, 0.5);
-    if wrapped {
-        state.toast(if forward {
-            "Wrapped to first misspelling"
-        } else {
-            "Wrapped to last misspelling"
-        });
-    }
+    let found = scan(it).map(|t| (t, false)).or_else(|| scan(if forward { buf.start_iter() } else { buf.end_iter() }).map(|t| (t, true)));
+    let Some((mut target, wrapped)) = found else { state.toast("No misspellings found"); return false; };
+    buf.place_cursor(&target);
+    ed.view().scroll_to_iter(&mut target, 0.15, false, 0.0, 0.5);
+    if wrapped { state.toast(if forward { "Wrapped to first misspelling" } else { "Wrapped to last misspelling" }); }
     true
 }
 
-/// No-op retained for test compatibility: [`EdgeWords`] now checks words purely asynchronously
-/// on a jobs thread and never stalls the main loop waiting for answers.
 pub fn set_edge_wait(_wait: Option<Duration>) {}
-
-/// The language `editor` is checked in.
-pub fn language(editor: &Editor) -> Option<String> {
-    adapter(editor)
-        .and_then(|a| a.language())
-        .map(|l| l.to_string())
-}
-
-/// The words of `editor` underlined as misspelled, in order.
+#[rustfmt::skip]
+pub fn language(editor: &Editor) -> Option<String> { adapter(editor)?.language().map(|l| l.to_string()) }
+#[rustfmt::skip]
 pub fn misspelled(editor: &Editor) -> Vec<String> {
-    let Some(tag) = adapter(editor).and_then(|a| a.tag()) else {
-        return Vec::new();
-    };
-    let buffer = editor.buffer();
-    let mut out = Vec::new();
-    let mut iter = buffer.start_iter();
+    let Some(tag) = adapter(editor).and_then(|a| a.tag()) else { return Vec::new() };
+    let (buf, mut out, mut it) = (editor.buffer(), Vec::new(), editor.buffer().start_iter());
     loop {
-        if iter.starts_tag(Some(&tag)) {
-            let mut end = iter;
-            end.forward_to_tag_toggle(Some(&tag));
-            out.push(buffer.text(&iter, &end, true).to_string());
+        if it.starts_tag(Some(&tag)) {
+            let mut end = it; end.forward_to_tag_toggle(Some(&tag)); out.push(buf.text(&it, &end, true).to_string());
         }
-        if !iter.forward_to_tag_toggle(Some(&tag)) {
-            break;
-        }
+        if !it.forward_to_tag_toggle(Some(&tag)) { break; }
     }
     out
 }
 
 #[cfg(test)]
+#[rustfmt::skip]
 mod tests {
     use super::*;
-
     #[test]
-    fn word_lists_split_like_the_neovim_spell_file() {
-        let words =
-            list_words("Barr-Beck\nMac Lane\ncolimit\nA-infinity\nétale\nČech\n\nx\r\nBarr\n");
-        assert_eq!(
-            words,
-            [
-                "Barr",
-                "Barr's",
-                "Barr’s",
-                "Beck",
-                "Beck's",
-                "Beck’s",
-                "Mac",
-                "Mac's",
-                "Mac’s",
-                "Lane",
-                "Lane's",
-                "Lane’s",
-                "colimit",
-                "infinity",
-                "étale",
-                "Čech",
-                "Čech's",
-                "Čech’s"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_byte_order_mark_is_not_part_of_the_first_word() {
-        assert_eq!(
-            list_words("\u{feff}Barr\r\ncolimit\r\n"),
-            ["Barr", "Barr's", "Barr’s", "colimit"]
-        );
-    }
-
-    #[test]
-    fn missing_lists_are_skipped() {
+    fn word_lists_and_missing_files() {
+        assert_eq!(list_words("Barr-Beck\nMac Lane\ncolimit\nA-infinity\nétale\nČech\n\nx\r\nBarr\n"), [
+            "Barr", "Barr's", "Barr’s", "Beck", "Beck's", "Beck’s", "Mac", "Mac's", "Mac’s",
+            "Lane", "Lane's", "Lane’s", "colimit", "infinity", "étale", "Čech", "Čech's", "Čech’s",
+        ]);
+        assert_eq!(list_words("\u{feff}Barr\r\ncolimit\r\n"), ["Barr", "Barr's", "Barr’s", "colimit"]);
         let dir = crate::fsutil::private_temp_dir("lemma-spell-").unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let list = dir.join("words.txt");
         std::fs::write(&list, "qqword\n").unwrap();
         let read = read_lists(vec![(dir.join("missing.txt"), None), (list.clone(), None)]);
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].2, ["qqword"]);
-        // Unchanged since: not read again.
-        let known = read[0].1;
-        assert!(read_lists(vec![(list, Some(known))]).is_empty());
+        assert_eq!((read.len(), read[0].2.as_slice()), (1, &["qqword".to_owned()][..]));
+        assert!(read_lists(vec![(list, Some(read[0].1))]).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

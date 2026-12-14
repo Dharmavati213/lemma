@@ -1,16 +1,10 @@
-//! The `adw::Application`: settings (and their live reload), application actions and
-//! accelerators, windows, and the start-up sequence (open the FILE arguments, or without any the
-//! project and file of the last session, restore the session, then the scripted steps of
-//! [`crate::testmode`]).
-//!
-//! It also holds the registry of what the actions are called ([`ACTIONS`], [`action_info`],
-//! [`describe_action`]) and of the keys that are not accelerators ([`KEY_LAYER_SHORTCUTS`]):
-//! the command palette and the shortcuts window are generated from them and from the
-//! accelerators ([`default_accels`], `accels_for_action` after `[keys]` overrides).
+//! The `adw::Application`: settings, live reload, action/accelerator registry, and start-up.
 
 use crate::cli::{FileArg, Options};
 use crate::editor::Editor;
 use crate::settings::{self, ConfigFile, Reloaded, Settings, SettingsFiles};
+use crate::ui::add_action;
+use crate::weak_cb;
 use crate::window::{self, WindowState};
 use crate::workspace::{Workspace, normalize};
 use crate::{APP_ID, editor, perf, review_ui, session, testmode};
@@ -24,77 +18,54 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Default accelerators; `[keys]` in config.toml overrides them per action.
-///
-/// The M3 ones keep clear of Vim (ARCHITECTURE §11: with Vim on, Ctrl+W and Ctrl+O are Vim's in
-/// an editor) and of the key layer: `win.pdf-search`'s Ctrl+F is enabled only while the PDF has
-/// the focus, so in an editor it stays Vim's page down; hover and goto are `K` and `gd` in Vim
-/// normal mode (`[vim.normal]`), and Ctrl+O there goes back after a goto. Ctrl+P (quick open)
-/// takes Vim's rarely used Ctrl+P (line up; insert-mode completion), as ctrlp.vim does; Alt+Left
-/// and Alt+Right take GtkSourceView's word swap; Ctrl+% takes GtkSourceView's matching-bracket
-/// jump and extends it. Ctrl+K Ctrl+I (hover) cannot be an accelerator — Ctrl+K is the agent's
-/// inline edit and GTK has no chords — so the hover key outside Vim is Alt+K. The editing
-/// commands (`editor::editing`) take Ctrl+/ (GtkTextView's second Select All), and Ctrl+B and
-/// Ctrl+I only while Vim is off: with Vim on, Bold and Italic are disabled, so the keys are Vim's
-/// page up and jump forward.
-///
-/// The find bar's Ctrl+F, Ctrl+H, F3 and Shift+F3 are enabled only while an editor or the find
-/// bar has the focus and Vim is off, so with Vim on Ctrl+F and Ctrl+H stay Vim's own keys (page
-/// down; left, or Backspace in insert mode), and the Search page keeps its own Ctrl+H. Ctrl+F is
-/// shared with `win.pdf-search` (see [`SHARED_ACCELS`]).
-///
-/// Go to Line's Ctrl+G follows the find bar's keys: with Vim on it is Vim's (file info), and in
-/// the PDF's search entry it stays the next match. New File's Ctrl+N is Vim's next line (and
-/// insert-mode completion), so with Vim on and an editor focused it goes to Vim, as Ctrl+W and
-/// Ctrl+O do (`editor::keys`); the menu, the palette and the key elsewhere still make a new
-/// file. Save As's Ctrl+Shift+S is no Vim key.
-pub const DEFAULT_ACCELS: &[(&str, &[&str])] = &[
-    ("app.open", &["<Control>o"]),
-    ("app.quit", &["<Control>q"]),
-    ("win.save", &["<Control>s"]),
-    ("win.save-all", &["<Control><Alt>s"]),
-    ("win.close-tab", &["<Control>w"]),
-    ("win.toggle-vim", &["<Control><Alt>v"]),
-    ("win.toggle-sidebar", &["F9"]),
-    ("win.toggle-pdf", &["F8"]),
-    ("win.toggle-agent", &["F10"]),
-    ("win.build", &["F5"]),
-    // M3
-    ("win.command-palette", &["<Control><Shift>p"]),
-    ("win.quick-open", &["<Control>p"]),
-    ("win.project-search", &["<Control><Shift>f"]),
-    ("win.shortcuts", &["<Control>question"]),
-    ("win.preferences", &["<Control>comma"]),
-    ("win.pdf-search", &["<Control>f"]),
-    ("win.goto-definition", &["F12"]),
-    ("win.find-references", &["<Shift>F12"]),
-    ("win.rename-label", &["F2"]),
-    ("win.jump-pair", &["<Control>percent"]),
-    ("win.goto-back", &["<Alt>Left"]),
-    ("win.goto-forward", &["<Alt>Right"]),
-    ("win.show-hover", &["<Alt>k"]),
-    // Find and replace in the current file.
-    ("win.find", &["<Control>f"]),
-    ("win.find-replace", &["<Control>h"]),
-    ("win.find-next", &["F3"]),
-    ("win.find-prev", &["<Shift>F3"]),
-    // Go to Line, New File and Save As.
-    ("win.goto-line", &["<Control>g"]),
-    ("win.new-file", &["<Control>n"]),
-    ("win.save-as", &["<Control><Shift>s"]),
-    // Tab navigation & reopen closed tab.
-    ("win.next-tab", &["<Control>Page_Down"]),
-    ("win.prev-tab", &["<Control>Page_Up"]),
-    ("win.reopen-closed-tab", &["<Control><Shift>t"]),
-];
+macro_rules! accel_table {
+    ($($act:literal => $key:literal),* $(,)?) => { &[$(($act, &[$key])),*] };
+}
 
-/// Accelerators that several actions share, because the shell never enables two of them at the
-/// same time: GTK runs the key's action that is enabled (a disabled one lets the key go on to
-/// the next). `win.pdf-search` is enabled only while the PDF has the focus, `win.find` only
-/// while an editor or the find bar has it.
+macro_rules! action_table {
+    ($($n:literal, $l:literal, $g:ident $(, kw: [$($k:literal),*])? $(, why: $w:expr)?;)*) => {
+        &[$(ActionInfo {
+            name: $n, label: $l, group: ShortcutGroup::$g,
+            unavailable: action_table!(@why $($w)?),
+            keywords: &[$($($k),*)?],
+        }),*]
+    };
+    (@why) => { None };
+    (@why $w:expr) => { Some($w) };
+}
+
+macro_rules! pairs_table {
+    ($($a:literal => [$($b:literal),*]),* $(,)?) => { &[$(($a, &[$($b),*] as &[&str])),*] };
+}
+
+macro_rules! key_layer_table {
+    ($($k:literal, $d:literal => $g:ident);* $(;)?) => { &[$(($k, $d, ShortcutGroup::$g)),*] };
+}
+
+macro_rules! one_liners {
+    ($($it:tt)*) => { $($it)* };
+}
+
+macro_rules! run_all {
+    ($($s:tt)*) => { $($s)* };
+}
+
+pub const DEFAULT_ACCELS: &[(&str, &[&str])] = accel_table! {
+    "app.open" => "<Control>o", "app.quit" => "<Control>q", "win.save" => "<Control>s",
+    "win.save-all" => "<Control><Alt>s", "win.close-tab" => "<Control>w", "win.toggle-vim" => "<Control><Alt>v",
+    "win.toggle-sidebar" => "F9", "win.toggle-pdf" => "F8", "win.toggle-agent" => "F10", "win.build" => "F5",
+    "win.command-palette" => "<Control><Shift>p", "win.quick-open" => "<Control>p", "win.project-search" => "<Control><Shift>f",
+    "win.shortcuts" => "<Control>question", "win.preferences" => "<Control>comma", "win.pdf-search" => "<Control>f",
+    "win.goto-definition" => "F12", "win.find-references" => "<Shift>F12", "win.rename-label" => "F2",
+    "win.jump-pair" => "<Control>percent", "win.goto-back" => "<Alt>Left", "win.goto-forward" => "<Alt>Right",
+    "win.show-hover" => "<Alt>k", "win.find" => "<Control>f", "win.find-replace" => "<Control>h",
+    "win.find-next" => "F3", "win.find-prev" => "<Shift>F3", "win.goto-line" => "<Control>g",
+    "win.new-file" => "<Control>n", "win.save-as" => "<Control><Shift>s", "win.next-tab" => "<Control>Page_Down",
+    "win.prev-tab" => "<Control>Page_Up", "win.reopen-closed-tab" => "<Control><Shift>t",
+};
+
 pub const SHARED_ACCELS: &[(&str, &[&str])] = &[("<Control>f", &["win.pdf-search", "win.find"])];
 
-/// How the shortcuts window and the command palette group actions and keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutGroup {
     General,
@@ -107,8 +78,7 @@ pub enum ShortcutGroup {
 }
 
 impl ShortcutGroup {
-    /// Every group, in the order the shortcuts window shows them.
-    pub const ALL: [ShortcutGroup; 7] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Editing,
         Self::Navigation,
@@ -117,273 +87,124 @@ impl ShortcutGroup {
         Self::BuildPdf,
         Self::Vim,
     ];
-
-    /// The group's title.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Editing => "Editing",
-            Self::Navigation => "Navigation",
-            Self::Review => "Review",
-            Self::Agent => "Agent",
-            Self::BuildPdf => "Build and PDF",
-            Self::Vim => "Vim",
-        }
+        [
+            "General",
+            "Editing",
+            "Navigation",
+            "Review",
+            "Agent",
+            "Build and PDF",
+            "Vim",
+        ][self as usize]
     }
 }
 
-/// What an action is called (see [`ACTIONS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionInfo {
-    /// The detailed action name (`win.save`).
     pub name: &'static str,
-    /// Its label in title case, as menus write it ("Go to Definition").
     pub label: &'static str,
     pub group: ShortcutGroup,
-    /// Why the action can be disabled, for a greyed-out palette entry.
     pub unavailable: Option<&'static str>,
-    /// Extra search terms matched in the command palette below the label.
     pub keywords: &'static [&'static str],
 }
 
-impl ActionInfo {
-    /// Attaches extra command-palette search keywords to this action.
-    const fn with_keywords(mut self, keywords: &'static [&'static str]) -> Self {
-        self.keywords = keywords;
-        self
-    }
-}
+const FIND_WHY: &str = "Click into the editor first; with Vim on, search with /";
+const PDF_WHY: &str = "Build the document first";
 
-const fn info(name: &'static str, label: &'static str, group: ShortcutGroup) -> ActionInfo {
-    ActionInfo {
-        name,
-        label,
-        group,
-        unavailable: None,
-        keywords: &[],
-    }
-}
-
-/// An action of the find bar, which works only while an editor has the focus and Vim is off.
-const fn find_info(name: &'static str, label: &'static str) -> ActionInfo {
-    ActionInfo {
-        name,
-        label,
-        group: ShortcutGroup::Navigation,
-        unavailable: Some("Click into the editor first; with Vim on, search with /"),
-        keywords: &[],
-    }
-}
-
-/// Go to Line, which works only while an editor has the focus and Vim is off, as the find bar.
-const GOTO_LINE: ActionInfo = ActionInfo {
-    name: "win.goto-line",
-    label: "Go to Line…",
-    group: ShortcutGroup::Navigation,
-    unavailable: Some("Click into the editor first; with Vim on, type :12 for line 12"),
-    keywords: &[],
+pub const ACTIONS: &[ActionInfo] = action_table! {
+    "app.open", "Open…", General; "win.new-file", "New File…", General; "app.quit", "Quit", General;
+    "win.save", "Save", General; "win.save-as", "Save As…", General; "win.save-all", "Save All", General;
+    "win.close-tab", "Close Tab", General; "win.close-other-tabs", "Close Other Tabs", General;
+    "win.reopen-closed-tab", "Reopen Closed Tab", General; "win.next-tab", "Next Tab", Navigation;
+    "win.prev-tab", "Previous Tab", Navigation; "win.command-palette", "Command Palette", General;
+    "win.preferences", "Preferences", General; "win.shortcuts", "Keyboard Shortcuts", General;
+    "win.toggle-vim", "Vim Mode", General; "win.toggle-sidebar", "Show Sidebar", General;
+    "win.toggle-pdf", "Show PDF Preview", General; "win.toggle-agent", "Show Agent Panel", General;
+    "win.toggle-spell", "Check Spelling", Editing;
+    "win.rename-label", "Rename Label", Editing, kw: ["refactor", "ref", "eqref", "cref"];
+    "win.word-count", "Word Count", Editing, kw: ["texcount", "statistics", "prose", "theorem"];
+    "win.history", "Local History", Editing; "win.history-restore", "Restore from History…", Editing;
+    "win.quick-open", "Go to File…", Navigation;
+    "win.goto-line", "Go to Line…", Navigation, why: "Click into the editor first; with Vim on, type :12 for line 12";
+    "win.project-search", "Find in Project", Navigation; "win.goto-definition", "Go to Definition", Navigation;
+    "win.find-references", "Find References", Navigation, kw: ["ref", "eqref", "cref", "label", "cite", "usages"];
+    "win.goto-back", "Go Back", Navigation; "win.goto-forward", "Go Forward", Navigation;
+    "win.show-hover", "Show Hover", Navigation, kw: ["preview", "formula", "popover", "tooltip"];
+    "win.jump-pair", "Jump to Matching Delimiter", Navigation, kw: ["bracket", "brace", "parenthesis", "begin", "end"];
+    "win.find", "Find in File", Navigation, why: FIND_WHY; "win.find-replace", "Replace in File", Navigation, why: FIND_WHY;
+    "win.find-next", "Find Next", Navigation, why: FIND_WHY; "win.find-prev", "Find Previous", Navigation, why: FIND_WHY;
+    "win.review-next", "Next Change", Review; "win.review-prev", "Previous Change", Review;
+    "win.review-accept", "Accept Change", Review; "win.review-reject", "Reject Change", Review;
+    "win.review-accept-file", "Accept All Changes in File", Review; "win.review-reject-file", "Reject All Changes in File", Review;
+    "win.review-accept-all", "Accept All Changes", Review; "win.review-reject-all", "Reject All Changes", Review;
+    "win.review-undo", "Undo Last Decision", Review; "win.review-undo-turn", "Undo Last Turn", Review;
+    "win.review-reading-mode", "Reading Mode", Review; "win.review-show-changes", "Show Changes", Review;
+    "win.agent-focus", "Focus Agent Prompt", Agent; "win.agent-stop", "Stop Agent Turn", Agent;
+    "win.agent-inline-edit", "Edit with Agent…", Agent;
+    "win.build", "Build", BuildPdf, kw: ["compile", "latexmk", "pdflatex", "typeset"]; "win.stop-build", "Stop Build", BuildPdf;
+    "win.clean-build", "Clean Build Files and Rebuild", BuildPdf, kw: ["aux", "cache", "purge", "latexmk"];
+    "win.problem-next", "Next Problem", BuildPdf; "win.problem-prev", "Previous Problem", BuildPdf;
+    "win.sync-forward", "Show Cursor in PDF", BuildPdf, kw: ["synctex", "forward", "jump"];
+    "win.sync-inverse", "Show PDF Page in Source", BuildPdf, kw: ["synctex", "inverse", "source"];
+    "win.pdf-invert", "Dark PDF Pages", BuildPdf, kw: ["night", "invert", "theme"];
+    "win.pdf-zoom-in", "Zoom In PDF", BuildPdf; "win.pdf-zoom-out", "Zoom Out PDF", BuildPdf;
+    "win.pdf-fit-width", "Fit PDF to Width", BuildPdf; "win.pdf-fit-page", "Fit PDF to Page", BuildPdf;
+    "win.pdf-zoom-reset", "Zoom PDF to 100%", BuildPdf;
+    "win.pdf-open-external", "Open PDF in Another App", BuildPdf, why: PDF_WHY;
+    "win.pdf-show-in-folder", "Show PDF in Files", BuildPdf, why: PDF_WHY;
+    "win.pdf-search", "Search in PDF", BuildPdf, why: "Click into the PDF preview first";
+    "win.pdf-detach", "PDF in Separate Window", BuildPdf;
+    "win.toggle-pdf-sidebar", "PDF Thumbnails and Bookmarks", BuildPdf, kw: ["toc", "outline"];
 };
 
-/// An action on the PDF's file, which works once a PDF is shown.
-const fn pdf_file_info(name: &'static str, label: &'static str) -> ActionInfo {
-    ActionInfo {
-        name,
-        label,
-        group: ShortcutGroup::BuildPdf,
-        unavailable: Some("Build the document first"),
-        keywords: &[],
-    }
-}
-
-/// Every action of a window and of the application that the user can run from the command
-/// palette (actions with parameters, such as `win.review-keep-turn(u)`, and the quick actions
-/// `win.quick-<slug>`, which come from `prompts.toml`, are not listed). Actions added later at
-/// run time are described with [`describe_action`].
-pub const ACTIONS: &[ActionInfo] = {
-    use ShortcutGroup::*;
-    &[
-        info("app.open", "Open…", General),
-        info("win.new-file", "New File…", General),
-        info("app.quit", "Quit", General),
-        info("win.save", "Save", General),
-        info("win.save-as", "Save As…", General),
-        info("win.save-all", "Save All", General),
-        info("win.close-tab", "Close Tab", General),
-        info("win.close-other-tabs", "Close Other Tabs", General),
-        info("win.reopen-closed-tab", "Reopen Closed Tab", General),
-        info("win.next-tab", "Next Tab", Navigation),
-        info("win.prev-tab", "Previous Tab", Navigation),
-        info("win.command-palette", "Command Palette", General),
-        info("win.preferences", "Preferences", General),
-        info("win.shortcuts", "Keyboard Shortcuts", General),
-        info("win.toggle-vim", "Vim Mode", General),
-        info("win.toggle-sidebar", "Show Sidebar", General),
-        info("win.toggle-pdf", "Show PDF Preview", General),
-        info("win.toggle-agent", "Show Agent Panel", General),
-        info("win.toggle-spell", "Check Spelling", Editing),
-        info("win.rename-label", "Rename Label", Editing)
-            .with_keywords(&["refactor", "ref", "eqref", "cref"]),
-        info("win.word-count", "Word Count", Editing).with_keywords(&[
-            "texcount",
-            "statistics",
-            "prose",
-            "theorem",
-        ]),
-        info("win.history", "Local History", Editing),
-        info("win.history-restore", "Restore from History…", Editing),
-        info("win.quick-open", "Go to File…", Navigation),
-        GOTO_LINE,
-        info("win.project-search", "Find in Project", Navigation),
-        info("win.goto-definition", "Go to Definition", Navigation),
-        info("win.find-references", "Find References", Navigation)
-            .with_keywords(&["ref", "eqref", "cref", "label", "cite", "usages"]),
-        info("win.goto-back", "Go Back", Navigation),
-        info("win.goto-forward", "Go Forward", Navigation),
-        info("win.show-hover", "Show Hover", Navigation)
-            .with_keywords(&["preview", "formula", "popover", "tooltip"]),
-        info("win.jump-pair", "Jump to Matching Delimiter", Navigation).with_keywords(&[
-            "bracket",
-            "brace",
-            "parenthesis",
-            "begin",
-            "end",
-        ]),
-        find_info("win.find", "Find in File"),
-        find_info("win.find-replace", "Replace in File"),
-        find_info("win.find-next", "Find Next"),
-        find_info("win.find-prev", "Find Previous"),
-        info("win.review-next", "Next Change", Review),
-        info("win.review-prev", "Previous Change", Review),
-        info("win.review-accept", "Accept Change", Review),
-        info("win.review-reject", "Reject Change", Review),
-        info(
-            "win.review-accept-file",
-            "Accept All Changes in File",
-            Review,
-        ),
-        info(
-            "win.review-reject-file",
-            "Reject All Changes in File",
-            Review,
-        ),
-        info("win.review-accept-all", "Accept All Changes", Review),
-        info("win.review-reject-all", "Reject All Changes", Review),
-        info("win.review-undo", "Undo Last Decision", Review),
-        info("win.review-undo-turn", "Undo Last Turn", Review),
-        info("win.review-reading-mode", "Reading Mode", Review),
-        info("win.review-show-changes", "Show Changes", Review),
-        info("win.agent-focus", "Focus Agent Prompt", Agent),
-        info("win.agent-stop", "Stop Agent Turn", Agent),
-        info("win.agent-inline-edit", "Edit with Agent…", Agent),
-        info("win.build", "Build", BuildPdf)
-            .with_keywords(&["compile", "latexmk", "pdflatex", "typeset"]),
-        info("win.stop-build", "Stop Build", BuildPdf),
-        info("win.clean-build", "Clean Build Files and Rebuild", BuildPdf)
-            .with_keywords(&["aux", "cache", "purge", "latexmk"]),
-        info("win.problem-next", "Next Problem", BuildPdf),
-        info("win.problem-prev", "Previous Problem", BuildPdf),
-        info("win.sync-forward", "Show Cursor in PDF", BuildPdf)
-            .with_keywords(&["synctex", "forward", "jump"]),
-        info("win.sync-inverse", "Show PDF Page in Source", BuildPdf)
-            .with_keywords(&["synctex", "inverse", "source"]),
-        info("win.pdf-invert", "Dark PDF Pages", BuildPdf)
-            .with_keywords(&["night", "invert", "theme"]),
-        info("win.pdf-zoom-in", "Zoom In PDF", BuildPdf),
-        info("win.pdf-zoom-out", "Zoom Out PDF", BuildPdf),
-        info("win.pdf-fit-width", "Fit PDF to Width", BuildPdf),
-        info("win.pdf-fit-page", "Fit PDF to Page", BuildPdf),
-        info("win.pdf-zoom-reset", "Zoom PDF to 100%", BuildPdf),
-        pdf_file_info("win.pdf-open-external", "Open PDF in Another App"),
-        pdf_file_info("win.pdf-show-in-folder", "Show PDF in Files"),
-        ActionInfo {
-            name: "win.pdf-search",
-            label: "Search in PDF",
-            group: BuildPdf,
-            unavailable: Some("Click into the PDF preview first"),
-            keywords: &[],
-        },
-        info("win.pdf-detach", "PDF in Separate Window", BuildPdf),
-        info(
-            "win.toggle-pdf-sidebar",
-            "PDF Thumbnails and Bookmarks",
-            BuildPdf,
-        )
-        .with_keywords(&["toc", "outline"]),
-    ]
+const ACTION_KEYWORDS: &[(&str, &[&str])] = pairs_table! {
+    "win.align-columns" => ["ampersand", "table", "matrix", "tikzcd", "tabular"],
+    "win.toggle-environment-star" => ["numbered", "unnumbered", "star", "equation", "align"],
+    "win.change-environment" => ["theorem", "lemma", "align", "equation", "env"],
+    "win.wrap-environment" => ["theorem", "lemma", "proof", "begin", "env"],
+    "win.delete-environment" => ["unwrap", "begin", "end", "env"],
+    "win.unused-labels" => ["orphan", "uncited", "unreferenced", "bib"],
+    "win.add-citation" => ["arxiv", "doi", "bibtex", "biblatex", "reference"],
+    "win.inline-math" => ["formula", "dollar", "equation"],
+    "win.display-math" => ["formula", "equation", "bracket"],
+    "win.insert-fraction" => ["frac", "math", "formula"],
+    "win.toggle-live-preview" => ["formula", "math", "render", "preview"],
+    "win.toggle-focus-mode" => ["focus", "zen", "distraction"],
+    "win.show-build-log" => ["log", "blg", "latex", "errors", "output"],
+    "win.toggle-auto-build" => ["autobuild", "pause", "compile"],
+    "win.quick-fix" => ["fix", "diagnostic", "error", "warning"],
+    "win.pdf-two-page" => ["spread", "facing", "book", "two"],
+    "win.toggle-left-right" => ["delimiter", "paren", "bracket", "size", "math"],
+    "win.cycle-delimiter-size" => ["bigl", "delimiter", "paren", "bracket", "size", "math"],
+    "win.math-text" => ["text", "prose", "math", "formula"],
+    "win.goto-symbol" => ["theorem", "lemma", "section", "label", "equation", "outline", "symbol"],
+    "win.toggle-equation-numbers" => ["numbered", "unnumbered", "aux", "inline", "formula"],
 };
 
-/// Default command-palette search keywords for actions registered at run time via
-/// [`describe_action`] without explicit keywords.
-const ACTION_KEYWORDS: &[(&str, &[&str])] = &[
-    (
-        "win.align-columns",
-        &["ampersand", "table", "matrix", "tikzcd", "tabular"],
-    ),
-    (
-        "win.toggle-environment-star",
-        &["numbered", "unnumbered", "star", "equation", "align"],
-    ),
-    (
-        "win.change-environment",
-        &["theorem", "lemma", "align", "equation", "env"],
-    ),
-    (
-        "win.wrap-environment",
-        &["theorem", "lemma", "proof", "begin", "env"],
-    ),
-    ("win.delete-environment", &["unwrap", "begin", "end", "env"]),
-    (
-        "win.unused-labels",
-        &["orphan", "uncited", "unreferenced", "bib"],
-    ),
-    (
-        "win.add-citation",
-        &["arxiv", "doi", "bibtex", "biblatex", "reference"],
-    ),
-    ("win.inline-math", &["formula", "dollar", "equation"]),
-    ("win.display-math", &["formula", "equation", "bracket"]),
-    ("win.insert-fraction", &["frac", "math", "formula"]),
-    (
-        "win.toggle-live-preview",
-        &["formula", "math", "render", "preview"],
-    ),
-    ("win.toggle-focus-mode", &["focus", "zen", "distraction"]),
-    (
-        "win.show-build-log",
-        &["log", "blg", "latex", "errors", "output"],
-    ),
-    ("win.toggle-auto-build", &["autobuild", "pause", "compile"]),
-    ("win.quick-fix", &["fix", "diagnostic", "error", "warning"]),
-    ("win.pdf-two-page", &["spread", "facing", "book", "two"]),
-    (
-        "win.toggle-left-right",
-        &["delimiter", "paren", "bracket", "size", "math"],
-    ),
-    (
-        "win.cycle-delimiter-size",
-        &["bigl", "delimiter", "paren", "bracket", "size", "math"],
-    ),
-    ("win.math-text", &["text", "prose", "math", "formula"]),
-    (
-        "win.goto-symbol",
-        &[
-            "theorem", "lemma", "section", "label", "equation", "outline", "symbol",
-        ],
-    ),
-    (
-        "win.toggle-equation-numbers",
-        &["numbered", "unnumbered", "aux", "inline", "formula"],
-    ),
-];
+pub const KEY_LAYER_SHORTCUTS: &[(&str, &str, ShortcutGroup)] = key_layer_table! {
+    "Tab / Shift+Tab", "Expand a snippet, next or previous stop, step out of a closer" => Editing;
+    "Ctrl+Space", "Show completions" => Editing;
+    "Ctrl+Click", "Go to the definition under the pointer" => Navigation;
+    "Ctrl+Click in the PDF", "Show the source of that place" => BuildPdf;
+    "j / k / Down / Up", "Scroll the PDF (in the PDF view)" => BuildPdf;
+    "h / l / Left / Right", "Scroll the PDF sideways (in the PDF view)" => BuildPdf;
+    "Space / Shift+Space", "Scroll the PDF by a screen (in the PDF view)" => BuildPdf;
+    "Home / End", "Go to the start / end of the PDF (in the PDF view)" => BuildPdf;
+    "Ctrl+Plus / Ctrl+Minus", "Zoom the PDF in / out (in the PDF view)" => BuildPdf;
+    "Ctrl+0", "Fit the PDF to the width of the view (in the PDF view)" => BuildPdf;
+    "Ctrl+1", "Show the PDF at 100% (in the PDF view)" => BuildPdf;
+    "/", "Search the PDF (in the PDF view)" => BuildPdf;
+    "n / N", "Next / previous match of the PDF search (in the PDF view)" => BuildPdf;
+    "BackSpace", "Back after a link jump (in the PDF view)" => BuildPdf;
+    "Alt+C / Alt+W / Alt+R", "Search page and find bar: Match Case / Whole Word / Regular Expression" => Navigation;
+    "Ctrl+H", "Search page: show Replace" => Navigation;
+    "Ctrl+O", "Go back after a jump (else Vim's jump list)" => Vim;
+    "%", "Jump to the matching delimiter" => Vim;
+    "y / Shift+Y / n", "Answer the agent's permission card: once / always / reject" => Agent;
+    "Up / Down", "Prompt box: the previous / next prompt you sent" => Agent;
+};
 
-fn default_keywords(name: &str) -> &'static [&'static str] {
-    ACTION_KEYWORDS
-        .iter()
-        .find(|(action, _)| *action == name)
-        .map_or(&[], |(_, kw)| *kw)
-}
-
-/// An action's description, from [`ACTIONS`] or [`describe_action`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionDescription {
     pub name: String,
@@ -394,218 +215,97 @@ pub struct ActionDescription {
 }
 
 impl From<&ActionInfo> for ActionDescription {
-    fn from(info: &ActionInfo) -> Self {
+    fn from(i: &ActionInfo) -> Self {
         Self {
-            name: info.name.to_owned(),
-            label: info.label.to_owned(),
-            group: info.group,
-            unavailable: info.unavailable.map(str::to_owned),
-            keywords: info.keywords,
+            name: i.name.into(),
+            label: i.label.into(),
+            group: i.group,
+            unavailable: i.unavailable.map(str::to_owned),
+            keywords: i.keywords,
         }
     }
 }
 
 thread_local! {
-    /// Descriptions added at run time ([`describe_action`]), by name.
-    static DESCRIBED: RefCell<BTreeMap<String, ActionDescription>> =
-        const { RefCell::new(BTreeMap::new()) };
+    static DESCRIBED: RefCell<BTreeMap<String, ActionDescription>> = const { RefCell::new(BTreeMap::new()) };
+    static DEFAULTS: RefCell<BTreeMap<String, Vec<String>>> = const { RefCell::new(BTreeMap::new()) };
+    static RENDERER_SET: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Describes an action added at run time (or overrides the description of one in [`ACTIONS`]).
-pub fn describe_action(name: &str, label: &str, group: ShortcutGroup, unavailable: Option<&str>) {
-    let fallback = ACTIONS
-        .iter()
-        .find(|a| a.name == name)
-        .map_or_else(|| default_keywords(name), |a| a.keywords);
-    describe_action_keywords(name, label, group, unavailable, fallback);
-}
+const GSK_RENDERER: &str = "GSK_RENDERER";
 
-/// Like [`describe_action`], with explicit command-palette search `keywords`.
-pub fn describe_action_keywords(
-    name: &str,
-    label: &str,
-    group: ShortcutGroup,
-    unavailable: Option<&str>,
-    keywords: &'static [&'static str],
-) {
-    DESCRIBED.with_borrow_mut(|described| {
-        described.insert(
-            name.to_owned(),
-            ActionDescription {
-                name: name.to_owned(),
-                label: label.to_owned(),
-                group,
-                unavailable: unavailable.map(str::to_owned),
-                keywords,
-            },
-        );
-    });
-}
-
-/// The description of the detailed action `name`.
-pub fn action_info(name: &str) -> Option<ActionDescription> {
-    DESCRIBED
-        .with_borrow(|described| described.get(name).cloned())
-        .or_else(|| ACTIONS.iter().find(|a| a.name == name).map(Into::into))
-}
-
-/// Every described action: [`ACTIONS`] in order (with run-time overrides), then the ones added
-/// at run time, by name.
-pub fn action_descriptions() -> Vec<ActionDescription> {
-    let mut list: Vec<ActionDescription> = ACTIONS
-        .iter()
-        .map(|a| action_info(a.name).unwrap_or_else(|| a.into()))
-        .collect();
-    DESCRIBED.with_borrow(|described| {
-        list.extend(
-            described
-                .values()
-                .filter(|d| !ACTIONS.iter().any(|a| a.name == d.name))
-                .cloned(),
-        );
-    });
-    list
-}
-
-/// Keys that are not accelerators (the key layer, gestures, Vim) and what they do, as the
-/// shortcuts window lists them; `[vim.normal]` bindings (`VimCfg::normal_bindings`) come on
-/// top in the Vim group.
-pub const KEY_LAYER_SHORTCUTS: &[(&str, &str, ShortcutGroup)] = &[
-    (
-        "Tab / Shift+Tab",
-        "Expand a snippet, next or previous stop, step out of a closer",
-        ShortcutGroup::Editing,
-    ),
-    ("Ctrl+Space", "Show completions", ShortcutGroup::Editing),
-    (
-        "Ctrl+Click",
-        "Go to the definition under the pointer",
-        ShortcutGroup::Navigation,
-    ),
-    (
-        "Ctrl+Click in the PDF",
-        "Show the source of that place",
-        ShortcutGroup::BuildPdf,
-    ),
-    // Keys of the PDF view, the Search page and the find bar (not accelerators: they work only
-    // there).
-    (
-        "j / k / Down / Up",
-        "Scroll the PDF (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "h / l / Left / Right",
-        "Scroll the PDF sideways (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Space / Shift+Space",
-        "Scroll the PDF by a screen (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Home / End",
-        "Go to the start / end of the PDF (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Ctrl+Plus / Ctrl+Minus",
-        "Zoom the PDF in / out (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Ctrl+0",
-        "Fit the PDF to the width of the view (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Ctrl+1",
-        "Show the PDF at 100% (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "/",
-        "Search the PDF (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "n / N",
-        "Next / previous match of the PDF search (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "BackSpace",
-        "Back after a link jump (in the PDF view)",
-        ShortcutGroup::BuildPdf,
-    ),
-    (
-        "Alt+C / Alt+W / Alt+R",
-        "Search page and find bar: Match Case / Whole Word / Regular Expression",
-        ShortcutGroup::Navigation,
-    ),
-    (
-        "Ctrl+H",
-        "Search page: show Replace",
-        ShortcutGroup::Navigation,
-    ),
-    (
-        "Ctrl+O",
-        "Go back after a jump (else Vim's jump list)",
-        ShortcutGroup::Vim,
-    ),
-    ("%", "Jump to the matching delimiter", ShortcutGroup::Vim),
-    (
-        "y / Shift+Y / n",
-        "Answer the agent's permission card: once / always / reject",
-        ShortcutGroup::Agent,
-    ),
-    (
-        "Up / Down",
-        "Prompt box: the previous / next prompt you sent",
-        ShortcutGroup::Agent,
-    ),
-];
-
-/// State shared by the application's callbacks.
 struct Shared {
-    /// The current settings (updated by live reloads).
     settings: RefCell<Settings>,
-    /// Problems with the settings files at start-up, reported once the window is up.
     settings_errors: Vec<String>,
     files: Option<SettingsFiles>,
-    /// Reloads the settings files when they change (interactive runs only).
     watcher: RefCell<Option<settings::Watcher>>,
     paths: Option<Paths>,
     options: Options,
     started: Instant,
     windows: RefCell<Vec<Rc<WindowState>>>,
-    /// Set when a scripted run fails; the process then exits with status 1.
     failed: Cell<bool>,
 }
 
-/// Runs the application until its last window closes (or a scripted run quits it).
-///
-/// `started` is the process start, which `--quit-after-ms` counts from. GApplication never sees
-/// the command line: options were parsed already, and the app is `NON_UNIQUE`, so every `lemma`
-/// invocation is its own process with its own window.
+one_liners! {
+    pub fn describe_action(name: &str, label: &str, group: ShortcutGroup, unavail: Option<&str>) { let kw = ACTIONS.iter().find(|a| a.name == name).map(|a| a.keywords).or_else(|| ACTION_KEYWORDS.iter().find(|(a, _)| *a == name).map(|(_, k)| *k)).unwrap_or(&[]); describe_action_keywords(name, label, group, unavail, kw) }
+    pub fn describe_action_keywords(name: &str, label: &str, group: ShortcutGroup, unavail: Option<&str>, keywords: &'static [&'static str]) { let d = ActionDescription { name: name.into(), label: label.into(), group, unavailable: unavail.map(str::to_owned), keywords }; DESCRIBED.with_borrow_mut(|m| m.insert(name.into(), d)); }
+    pub fn action_info(name: &str) -> Option<ActionDescription> { DESCRIBED.with_borrow(|m| m.get(name).cloned()).or_else(|| ACTIONS.iter().find(|a| a.name == name).map(Into::into)) }
+    pub fn action_descriptions() -> Vec<ActionDescription> { let mut l: Vec<_> = ACTIONS.iter().map(|a| action_info(a.name).unwrap_or_else(|| a.into())).collect(); DESCRIBED.with_borrow(|m| l.extend(m.values().filter(|d| !ACTIONS.iter().any(|a| a.name == d.name)).cloned())); l }
+    fn renderer_for(r: Renderer, env_set: bool, be: Option<&str>) -> Option<&'static str> { (!env_set && !(r == Renderer::Auto && be == Some("broadway"))).then(|| r.gsk_name()) }
+    fn restores_session(s: &Shared) -> bool { (!s.options.is_scripted() || s.options.restore_session) && s.settings.borrow().config.session.restore }
+    fn no_project_dir() -> PathBuf { glib::user_runtime_dir().join(format!("lemma-{}-no-project", std::process::id())) }
+    fn active_window(app: &adw::Application, s: &Shared) -> Option<Rc<WindowState>> { let (ws, a) = (s.windows.borrow(), app.active_window()); ws.iter().find(|w| a.as_ref() == Some(w.window.upcast_ref())).or_else(|| ws.first()).cloned() }
+    pub fn register_default_accels(accels: &[(&str, &[&str])]) { DEFAULTS.with_borrow_mut(|d| accels.iter().for_each(|&(a, ks)| { d.insert(a.into(), ks.iter().map(|&k| k.into()).collect()); })) }
+    pub fn default_accels(action: &str) -> Option<Vec<String>> { DEFAULTS.with_borrow(|d| d.get(action).cloned()) }
+    pub fn set_default_accels(state: &WindowState, accels: &[(&str, &[&str])]) { register_default_accels(accels); for &(a, ks) in accels { if !state.config.keys.bindings.get(a).is_some_and(|k| k.is_empty() || gtk::accelerator_parse(k).is_some()) { state.app.set_accels_for_action(a, ks); } } }
+    pub fn set_accels(app: &adw::Application, keys: &KeysCfg) { register_default_accels(DEFAULT_ACCELS); register_default_accels(review_ui::ACCELS); DEFAULT_ACCELS.iter().for_each(|&(a, ks)| app.set_accels_for_action(a, ks)); keys.bindings.iter().for_each(|(a, k)| { apply_override(app, a, k); }) }
+    pub fn is_valid_action_name(action: &str) -> bool { gio::Action::parse_detailed_name(action).is_ok_and(|(n, _)| n.split_once('.').is_some_and(|(p, r)| !p.is_empty() && !r.is_empty())) }
+    pub fn key_problems(config: Option<&Path>, keys: &KeysCfg) -> Vec<String> { let f = config.map_or_else(|| "config.toml".into(), |p| p.display().to_string()); keys.bindings.iter().filter_map(|(a, k)| if !is_valid_action_name(a) { Some(format!("{f}: [keys] {a:?} is not an action name like \"win.save\"; it is ignored")) } else if !k.is_empty() && gtk::accelerator_parse(k).is_none() { Some(format!("{f}: [keys] {k:?} for {a} is not a valid accelerator; it is ignored")) } else { None }).collect() }
+    pub fn reapply_accels(app: &adw::Application, old: &KeysCfg, new: &KeysCfg) { for a in old.bindings.keys().chain(new.bindings.keys()).collect::<BTreeSet<_>>() { let k = new.bindings.get(a); if old.bindings.get(a) == k || k.is_some_and(|x| apply_override(app, a, x)) || !is_valid_action_name(a) { continue; } let d = default_accels(a).unwrap_or_default(); let refs: Vec<&str> = d.iter().map(String::as_str).collect(); app.set_accels_for_action(a, &refs); } }
+    fn apply_override(app: &adw::Application, a: &str, k: &str) -> bool { if !is_valid_action_name(a) { tracing::warn!("[keys]: {a:?} is not an action name like \"win.save\""); false } else if k.is_empty() { app.set_accels_for_action(a, &[]); true } else if gtk::accelerator_parse(k).is_some() { app.set_accels_for_action(a, &[k]); true } else { tracing::warn!("[keys]: {k:?} for {a} is not a valid accelerator"); false } }
+}
+
+fn choose_renderer(r: Renderer) {
+    let env_set = std::env::var_os(GSK_RENDERER).is_some();
+    let backend = std::env::var("GDK_BACKEND").ok();
+    let Some(v) = renderer_for(r, env_set, backend.as_deref()) else {
+        tracing::debug!(
+            "{}",
+            if env_set {
+                "renderer: GSK_RENDERER from the environment"
+            } else {
+                "renderer: Broadway's own"
+            }
+        );
+        return;
+    };
+    tracing::debug!("renderer: GSK_RENDERER={v} from [editor] renderer");
+    // SAFETY: Called on the main thread before GTK/GLib spawn any worker threads.
+    unsafe { std::env::set_var(GSK_RENDERER, v) };
+    RENDERER_SET.with(|s| s.set(true));
+}
+
+fn forget_renderer_choice() {
+    if RENDERER_SET.with(|s| s.replace(false)) && cfg!(all(target_os = "linux", target_env = "gnu"))
+    {
+        // SAFETY: Called on the GTK main thread after realize; avoids leaking into child processes.
+        unsafe { std::env::remove_var(GSK_RENDERER) };
+        tracing::debug!("renderer: GSK_RENDERER removed from the environment (GTK has read it)");
+    }
+}
+
 pub fn run(options: Options, started: Instant) -> ExitCode {
     let paths = Paths::from_env();
     let files = SettingsFiles::locate(paths.as_ref());
-    // Read before the main loop starts, so the synchronous reads cannot stall a frame.
     let (settings, settings_errors) = settings::load(files.as_ref());
     choose_renderer(settings.config.editor.renderer);
-    // On macOS, Finder and the Dock hand documents to the running app, which GTK passes on as
-    // `open` (only with HANDLES_OPEN). Elsewhere files come from Lemma's own command line.
-    let flags = if cfg!(target_os = "macos") {
-        gio::ApplicationFlags::NON_UNIQUE | gio::ApplicationFlags::HANDLES_OPEN
-    } else {
-        gio::ApplicationFlags::NON_UNIQUE
-    };
-    let app = adw::Application::builder()
-        .application_id(APP_ID)
-        .flags(flags)
-        .build();
+    let flags = gio::ApplicationFlags::NON_UNIQUE
+        | if cfg!(target_os = "macos") {
+            gio::ApplicationFlags::HANDLES_OPEN
+        } else {
+            gio::ApplicationFlags::empty()
+        };
+    let app = adw::Application::new(Some(APP_ID), flags);
     let shared = Rc::new(Shared {
         settings: RefCell::new(settings),
         settings_errors,
@@ -617,31 +317,17 @@ pub fn run(options: Options, started: Instant) -> ExitCode {
         windows: RefCell::new(Vec::new()),
         failed: Cell::new(false),
     });
-    let s = shared.clone();
-    app.connect_startup(move |app| startup(app, &s));
-    let s = shared.clone();
-    app.connect_activate(move |app| activate(app, &s));
-    app.connect_shutdown(|_| {
-        crate::agent::tools::shutdown_render_worker(Duration::from_secs(2));
-    });
-    #[cfg(target_os = "macos")]
-    {
-        let s = shared.clone();
-        app.connect_open(move |app, files, _hint| open_handed_files(app, &s, files));
+    run_all! {
+        let s = shared.clone(); app.connect_startup(move |a| startup(a, &s));
+        let s = shared.clone(); app.connect_activate(move |a| open_window(a, &s, true));
+        app.connect_shutdown(|_| crate::agent::tools::shutdown_render_worker(Duration::from_secs(2)));
+        #[cfg(target_os = "macos")] { let s = shared.clone(); app.connect_open(move |a, f, _| open_handed_files(a, &s, f)); }
+        #[cfg(unix)] if !shared.options.quits_by_itself() { quit_on_termination_signals(&app, &shared); }
+        let status = app.run_with_args(&["lemma"]);
+        shared.windows.borrow_mut().clear(); shared.watcher.replace(None);
+        crate::recovery::flush(); let _ = std::fs::remove_dir(no_project_dir());
+        crate::fsutil::remove_dirs_at_exit();
     }
-    #[cfg(unix)]
-    if !shared.options.quits_by_itself() {
-        quit_on_termination_signals(&app, &shared);
-    }
-    let status = app.run_with_args(&["lemma"]);
-    // The callbacks hold `shared`; drop the windows explicitly before reporting.
-    shared.windows.borrow_mut().clear();
-    shared.watcher.replace(None);
-    // Recovery files still queued for the jobs thread are written before the process ends.
-    crate::recovery::flush();
-    // Only removed while empty.
-    let _ = std::fs::remove_dir(no_project_dir());
-    crate::fsutil::remove_dirs_at_exit();
     if shared.failed.get() {
         ExitCode::FAILURE
     } else {
@@ -649,226 +335,77 @@ pub fn run(options: Options, started: Instant) -> ExitCode {
     }
 }
 
-/// Ends the application on `SIGTERM` (a shutdown, `systemctl --user stop`), `SIGHUP` (the
-/// terminal closed) and `SIGINT` (Ctrl+C in it), each of which would otherwise kill the process
-/// with every unsaved change: every window writes the recovery files of its edited documents now
-/// ([`recovery::write_now`](crate::recovery::write_now)) and closes as Ctrl+Q closes it, but
-/// without asking about the changes, which the files keep. A second signal while the windows
-/// close ends the process at once. A signal the process was started with ignored stays ignored
-/// (`nohup lemma` outlives its terminal).
 #[cfg(unix)]
 fn quit_on_termination_signals(app: &adw::Application, shared: &Rc<Shared>) {
-    let (app, weak) = (app.downgrade(), Rc::downgrade(shared));
-    let ending = Cell::new(false);
-    crate::recovery::connect_termination(move |signal| {
-        let windows = weak
+    let (app, weak, ending) = (app.downgrade(), Rc::downgrade(shared), Cell::new(false));
+    crate::recovery::connect_termination(move |sig| {
+        let wins = weak
             .upgrade()
-            .map(|shared| shared.windows.borrow().clone())
+            .map(|s| s.windows.borrow().clone())
             .unwrap_or_default();
-        for state in &windows {
-            crate::recovery::write_now(state);
-        }
+        wins.iter().for_each(crate::recovery::write_now);
         if ending.replace(true) {
-            tracing::warn!("signal {signal} again: ending now");
-            std::process::exit(128 + signal);
+            std::process::exit(128 + sig);
         }
-        tracing::info!("signal {signal}: closing the windows");
-        if windows.is_empty()
-            && let Some(app) = app.upgrade()
+        if wins.is_empty()
+            && let Some(a) = app.upgrade()
         {
-            app.quit();
+            a.quit();
         }
-        for state in windows {
-            state.close_without_asking();
-        }
-    });
-}
-
-/// The environment variable GTK reads (once, when the first window is realized) to pick its
-/// renderer.
-const GSK_RENDERER: &str = "GSK_RENDERER";
-
-/// Sets [`GSK_RENDERER`] from `[editor] renderer` (M5) unless the environment has it already:
-/// the user's (or a test's) choice wins. `auto` leaves Broadway (offscreen tests and snapshots)
-/// to its own renderer. Only the start-up settings count; GTK keeps the renderer it picked for
-/// the life of the process.
-fn choose_renderer(renderer: Renderer) {
-    let env_set = std::env::var_os(GSK_RENDERER).is_some();
-    let backend = std::env::var("GDK_BACKEND").ok();
-    let Some(value) = renderer_for(renderer, env_set, backend.as_deref()) else {
-        if env_set {
-            tracing::debug!("renderer: GSK_RENDERER from the environment");
-        } else {
-            tracing::debug!("renderer: Broadway's own");
-        }
-        return;
-    };
-    tracing::debug!("renderer: GSK_RENDERER={value} from [editor] renderer");
-    // SAFETY: called from `run` before GTK or anything else starts a thread (the process has
-    // only the main thread here), so nothing can read the environment concurrently.
-    unsafe { std::env::set_var(GSK_RENDERER, value) };
-    RENDERER_SET.with(|set| set.set(true));
-}
-
-thread_local! {
-    /// [`choose_renderer`] put [`GSK_RENDERER`] into the environment (until
-    /// [`forget_renderer_choice`]).
-    static RENDERER_SET: Cell<bool> = const { Cell::new(false) };
-}
-
-/// The first window is realized, so GTK has read [`GSK_RENDERER`] (it reads it once, for the
-/// first renderer, and keeps its choice): when [`choose_renderer`] set it, it leaves the
-/// environment again. Lemma's choice is for its own windows; the programs and apps it starts
-/// (latexmk, the agent, a figure opened in an image viewer) must not inherit it.
-fn forget_renderer_choice() {
-    if !RENDERER_SET.with(|set| set.replace(false)) {
-        return;
-    }
-    // Other C libraries (macOS's among them) may free the removed string, which a concurrent
-    // `getenv` could still be reading: there the variable stays. It is harmless where it does:
-    // apps opened through Launch Services do not inherit Lemma's environment.
-    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
-        return;
-    }
-    // SAFETY: GTK's threads may be running. Rust's own environment accesses take std's lock;
-    // glibc's unsetenv only removes the entry from `environ` (no string is freed), so a
-    // concurrent C `getenv` cannot read freed memory, and nothing reads this variable again.
-    unsafe { std::env::remove_var(GSK_RENDERER) };
-    tracing::debug!("renderer: GSK_RENDERER removed from the environment (GTK has read it)");
-}
-
-/// The `GSK_RENDERER` value [`choose_renderer`] sets, if any.
-fn renderer_for(renderer: Renderer, env_set: bool, backend: Option<&str>) -> Option<&'static str> {
-    if env_set || (renderer == Renderer::Auto && backend == Some("broadway")) {
-        None
-    } else {
-        Some(renderer.gsk_name())
-    }
-}
-
-/// How long after the document is open the heap is trimmed: by then the first frames, spell
-/// checking's set-up and the first index have run, and their temporary buffers are free.
-const TRIM_AFTER: Duration = Duration::from_millis(2000);
-
-/// Returns the heap's free memory to the system once start-up has settled (M5). With glibc's
-/// `M_MMAP_THRESHOLD` fixed (see [`crate::heap::tune`]), only the top of a heap is returned by
-/// itself; start-up leaves free pages in the middle (file reading, layout, the first highlighting
-/// pass).
-fn trim_heap_later() {
-    glib::timeout_add_local_once(TRIM_AFTER, crate::heap::trim);
-}
-
-/// How long after the document is open the sessions and recovery directories are swept: well
-/// after the start-up work (and the heap trim) is done.
-const PRUNE_AFTER: Duration = Duration::from_secs(10);
-
-/// Removes old recovery files ([`crate::recovery::prune_once`]) and, with `sessions`, the session
-/// files of projects that are gone or were not opened for months, once per process
-/// ([`session::prune_once`]), on the jobs thread. The projects of the open windows keep theirs.
-fn prune_later(shared: &Rc<Shared>, sessions: bool) {
-    let weak = Rc::downgrade(shared);
-    glib::timeout_add_local_once(PRUNE_AFTER, move || {
-        let Some(shared) = weak.upgrade() else {
-            return;
-        };
-        let Some(paths) = shared.paths.as_ref() else {
-            return;
-        };
-        crate::recovery::prune_once(paths);
-        if !sessions {
-            return;
-        }
-        let roots: Vec<PathBuf> = shared
-            .windows
-            .borrow()
-            .iter()
-            .map(|s| s.workspace.root().path().to_path_buf())
-            .collect();
-        session::prune_once(paths, &roots);
+        wins.into_iter().for_each(|w| w.close_without_asking());
     });
 }
 
 fn startup(app: &adw::Application, shared: &Rc<Shared>) {
     perf::mark("gtk_init", shared.started);
     sourceview5::init();
-    if shared.options.is_scripted()
-        && let Some(settings) = gtk::Settings::default()
-    {
-        // Snapshots must not catch a transition halfway (Broadway draws about one frame a second).
-        settings.set_gtk_enable_animations(false);
-    }
-    let config = shared.settings.borrow().config.clone();
-    if let Some(display) = gtk::gdk::Display::default() {
-        editor::install_css(&display, &config.editor);
-    }
-    install_actions(app, shared);
-    set_accels(app, &config.keys);
-    // Scripted runs (tests, snapshots, measurements) read the settings once.
-    if !shared.options.is_scripted()
-        && let Some(files) = &shared.files
-    {
-        let weak = Rc::downgrade(shared);
-        let watcher = settings::Watcher::start(files, move |file| {
-            if let Some(shared) = weak.upgrade() {
-                glib::spawn_future_local(reload_settings(shared, file));
-            }
-        });
-        shared.watcher.replace(Some(watcher));
-    }
-    // A closed window leaves the application; its state goes with it.
-    let weak = Rc::downgrade(shared);
-    app.connect_window_removed(move |_, window| {
-        if let Some(shared) = weak.upgrade() {
-            shared
-                .windows
-                .borrow_mut()
-                .retain(|s| s.window.upcast_ref::<gtk::Window>() != window);
+    let cfg = shared.settings.borrow().config.clone();
+    run_all! {
+        if shared.options.is_scripted() && let Some(s) = gtk::Settings::default() { s.set_gtk_enable_animations(false); }
+        if let Some(d) = gtk::gdk::Display::default() { editor::install_css(&d, &cfg.editor); }
+        let aw = app.downgrade();
+        add_action(app, "open", weak_cb!(shared, |s| if let Some(w) = aw.upgrade().and_then(|a| active_window(&a, &s)) { glib::spawn_future_local(open_with_dialog(w)); }));
+        let aw = app.downgrade();
+        add_action(app, "quit", weak_cb!(shared, |s| if let Some(a) = aw.upgrade() { let ws = s.windows.borrow().clone(); if ws.is_empty() { a.quit(); } ws.into_iter().for_each(|w| w.window.close()); }));
+        set_accels(app, &cfg.keys);
+        if !shared.options.is_scripted() && let Some(files) = &shared.files {
+            shared.watcher.replace(Some(settings::Watcher::start(files, weak_cb!(shared, |s, f| { glib::spawn_future_local(reload_settings(s, f)); }))));
         }
-    });
+        app.connect_window_removed(weak_cb!(shared, |s, _a, win| s.windows.borrow_mut().retain(|w| w.window.upcast_ref::<gtk::Window>() != win)));
+    }
 }
 
-fn activate(app: &adw::Application, shared: &Rc<Shared>) {
-    open_window(app, shared, true);
-}
-
-/// Opens the window (or presents it when it is open already). Without a FILE argument, the
-/// window reopens the last session ([`last_session`]) when `reopen_last` is set; else it starts
-/// in the current directory.
 fn open_window(app: &adw::Application, shared: &Rc<Shared>, reopen_last: bool) {
-    if let Some(state) = shared.windows.borrow().first() {
-        state.window.present();
+    let first = shared.windows.borrow().first().cloned();
+    if let Some(s) = first {
+        s.window.present();
         return;
     }
-    let last = last_session(shared);
+    let restore = restores_session(shared);
+    let last = restore
+        .then(|| shared.paths.as_ref().and_then(session::read_last))
+        .flatten();
     let reopen = last
         .as_ref()
         .filter(|_| reopen_last && shared.options.files.is_empty())
         .and_then(session::reopen_of);
-    // The last session's root is chosen as `lemma DIR` would choose it.
     let wanted = shared
         .options
         .first_file()
         .map(Path::to_path_buf)
         .or_else(|| reopen.as_ref().map(|r| r.root.clone()));
-    let wanted_is_dir = wanted.as_deref().is_some_and(is_directory);
-    let root = match project_root(wanted.as_deref(), wanted_is_dir) {
-        Ok(root) => root,
-        Err(e) => {
-            tracing::error!("no usable project directory: {e}");
-            eprintln!("lemma: no usable project directory: {e}");
-            shared.failed.set(true);
-            return;
-        }
+    let is_dir = wanted.as_deref().is_some_and(Path::is_dir);
+    let Ok(root) = project_root(wanted.as_deref(), is_dir).inspect_err(|e| {
+        eprintln!("lemma: no usable project directory: {e}");
+        shared.failed.set(true);
+    }) else {
+        return;
     };
-    // Only a run that quits by itself must never wait for an answer; any other window is the
-    // user's, and asks before discarding their changes.
     let mut settings = shared.settings.borrow().clone();
     if shared.options.quits_by_itself() {
-        // Tests, snapshots and measurements leave no local history in the user's state
-        // directory (review persistence is off for them too).
-        let mut config = (*settings.config).clone();
-        config.history.enabled = false;
-        settings.config = Rc::new(config);
+        let mut cfg = (*settings.config).clone();
+        cfg.history.enabled = false;
+        settings.config = Rc::new(cfg);
     }
     let state = WindowState::new_with_settings(
         app,
@@ -877,117 +414,51 @@ fn open_window(app: &adw::Application, shared: &Rc<Shared>, reopen_last: bool) {
         Workspace::new(root),
         shared.options.quits_by_itself(),
     );
-    if let (Some(scenario), Some(agent)) =
-        (&shared.options.agent_scenario, state.agent_controller())
-    {
-        agent.set_scenario(Some(normalize(scenario)));
-    }
-    state.set_settings_files(shared.files.clone());
-    if wanted_is_dir {
-        // `lemma DIR` (or the last session's root): the user chose the project; opening a
-        // document does not move it.
-        state.pin_root();
-    }
-    // An interactive window gets the size the last session left and records its own; the size
-    // of a scripted run's window, or one from `LEMMA_WINDOW_SIZE`, is not the user's.
-    let size = last.and_then(|l| l.window);
-    if shared.options.is_scripted() || window::size_overridden() {
-        session::keep_window_size(&state, size);
+    let docs: Vec<FileArg> = if shared.options.files.is_empty() {
+        reopen
+            .and_then(|r| r.file)
+            .map(FileArg::new)
+            .into_iter()
+            .collect()
     } else {
-        session::remember_window_size(&state, size);
+        shared
+            .options
+            .files
+            .iter()
+            .enumerate()
+            .filter(|&(i, f)| if i == 0 { !is_dir } else { !f.path.is_dir() })
+            .map(|(_, f)| f.clone())
+            .collect()
+    };
+    let size = last.and_then(|l| l.window);
+    run_all! {
+        if let (Some(sc), Some(ag)) = (&shared.options.agent_scenario, state.agent_controller()) { ag.set_scenario(Some(normalize(sc))); }
+        state.set_settings_files(shared.files.clone());
+        if is_dir { state.pin_root(); }
+        if shared.options.is_scripted() || window::size_overridden() { session::keep_window_size(&state, size); } else { session::remember_window_size(&state, size); }
+        if !docs.is_empty() || (restore && session::restore_panes_early(&state)) { state.set_opening(true); }
+        perf::mark("window", shared.started); shared.windows.borrow_mut().push(state.clone());
+        state.window.connect_realize(|_| forget_renderer_choice()); state.window.present();
+        perf::mark("presented", shared.started); perf::watch_first_frame(&state.window, shared.started);
+        glib::spawn_future_local(start(state, shared.clone(), docs));
     }
-    let documents = startup_documents(&shared.options, wanted_is_dir, reopen.and_then(|r| r.file));
-    // The first frame has the panes the user left; the tabs follow in `start`.
-    let session_tabs = restores_session(shared) && session::restore_panes_early(&state);
-    if !documents.is_empty() || session_tabs {
-        // A blank editor area until they are open, not "No Document Open".
-        state.set_opening(true);
-    }
-    perf::mark("window", shared.started);
-    shared.windows.borrow_mut().push(state.clone());
-    // Runs after GtkWindow's own realize, which creates the renderer.
-    state.window.connect_realize(|_| forget_renderer_choice());
-    state.window.present();
-    perf::mark("presented", shared.started);
-    perf::watch_first_frame(&state.window, shared.started);
-    glib::spawn_future_local(start(state, shared.clone(), documents));
 }
 
-/// What the last session left (`last.json`, read once before the window is built): the project
-/// and file `lemma` without a FILE reopens, and the window's size. Only when the run restores
-/// sessions (`[session] restore`, and a scripted run only with `--restore-session`).
-fn last_session(shared: &Shared) -> Option<session::LastSession> {
-    if !restores_session(shared) {
-        return None;
-    }
-    session::read_last(shared.paths.as_ref()?)
-}
-
-/// True when the run restores the project's session (M3): `[session] restore`, and in a scripted
-/// run only with `--restore-session`.
-fn restores_session(shared: &Shared) -> bool {
-    let opts = &shared.options;
-    (!opts.is_scripted() || opts.restore_session) && shared.settings.borrow().config.session.restore
-}
-
-/// The documents the window opens at start: the FILE arguments that are not a directory (the
-/// first may be the project itself, `lemma .`), or without any `reopened`, the last session's
-/// file.
-fn startup_documents(
-    opts: &Options,
-    first_is_dir: bool,
-    reopened: Option<PathBuf>,
-) -> Vec<FileArg> {
-    if opts.files.is_empty() {
-        return reopened.map(FileArg::new).into_iter().collect();
-    }
-    opts.files
-        .iter()
-        .enumerate()
-        .filter(|&(i, f)| {
-            if i == 0 {
-                !first_is_dir
-            } else {
-                !is_directory(&f.path)
-            }
-        })
-        .map(|(_, f)| f.clone())
-        .collect()
-}
-
-/// True when the FILE argument names an existing directory (`lemma .`, as with `nvim .`).
-fn is_directory(file: &Path) -> bool {
-    file.is_dir()
-}
-
-/// The project root of a window: the directory of `file`, created if it does not exist yet (the
-/// file's first save needs it), `file` itself when it is a directory (`lemma .`), or the current
-/// directory without a file.
-///
-/// Agent paths are confined to the root, so there is no fallback to an ancestor (let alone `/`):
-/// when the directory cannot be used (or is `/`), the window gets a private empty directory
-/// instead, where nothing of the user's can be reached.
-fn project_root(file: Option<&Path>, file_is_dir: bool) -> Result<ProjectRoot, String> {
+fn project_root(file: Option<&Path>, is_dir: bool) -> Result<ProjectRoot, String> {
     let wanted = match file {
-        Some(dir) if file_is_dir => Some(normalize(dir)),
-        Some(file) => {
-            let norm = normalize(file);
-            crate::workspace::detect_project_root(&norm)
-                .or_else(|| norm.parent().map(Path::to_path_buf))
+        Some(d) if is_dir => Some(normalize(d)),
+        Some(f) => {
+            let n = normalize(f);
+            crate::workspace::detect_project_root(&n).or_else(|| n.parent().map(Path::to_path_buf))
         }
         None => std::env::current_dir().ok(),
     };
-    // The whole file system is never a project.
     if let Some(dir) = wanted.filter(|d| d.parent().is_some()) {
-        if file.is_some()
-            && !dir.exists()
-            && let Err(e) = std::fs::create_dir_all(&dir)
-        {
-            tracing::warn!("cannot create {}: {e}", dir.display());
+        if file.is_some() && !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
         }
-        match ProjectRoot::new(&dir) {
-            Ok(root) => return Ok(root),
-            Err(e) => tracing::warn!("{} cannot be the project root: {e}", dir.display()),
+        if let Ok(root) = ProjectRoot::new(&dir) {
+            return Ok(root);
         }
     }
     let empty = no_project_dir();
@@ -995,92 +466,61 @@ fn project_root(file: Option<&Path>, file_is_dir: bool) -> Result<ProjectRoot, S
     ProjectRoot::new(&empty).map_err(|e| format!("{}: {e}", empty.display()))
 }
 
-/// This process's private, empty stand-in for a project root (see [`project_root`]).
-fn no_project_dir() -> PathBuf {
-    glib::user_runtime_dir().join(format!("lemma-{}-no-project", std::process::id()))
-}
-
-/// Opens `documents` (the FILE arguments, or the last session's file), restores the session and
-/// runs the scripted steps.
-async fn start(state: Rc<WindowState>, shared: Rc<Shared>, documents: Vec<FileArg>) {
-    let opts = &shared.options;
-    let scripted = opts.is_scripted();
-    let report = |message: &str| {
+async fn start(state: Rc<WindowState>, shared: Rc<Shared>, docs: Vec<FileArg>) {
+    let scripted = shared.options.is_scripted();
+    let report = |m: &str| {
         if scripted {
-            eprintln!("lemma: {message}");
+            eprintln!("lemma: {m}");
         } else {
-            state.toast(message);
+            state.toast(m);
         }
     };
-    for e in &shared.settings_errors {
-        report(e);
-    }
-    let config = shared.files.as_ref().map(|f| f.config.as_path());
-    for e in key_problems(config, &state.config.keys) {
-        report(&e);
-    }
-    for e in open_documents(&state, &documents).await {
-        report(&e);
-        if scripted {
-            shared.failed.set(true);
+    run_all! {
+        shared.settings_errors.iter().for_each(|e| report(e));
+        key_problems(shared.files.as_ref().map(|f| f.config.as_path()), &state.config.keys).iter().for_each(|e| report(e));
+        for e in open_documents(&state, &docs).await { report(&e); if scripted { shared.failed.set(true); } }
+        perf::mark("opened", shared.started);
+        if restores_session(&shared) && let Err(e) = session::restore(&state).await { report(&e); }
+        state.set_opening(false);
+        glib::timeout_add_local_once(Duration::from_millis(2000), crate::heap::trim);
+        if !scripted {
+            let sess = state.session_saves_enabled();
+            glib::timeout_add_local_once(Duration::from_secs(10), weak_cb!(&shared, |s| if let Some(p) = s.paths.as_ref() {
+                crate::recovery::prune_once(p);
+                if sess { let rs: Vec<_> = s.windows.borrow().iter().map(|w| w.workspace.root().path().into()).collect(); session::prune_once(p, &rs); }
+            }));
         }
-    }
-    perf::mark("opened", shared.started);
-    // The session of the project (M3): not in scripted runs unless asked for.
-    if restores_session(&shared)
-        && let Err(e) = session::restore(&state).await
-    {
-        report(&e);
-    }
-    // Every tab of the start is open, or failed to: "No Document Open" when there is none.
-    state.set_opening(false);
-    trim_heap_later();
-    if !scripted {
-        prune_later(&shared, state.session_saves_enabled());
-    }
-    if let Err(e) = perf::run(&state, shared.started).await {
-        eprintln!("lemma: {e}");
-        shared.failed.set(true);
-    }
-    if scripted && let Err(e) = testmode::run(&state, opts, shared.started).await {
-        eprintln!("lemma: {e}");
-        shared.failed.set(true);
+        if let Err(e) = perf::run(&state, shared.started).await { eprintln!("lemma: {e}"); shared.failed.set(true); }
+        if scripted && let Err(e) = testmode::run(&state, &shared.options, shared.started).await { eprintln!("lemma: {e}"); shared.failed.set(true); }
     }
 }
 
-/// Opens the documents of the command line in order (see [`crate::cli::USAGE`]): the first in a
-/// tab that is shown and focused at once, the others behind it, as a restored session's tabs
-/// are (`WindowState::open_file_in_background`). A document with a line gets its cursor there,
-/// which the session restore then leaves alone. When the first does not open, the project root
-/// stays where the first FILE put it. Returns the errors, one per document that did not open.
 pub async fn open_documents(state: &Rc<WindowState>, documents: &[FileArg]) -> Vec<String> {
     let mut errors = Vec::new();
     for (i, file) in documents.iter().enumerate() {
         if file
             .path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
             && file.path.is_file()
         {
             crate::references::open_pdf(state, &file.path, None);
             continue;
         }
-        let opened = if i == 0 {
+        let res = if i == 0 {
             state.open_file(&file.path).await
         } else {
             state.open_file_in_background(&file.path).await
         };
-        match opened {
-            Ok(editor) => {
-                if let Some(line) = file.line {
-                    place_cursor(&editor, line, file.column);
-                    session::keep_position(state, &editor);
+        match res {
+            Ok(ed) => {
+                if let Some(l) = file.line {
+                    place_cursor(&ed, l, file.column);
+                    session::keep_position(state, &ed);
                 }
             }
             Err(e) => {
                 if i == 0 && documents.len() > 1 {
-                    // The workspace is still empty: the next document would move the root to
-                    // its own directory.
                     state.pin_root();
                 }
                 errors.push(e);
@@ -1090,80 +530,28 @@ pub async fn open_documents(state: &Rc<WindowState>, documents: &[FileArg]) -> V
     errors
 }
 
-/// Puts `editor`'s cursor on the 1-based `line` (on its 1-based character `column`, else on its
-/// first non-blank character), both clamped to the text, and scrolls it into view, again once the
-/// view has drawn (a tab that is not shown yet when it is first selected).
 fn place_cursor(editor: &Rc<Editor>, line: u32, column: Option<u32>) {
-    let buffer = editor.buffer();
-    let last = buffer.line_count().saturating_sub(1);
-    let line = i32::try_from(line.saturating_sub(1)).map_or(last, |l| l.min(last));
-    let Some(mut iter) = buffer.iter_at_line(line) else {
+    let buf = editor.buffer();
+    let last = buf.line_count().saturating_sub(1);
+    let Some(mut it) =
+        buf.iter_at_line(i32::try_from(line.saturating_sub(1)).map_or(last, |l| l.min(last)))
+    else {
         return;
     };
-    match column {
-        Some(column) => {
-            let mut end = iter;
-            if !end.ends_line() {
-                end.forward_to_line_end();
-            }
-            let wanted = i32::try_from(column.saturating_sub(1)).unwrap_or(i32::MAX);
-            iter.set_line_offset(wanted.min(end.line_offset()));
-        }
-        None => {
-            while !iter.ends_line() && iter.char().is_whitespace() {
-                iter.forward_char();
-            }
-        }
+    run_all! {
+        if let Some(col) = column {
+            let mut end = it; if !end.ends_line() { end.forward_to_line_end(); }
+            it.set_line_offset(i32::try_from(col.saturating_sub(1)).unwrap_or(i32::MAX).min(end.line_offset()));
+        } else { while !it.ends_line() && it.char().is_whitespace() { it.forward_char(); } }
+        buf.place_cursor(&it);
+        let scroll = |ed: &Rc<Editor>| ed.view().scroll_to_mark(&ed.buffer().get_insert(), 0.0, true, 0.0, 0.3);
+        scroll(editor); editor.after_first_frame(scroll);
     }
-    buffer.place_cursor(&iter);
-    let scroll = |editor: &Editor| {
-        let buffer = editor.buffer();
-        editor
-            .view()
-            .scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.3);
-    };
-    scroll(editor);
-    editor.after_first_frame(move |editor| scroll(editor));
 }
 
-fn install_actions(app: &adw::Application, shared: &Rc<Shared>) {
-    let open = gio::SimpleAction::new("open", None);
-    let weak = Rc::downgrade(shared);
-    let app_weak = app.downgrade();
-    open.connect_activate(move |_, _| {
-        if let (Some(shared), Some(app)) = (weak.upgrade(), app_weak.upgrade())
-            && let Some(state) = active_window(&app, &shared)
-        {
-            glib::spawn_future_local(open_with_dialog(state));
-        }
-    });
-    app.add_action(&open);
-
-    let quit = gio::SimpleAction::new("quit", None);
-    let weak = Rc::downgrade(shared);
-    let app_weak = app.downgrade();
-    quit.connect_activate(move |_, _| {
-        let (Some(shared), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
-            return;
-        };
-        let windows = shared.windows.borrow().clone();
-        if windows.is_empty() {
-            app.quit();
-        }
-        // Each window asks about its unsaved documents; the app ends with the last window.
-        for state in windows {
-            state.window.close();
-        }
-    });
-    app.add_action(&quit);
-}
-
-/// Documents macOS hands over (Finder's Open With, a drop on the Dock icon, `open -a Lemma
-/// main.tex`): each opens in the active window, as if chosen in the Open dialog.
 #[cfg(target_os = "macos")]
 fn open_handed_files(app: &adw::Application, shared: &Rc<Shared>, files: &[gio::File]) {
     if shared.windows.borrow().is_empty() {
-        // The documents handed over are what the user opens, not the last session.
         open_window(app, shared, false);
     }
     let Some(state) = active_window(app, shared) else {
@@ -1172,244 +560,91 @@ fn open_handed_files(app: &adw::Application, shared: &Rc<Shared>, files: &[gio::
     state.window.present();
     let paths: Vec<PathBuf> = files.iter().filter_map(gio::File::path).collect();
     glib::spawn_future_local(async move {
-        let mut documents = Vec::new();
-        for path in paths {
-            if is_directory(&path) {
-                crate::projects::open_folder(&state, &path).await;
+        let mut docs = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                crate::projects::open_folder(&state, &p).await;
             } else {
-                documents.push(path);
+                docs.push(p);
             }
         }
-        // The last one is shown; the others open behind it.
-        let shown = documents.len().saturating_sub(1);
-        for (i, path) in documents.iter().enumerate() {
-            let opened = if i == shown {
-                state.open_user_file(path).await
+        let shown = docs.len().saturating_sub(1);
+        for (i, p) in docs.iter().enumerate() {
+            let r = if i == shown {
+                state.open_user_file(p).await
             } else {
-                state.open_file_in_background(path).await
+                state.open_file_in_background(p).await
             };
-            if let Err(e) = opened {
+            if let Err(e) = r {
                 state.toast(&e);
             }
         }
     });
-}
-
-/// The state of the focused window, else of the first one.
-fn active_window(app: &adw::Application, shared: &Shared) -> Option<Rc<WindowState>> {
-    let windows = shared.windows.borrow();
-    let active = app.active_window();
-    windows
-        .iter()
-        .find(|s| active.as_ref() == Some(s.window.upcast_ref()))
-        .or_else(|| windows.first())
-        .cloned()
 }
 
 async fn open_with_dialog(state: Rc<WindowState>) {
     let filters = gio::ListStore::new::<gtk::FileFilter>();
-    let tex = gtk::FileFilter::new();
-    tex.set_name(Some("LaTeX & PDF Documents"));
-    for pattern in [
-        "*.tex", "*.sty", "*.cls", "*.bib", "*.ltx", "*.dtx", "*.pdf",
-    ] {
-        tex.add_pattern(pattern);
+    let add = |n, ps: &[&str]| {
+        let f = gtk::FileFilter::new();
+        f.set_name(Some(n));
+        ps.iter().for_each(|p| f.add_pattern(p));
+        filters.append(&f);
+        f
+    };
+    let tex = add(
+        "LaTeX & PDF Documents",
+        &[
+            "*.tex", "*.sty", "*.cls", "*.bib", "*.ltx", "*.dtx", "*.pdf",
+        ],
+    );
+    add("PDF Documents", &["*.pdf"]);
+    add("All Files", &["*"]);
+    let d = gtk::FileDialog::new();
+    run_all! {
+        d.set_title("Open Document"); d.set_modal(true); d.set_filters(Some(&filters));
+        d.set_default_filter(Some(&tex)); d.set_initial_folder(Some(&gio::File::for_path(state.workspace.root().path())));
     }
-    let pdf = gtk::FileFilter::new();
-    pdf.set_name(Some("PDF Documents"));
-    pdf.add_pattern("*.pdf");
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All Files"));
-    all.add_pattern("*");
-    filters.append(&tex);
-    filters.append(&pdf);
-    filters.append(&all);
-    let dialog = gtk::FileDialog::builder()
-        .title("Open Document")
-        .modal(true)
-        .filters(&filters)
-        .default_filter(&tex)
-        .initial_folder(&gio::File::for_path(state.workspace.root().path()))
-        .build();
-    let file = match dialog.open_future(Some(&state.window)).await {
-        Ok(file) => file,
-        // Dismissed or cancelled.
-        Err(_) => return,
-    };
-    let Some(path) = file.path() else {
-        state.toast("Only local files can be opened");
-        return;
-    };
-    if let Err(e) = state.open_user_file(&path).await {
-        state.toast(&e);
+    if let Ok(file) = d.open_future(Some(&state.window)).await {
+        match file.path() {
+            Some(p) => {
+                if let Err(e) = state.open_user_file(&p).await {
+                    state.toast(&e);
+                }
+            }
+            None => state.toast("Only local files can be opened"),
+        }
     }
 }
 
-/// Reads a changed settings file again and hands the new values to every window; a file with
-/// errors is reported in every window and changes nothing.
 async fn reload_settings(shared: Rc<Shared>, file: ConfigFile) {
     let Some(files) = shared.files.clone() else {
         return;
     };
-    let reloaded = settings::reload(&files, file).await;
-    let windows = shared.windows.borrow().clone();
+    let (reloaded, wins) = (
+        settings::reload(&files, file).await,
+        shared.windows.borrow().clone(),
+    );
     match reloaded {
-        Ok(Reloaded::Config(config)) => {
-            shared.settings.borrow_mut().config = config.clone();
-            let problems = key_problems(Some(&files.config), &config.keys);
-            for state in windows {
-                state.set_config(config.clone());
-                for e in &problems {
-                    state.toast(e);
-                }
-            }
+        Ok(Reloaded::Config(c)) => {
+            shared.settings.borrow_mut().config = c.clone();
+            let probs = key_problems(Some(&files.config), &c.keys);
+            wins.into_iter().for_each(|w| {
+                w.set_config(c.clone());
+                probs.iter().for_each(|e| w.toast(e));
+            });
         }
-        Ok(Reloaded::Snippets(snippets)) => {
-            shared.settings.borrow_mut().snippets = snippets.clone();
-            for state in windows {
-                state.set_snippets(snippets.clone());
-            }
+        Ok(Reloaded::Snippets(sn)) => {
+            shared.settings.borrow_mut().snippets = sn.clone();
+            wins.into_iter().for_each(|w| w.set_snippets(sn.clone()));
         }
-        Ok(Reloaded::Prompts(prompts)) => {
-            shared.settings.borrow_mut().prompts = prompts.clone();
-            for state in windows {
-                state.set_prompts(prompts.clone());
-            }
+        Ok(Reloaded::Prompts(pr)) => {
+            shared.settings.borrow_mut().prompts = pr.clone();
+            wins.into_iter().for_each(|w| w.set_prompts(pr.clone()));
         }
         Err(e) => {
             tracing::warn!("{e}");
-            for state in windows {
-                state.toast(&e);
-            }
+            wins.into_iter().for_each(|w| w.toast(&e));
         }
-    }
-}
-
-thread_local! {
-    /// Every action's default accelerators, as registered by [`set_accels`] and
-    /// [`set_default_accels`]: a `[keys]` override that is removed on a reload brings them back.
-    static DEFAULTS: RefCell<BTreeMap<String, Vec<String>>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-/// Records `accels` as the default accelerators of their actions (see [`reapply_accels`]).
-pub fn register_default_accels(accels: &[(&str, &[&str])]) {
-    DEFAULTS.with_borrow_mut(|defaults| {
-        for (action, keys) in accels {
-            defaults.insert(
-                (*action).to_owned(),
-                keys.iter().map(|k| (*k).to_owned()).collect(),
-            );
-        }
-    });
-}
-
-/// The default accelerators registered for `action`.
-pub fn default_accels(action: &str) -> Option<Vec<String>> {
-    DEFAULTS.with_borrow(|defaults| defaults.get(action).cloned())
-}
-
-/// Sets the default accelerators of a module's actions, except where `[keys]` rebinds them (an
-/// empty override removes the binding; a valid one was applied by [`set_accels`]; an invalid one
-/// is ignored, so the default stays), and registers them for [`reapply_accels`]. Every module
-/// with default accelerators (M2 included) sets them through this function.
-pub fn set_default_accels(state: &WindowState, accels: &[(&str, &[&str])]) {
-    register_default_accels(accels);
-    for (action, keys) in accels {
-        let rebound = state
-            .config
-            .keys
-            .bindings
-            .get(*action)
-            .is_some_and(|accel| accel.is_empty() || gtk::accelerator_parse(accel).is_some());
-        if !rebound {
-            state.app.set_accels_for_action(action, keys);
-        }
-    }
-}
-
-/// Installs [`DEFAULT_ACCELS`], then the `[keys]` overrides (an empty string removes a binding).
-pub fn set_accels(app: &adw::Application, keys: &KeysCfg) {
-    register_default_accels(DEFAULT_ACCELS);
-    register_default_accels(review_ui::ACCELS);
-    for (action, accels) in DEFAULT_ACCELS {
-        app.set_accels_for_action(action, accels);
-    }
-    for (action, accel) in &keys.bindings {
-        apply_override(app, action, accel);
-    }
-}
-
-/// True when `action` is a detailed action name with a prefix (`win.save`,
-/// `win.toggle-pdf`, `app.quit`, or one with a target such as `win.go(3)`) that can be given
-/// accelerators. GTK aborts the process on a name it cannot parse (`"win.toggle pdf"`,
-/// `"win.build:"`), so nothing else reaches `set_accels_for_action`.
-pub fn is_valid_action_name(action: &str) -> bool {
-    gio::Action::parse_detailed_name(action).is_ok_and(|(name, _)| {
-        name.split_once('.')
-            .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty())
-    })
-}
-
-/// The `[keys]` entries of `keys` that are ignored, as messages for the user (`config` is the
-/// file they come from).
-pub fn key_problems(config: Option<&Path>, keys: &KeysCfg) -> Vec<String> {
-    let file = config.map_or_else(|| "config.toml".to_owned(), |p| p.display().to_string());
-    keys.bindings
-        .iter()
-        .filter_map(|(action, accel)| {
-            if !is_valid_action_name(action) {
-                Some(format!(
-                    "{file}: [keys] {action:?} is not an action name like \"win.save\"; \
-                     it is ignored"
-                ))
-            } else if !accel.is_empty() && gtk::accelerator_parse(accel).is_none() {
-                Some(format!(
-                    "{file}: [keys] {accel:?} for {action} is not a valid accelerator; it is \
-                     ignored"
-                ))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Applies one `[keys]` entry; `false` when it is not valid (nothing changes then).
-fn apply_override(app: &adw::Application, action: &str, accel: &str) -> bool {
-    if !is_valid_action_name(action) {
-        tracing::warn!("[keys]: {action:?} is not an action name like \"win.save\"");
-        false
-    } else if accel.is_empty() {
-        app.set_accels_for_action(action, &[]);
-        true
-    } else if gtk::accelerator_parse(accel).is_some() {
-        app.set_accels_for_action(action, &[accel]);
-        true
-    } else {
-        tracing::warn!("[keys]: {accel:?} for {action} is not a valid accelerator");
-        false
-    }
-}
-
-/// After a reload of `config.toml`: every action whose `[keys]` entry changed gets its new
-/// override, or its registered default back (no binding when it has none).
-pub fn reapply_accels(app: &adw::Application, old: &KeysCfg, new: &KeysCfg) {
-    let actions: BTreeSet<&String> = old.bindings.keys().chain(new.bindings.keys()).collect();
-    for action in actions {
-        let accel = new.bindings.get(action);
-        if old.bindings.get(action) == accel {
-            continue;
-        }
-        if accel.is_some_and(|accel| apply_override(app, action, accel)) {
-            continue;
-        }
-        // Nothing was ever bound under a name GTK cannot parse (and asking would abort).
-        if !is_valid_action_name(action) {
-            continue;
-        }
-        let defaults = default_accels(action).unwrap_or_default();
-        let defaults: Vec<&str> = defaults.iter().map(String::as_str).collect();
-        app.set_accels_for_action(action, &defaults);
     }
 }
 
@@ -1417,152 +652,36 @@ pub fn reapply_accels(app: &adw::Application, old: &KeysCfg, new: &KeysCfg) {
 mod tests {
     use super::*;
 
-    /// Every default accelerator of the shell and the review chords.
-    fn all_defaults() -> Vec<(&'static str, &'static str)> {
-        DEFAULT_ACCELS
-            .iter()
-            .chain(review_ui::ACCELS)
-            .flat_map(|(action, accels)| accels.iter().map(move |a| (*action, *a)))
-            .collect()
-    }
-
     #[test]
-    fn renderer_choice() {
+    fn renderer_accels_and_descriptions() {
         use lemma_config::Renderer::*;
-        // The environment wins.
-        assert_eq!(renderer_for(Cairo, true, None), None);
-        assert_eq!(renderer_for(Auto, true, Some("wayland")), None);
-        // `auto` is cairo, except on Broadway, which keeps its own renderer.
-        assert_eq!(renderer_for(Auto, false, None), Some("cairo"));
-        assert_eq!(renderer_for(Auto, false, Some("wayland")), Some("cairo"));
-        assert_eq!(renderer_for(Auto, false, Some("broadway")), None);
-        assert_eq!(renderer_for(Cairo, false, Some("broadway")), Some("cairo"));
-        assert_eq!(renderer_for(Vulkan, false, None), Some("vulkan"));
-        assert_eq!(renderer_for(Gl, false, Some("x11")), Some("ngl"));
-    }
-
-    #[test]
-    fn default_accelerators_are_valid_names_and_unique() {
-        let mut seen: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for (action, accel) in all_defaults() {
-            assert!(is_valid_action_name(action), "{action}");
-            // Normalised so `<Control>P` and `<Control>p` would count as one.
-            seen.entry(accel.to_ascii_lowercase())
-                .or_default()
-                .push(action);
-        }
-        for (accel, actions) in &seen {
-            let shared = SHARED_ACCELS
-                .iter()
-                .find(|(a, _)| a.to_ascii_lowercase() == *accel);
-            match shared {
-                Some((_, owners)) => assert_eq!(actions.as_slice(), *owners, "{accel} is shared"),
-                None => assert_eq!(actions.len(), 1, "{accel} is bound to {actions:?}"),
+        run_all! {
+            for (r, e, b, w) in [(Cairo, true, None, None), (Auto, true, Some("wayland"), None), (Auto, false, None, Some("cairo")), (Auto, false, Some("wayland"), Some("cairo")), (Auto, false, Some("broadway"), None), (Cairo, false, Some("broadway"), Some("cairo")), (Vulkan, false, None, Some("vulkan")), (Gl, false, Some("x11"), Some("ngl"))] { assert_eq!(renderer_for(r, e, b), w); }
+            let all_defs: Vec<_> = DEFAULT_ACCELS.iter().chain(review_ui::ACCELS).flat_map(|(a, ks)| ks.iter().map(move |k| (*a, *k))).collect();
+            let mut seen: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+            for &(a, k) in &all_defs { assert!(is_valid_action_name(a) && action_info(a).is_some(), "{a}"); seen.entry(k.to_ascii_lowercase()).or_default().push(a); }
+            for (k, acts) in &seen { match SHARED_ACCELS.iter().find(|(a, _)| a.to_ascii_lowercase() == *k) { Some((_, o)) => assert_eq!(acts.as_slice(), *o), None => assert_eq!(acts.len(), 1, "{k} -> {acts:?}") } }
+            for &(k, o) in SHARED_ACCELS { assert_eq!(seen.get(&k.to_ascii_lowercase()).map(Vec::as_slice), Some(o)); }
+            for t in ["<control>l", "<control><shift>backspace", "<control>k", "<shift>f5", "<control><alt>j", "<control><shift>i", "f4", "<shift>f4", "<control>slash", "<control>b", "<control>i"] { assert!(!seen.contains_key(t), "{t}"); }
+            for (a, k) in DEFAULT_ACCELS.iter().skip(10).flat_map(|(a, ks)| ks.iter().map(move |k| (*a, *k))) {
+                let lo = k.to_ascii_lowercase();
+                assert!(lo != "<control>w" && lo != "<control>o" && (a != "win.show-hover" || !lo.contains("<control>k")));
+                assert!(["<control>", "<alt>", "<super>"].iter().any(|m| lo.contains(m)) || k.trim_start_matches("<Shift>").starts_with('F'));
             }
+            let ctrl = gtk::gdk::ModifierType::CONTROL_MASK;
+            assert!([gtk::gdk::Key::n, gtk::gdk::Key::w, gtk::gdk::Key::o].into_iter().all(|k| editor::keys::is_vim_accelerator_key(k, ctrl)));
+            assert!(!editor::keys::is_vim_accelerator_key(gtk::gdk::Key::s, ctrl));
+            let mut names: Vec<_> = ACTIONS.iter().map(|a| a.name).collect(); names.sort_unstable(); names.dedup();
+            assert_eq!(names.len(), ACTIONS.len());
+            assert!(ACTIONS.iter().all(|a| is_valid_action_name(a.name) && !a.label.is_empty() && !a.label.ends_with('.')));
+            assert_eq!(action_info("win.pdf-search").and_then(|a| a.unavailable).as_deref(), Some("Click into the PDF preview first"));
+            assert_eq!(action_info("win.quick-proofread"), None);
+            describe_action("win.quick-proofread", "Proofread", ShortcutGroup::Agent, None);
+            assert_eq!(action_descriptions().len(), ACTIONS.len() + 1);
+            describe_action("win.build", "Compile", ShortcutGroup::BuildPdf, None);
+            let all = action_descriptions();
+            assert_eq!(all[all.iter().position(|a| a.name == "win.build").unwrap()].label, "Compile");
+            assert_eq!((ShortcutGroup::ALL.len(), ShortcutGroup::BuildPdf.title()), (7, "Build and PDF"));
         }
-        // Every shared key is a default of each of its actions.
-        for (accel, owners) in SHARED_ACCELS {
-            let actions = seen.get(&accel.to_ascii_lowercase());
-            assert_eq!(actions.map(Vec::as_slice), Some(*owners), "{accel}");
-        }
-        // Ones the other modules set (agent panel, inline edit, build, PDF, Problems, editing
-        // commands).
-        for accel in [
-            "<control>l",
-            "<control><shift>backspace",
-            "<control>k",
-            "<shift>f5",
-            "<control><alt>j",
-            "<control><shift>i",
-            "f4",
-            "<shift>f4",
-            "<control>slash",
-            "<control>b",
-            "<control>i",
-        ] {
-            assert!(!seen.contains_key(accel), "{accel} is taken");
-        }
-    }
-
-    #[test]
-    fn m3_accelerators_keep_clear_of_vim() {
-        // With Vim on and an editor focused, Ctrl+W and Ctrl+O are Vim's (§11); plain keys and
-        // Shift+key are typed text.
-        for (action, accel) in DEFAULT_ACCELS
-            .iter()
-            .skip(10)
-            .flat_map(|(a, accels)| accels.iter().map(move |accel| (*a, *accel)))
-        {
-            let lower = accel.to_ascii_lowercase();
-            assert!(
-                lower != "<control>w" && lower != "<control>o",
-                "{action}: {accel}"
-            );
-            let has_modifier = ["<control>", "<alt>", "<super>"]
-                .iter()
-                .any(|m| lower.contains(m));
-            let function_key = accel.trim_start_matches("<Shift>").starts_with('F');
-            assert!(
-                has_modifier || function_key,
-                "{action}: {accel} would be typed"
-            );
-            assert!(
-                action != "win.show-hover" || !lower.contains("<control>k"),
-                "Ctrl+K is the inline edit"
-            );
-        }
-        // New File's Ctrl+N is Vim's next line: in an editor with Vim on, the key layer gives
-        // it to Vim, as Ctrl+W and Ctrl+O; Go to Line's Ctrl+G is off with Vim on.
-        let ctrl = gtk::gdk::ModifierType::CONTROL_MASK;
-        for key in [gtk::gdk::Key::n, gtk::gdk::Key::w, gtk::gdk::Key::o] {
-            assert!(editor::keys::is_vim_accelerator_key(key, ctrl), "{key:?}");
-        }
-        assert!(!editor::keys::is_vim_accelerator_key(
-            gtk::gdk::Key::s,
-            ctrl
-        ));
-    }
-
-    #[test]
-    fn every_action_with_a_default_accelerator_is_described() {
-        for (action, _) in all_defaults() {
-            assert!(action_info(action).is_some(), "{action} has no label");
-        }
-        let mut names: Vec<&str> = ACTIONS.iter().map(|a| a.name).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), ACTIONS.len(), "an action is described twice");
-        for a in ACTIONS {
-            assert!(is_valid_action_name(a.name), "{}", a.name);
-            assert!(!a.label.is_empty() && !a.label.ends_with('.'), "{}", a.name);
-        }
-        assert_eq!(
-            action_info("win.pdf-search").and_then(|a| a.unavailable),
-            Some("Click into the PDF preview first".to_owned())
-        );
-    }
-
-    #[test]
-    fn run_time_descriptions() {
-        assert_eq!(action_info("win.quick-proofread"), None);
-        describe_action(
-            "win.quick-proofread",
-            "Proofread",
-            ShortcutGroup::Agent,
-            None,
-        );
-        let info = action_info("win.quick-proofread").unwrap();
-        assert_eq!(info.label, "Proofread");
-        assert_eq!(info.group, ShortcutGroup::Agent);
-        let all = action_descriptions();
-        assert_eq!(all.len(), ACTIONS.len() + 1);
-        assert_eq!(all.last().unwrap().name, "win.quick-proofread");
-        // An override keeps the action's place.
-        describe_action("win.build", "Compile", ShortcutGroup::BuildPdf, None);
-        let all = action_descriptions();
-        let build = all.iter().position(|a| a.name == "win.build").unwrap();
-        assert_eq!(all[build].label, "Compile");
-        assert_eq!(ShortcutGroup::ALL.len(), 7);
-        assert_eq!(ShortcutGroup::BuildPdf.title(), "Build and PDF");
     }
 }

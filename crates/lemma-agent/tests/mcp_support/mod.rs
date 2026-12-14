@@ -249,10 +249,6 @@ impl RawClient {
         self.send(line);
         self.recv()
     }
-
-    pub fn shutdown_write(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Write);
-    }
 }
 
 /// Sends `payload` on a fresh connection and returns everything the server sends until it closes

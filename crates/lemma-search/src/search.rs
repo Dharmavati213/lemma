@@ -1,56 +1,35 @@
-//! Searching a project on a thread of its own, streaming the results ([`Searcher`]).
+//! Background project search with batched streaming, cancellation, and parallel matching.
+use crate::query::{LineHits, Matcher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::{collections::*, io::Read as _, ops::*, path::*, sync::*, thread::JoinHandle, time::*};
 
-use crate::query::Matcher;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::{ControlFlow, Range};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// Extensions of the files found by walking the project directory (the project graph's files
-/// and the live documents are searched whatever their extension).
 const EXTENSIONS: &[&str] = &["tex", "bib", "sty", "cls", "md"];
-
-/// Batches the channel holds before the search thread waits for the receiver.
 const CHANNEL_CAPACITY: usize = 4;
+const PARALLEL_THRESHOLD: usize = 8;
+const SNIFF_BYTES: u64 = 8192;
 
-/// What a search looks through, in this order: `files`, then the files under `root` with one
-/// of the searched extensions (`.tex`, `.bib`, `.sty`, `.cls`, `.md`), then the remaining `live`
-/// documents. Each file is searched once.
-#[derive(Clone, Debug, Default)]
-pub struct Scope {
-    /// The directory to walk (breadth first, each directory in name order), skipping hidden
-    /// files and directories (`.git`, `.build`), symbolic links and `skip_dirs`. `None`: no walk.
-    pub root: Option<PathBuf>,
-    /// Files searched first, in this order: the project graph in include order.
-    pub files: Vec<PathBuf>,
-    /// The text of open documents: searched instead of their file on disk.
-    pub live: Vec<(PathBuf, Arc<str>)>,
-    /// Directories the walk leaves out (absolute), such as the build output directory.
-    pub skip_dirs: Vec<PathBuf>,
-}
-
-/// Bounds of one search.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Limits {
-    /// The search stops at the line where the count of matches reaches this
-    /// ([`Summary::capped`], [`FileMatches::complete`]).
-    pub max_matches: usize,
-    /// Larger files on disk are skipped ([`Summary::skipped_large`]).
-    pub max_file_bytes: u64,
-    /// The walk stops after considering this many directory entries or directories
-    /// ([`Summary::walk_truncated`]).
-    pub max_walk_entries: usize,
-    pub max_walk_dirs: usize,
-    /// A batch is sent once it holds this many lines with matches…
-    pub batch_lines: usize,
-    /// …or this long after the previous one (the first file with matches goes at once).
-    pub batch_interval: Duration,
-    /// Longer lines are shortened to about this many bytes around their first match
-    /// ([`LineMatch::text`]).
-    pub line_bytes: usize,
+crate::defs! {
+    #[derive(Clone, Debug, Default)]
+    pub struct Scope { pub root: Option<PathBuf>, pub files: Vec<PathBuf>, pub live: Vec<(PathBuf, Arc<str>)>, pub skip_dirs: Vec<PathBuf> }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Limits { pub max_matches: usize, pub max_file_bytes: u64, pub max_walk_entries: usize, pub max_walk_dirs: usize, pub batch_lines: usize, pub batch_interval: Duration, pub line_bytes: usize }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FileMatches { pub path: PathBuf, pub live: bool, pub lines: Vec<LineMatch>, pub matches: usize, pub complete: bool }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct LineMatch { pub line: u32, pub offset: usize, pub text: String, pub text_start: usize, pub cut_end: bool, pub ranges: Vec<Range<usize>>, pub matches: usize, pub first: Range<usize> }
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Summary { pub files_searched: usize, pub files_with_matches: usize, pub lines: usize, pub matches: usize, pub skipped_binary: usize, pub skipped_large: usize, pub unreadable: usize, pub capped: bool, pub walk_truncated: bool, pub elapsed: Duration }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Event { Files(Vec<FileMatches>), Done(Summary) }
+    #[derive(Debug)]
+    struct Core { r#gen: AtomicU64, state: Mutex<WState>, wake: Condvar }
+    #[derive(Debug)]
+    struct Shared { core: Arc<Core>, thread: Mutex<Option<JoinHandle<()>>> }
+    #[derive(Clone, Debug)]
+    pub struct Searcher { shared: Arc<Shared> }
+    #[derive(Debug)]
+    pub struct Search { id: u64, events: async_channel::Receiver<Event>, shared: Arc<Shared> }
+    enum Out { Hit(FileMatches), Empty, Large, Bin, Unread, Cancel }
 }
 
 impl Default for Limits {
@@ -67,172 +46,32 @@ impl Default for Limits {
     }
 }
 
-/// The matches in one file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileMatches {
-    pub path: PathBuf,
-    /// The text searched was a live document's ([`Scope::live`]), not the file on disk.
-    pub live: bool,
-    /// The lines with matches, in order.
-    pub lines: Vec<LineMatch>,
-    /// The matches in `lines`.
-    pub matches: usize,
-    /// False when [`Limits::max_matches`] was reached in this file: its later lines were not
-    /// searched.
-    pub complete: bool,
-}
+type Job = (u64, Matcher, Scope, Limits, async_channel::Sender<Event>);
+type WState = (Option<Job>, Option<async_channel::Sender<Event>>, bool);
 
-/// One line with matches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LineMatch {
-    /// 0-based line number.
-    pub line: u32,
-    /// Byte offset of the line's start in the text searched.
-    pub offset: usize,
-    /// The line, without its line terminator (`\r\n` or `\n`); a line longer than
-    /// [`Limits::line_bytes`] is cut to about that around its first match.
-    pub text: String,
-    /// Byte offset of `text` in the line (0 unless the line was cut before it).
-    pub text_start: usize,
-    /// `text` stops before the end of the line.
-    pub cut_end: bool,
-    /// The matches within `text`, as byte ranges of `text`.
-    pub ranges: Vec<Range<usize>>,
-    /// The matches in the whole line (`ranges` may leave out some of a cut line).
-    pub matches: usize,
-    /// The first match, as a byte range of the line (always within `text`).
-    pub first: Range<usize>,
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-/// What a finished search saw.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Summary {
-    pub files_searched: usize,
-    pub files_with_matches: usize,
-    pub lines: usize,
-    pub matches: usize,
-    /// Files on disk skipped because they hold a NUL byte.
-    pub skipped_binary: usize,
-    /// Files on disk skipped because they are larger than [`Limits::max_file_bytes`].
-    pub skipped_large: usize,
-    /// Files that could not be read.
-    pub unreadable: usize,
-    /// [`Limits::max_matches`] was reached: later lines and files were not searched.
-    pub capped: bool,
-    /// The walk stopped at [`Limits::max_walk_entries`] or [`Limits::max_walk_dirs`].
-    pub walk_truncated: bool,
-    pub elapsed: Duration,
-}
-
-/// What a search sends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// Files with matches, in search order.
-    Files(Vec<FileMatches>),
-    /// The search finished (the last event).
-    Done(Summary),
-}
-
-/// Shared synchronization state between [`Searcher`]/[`Search`] handles and the worker thread.
-struct Core {
-    generation: AtomicU64,
-    state: Mutex<WorkerState>,
-    wake: Condvar,
-}
-
-impl std::fmt::Debug for Core {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Core")
-            .field("generation", &self.generation.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
+fn cancel_locked(st: &mut WState, repl: Option<Job>) {
+    if let Some(old) = std::mem::replace(&mut st.0, repl) {
+        old.4.close();
+    }
+    if let Some(tx) = st.1.take() {
+        tx.close();
     }
 }
-
-#[derive(Default)]
-struct WorkerState {
-    /// Latest queued job waiting for the worker thread (latest wins).
-    pending: Option<Job>,
-    /// Sender of the job currently executing on the worker thread so cancellation can close it
-    /// immediately to wake a blocked `send_blocking`.
-    running_tx: Option<async_channel::Sender<Event>>,
-    shutdown: bool,
-}
-
-/// Owns the persistent `"lemma-search"` worker thread for one [`Searcher`] (shared across clones
-/// and live [`Search`] handles so temporary `Searcher::new().start(...).wait()` keeps the worker
-/// alive until the search finishes, then joins it on `Drop`).
-#[derive(Debug)]
-struct Shared {
-    core: Arc<Core>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Shared {
-    fn new() -> Self {
-        Self {
-            core: Arc::new(Core {
-                generation: AtomicU64::new(0),
-                state: Mutex::new(WorkerState::default()),
-                wake: Condvar::new(),
-            }),
-            thread: Mutex::new(None),
-        }
-    }
-
-    /// Lazily spawns the single persistent `"lemma-search"` worker thread.
-    fn ensure_thread(&self) -> bool {
-        let mut slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_some() {
-            return true;
-        }
-        let core = Arc::clone(&self.core);
-        match std::thread::Builder::new()
-            .name("lemma-search".into())
-            .spawn(move || worker_loop(core))
-        {
-            Ok(handle) => {
-                *slot = Some(handle);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-}
-
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.core.generation.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut st = self
-                .core
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            st.shutdown = true;
-            if let Some(pending) = st.pending.take() {
-                pending.tx.close();
-            }
-            if let Some(tx) = st.running_tx.take() {
-                tx.close();
-            }
-        }
+        self.core.r#gen.fetch_add(1, Ordering::SeqCst);
+        let mut st = lock(&self.core.state);
+        st.2 = true;
+        cancel_locked(&mut st, None);
+        drop(st);
         self.core.wake.notify_one();
-        if let Some(handle) = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = handle.join();
+        if let Some(h) = lock(&self.thread).take() {
+            let _ = h.join();
         }
     }
-}
-
-/// Starts searches; the latest one wins. Cloning shares the same persistent worker thread and
-/// "latest" generation (one `Searcher` per search box).
-#[derive(Clone, Debug)]
-pub struct Searcher {
-    shared: Arc<Shared>,
 }
 
 impl Default for Searcher {
@@ -240,434 +79,436 @@ impl Default for Searcher {
         Self::new()
     }
 }
-
 impl Searcher {
     pub fn new() -> Self {
+        let core = Arc::new(Core {
+            r#gen: AtomicU64::new(0),
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        });
         Self {
-            shared: Arc::new(Shared::new()),
+            shared: Arc::new(Shared {
+                core,
+                thread: Mutex::new(None),
+            }),
         }
     }
-
-    /// Starts searching `scope` with `matcher` on this searcher's persistent worker thread,
-    /// cancelling the search this searcher started before. The results stream through
-    /// [`Search::events`].
     pub fn start(&self, matcher: Matcher, scope: Scope, limits: Limits) -> Search {
-        let id = self.shared.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = async_channel::bounded(CHANNEL_CAPACITY);
-        if self.shared.ensure_thread() {
-            let job = Job {
-                id,
-                core: Arc::clone(&self.shared.core),
-                matcher,
-                scope,
-                limits,
-                tx,
-            };
-            let mut st = self
-                .shared
-                .core
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(old) = st.pending.replace(job) {
-                old.tx.close();
-            }
-            if let Some(running_tx) = st.running_tx.take() {
-                running_tx.close();
-            }
-            drop(st);
+        let id = self.shared.core.r#gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, events) = async_channel::bounded(CHANNEL_CAPACITY);
+        let mut slot = lock(&self.shared.thread);
+        let ok = slot.is_some() || {
+            let c = Arc::clone(&self.shared.core);
+            std::thread::Builder::new()
+                .name("lemma-search".into())
+                .spawn(move || worker_loop(c))
+                .map(|h| *slot = Some(h))
+                .is_ok()
+        };
+        drop(slot);
+        if ok {
+            cancel_locked(
+                &mut lock(&self.shared.core.state),
+                Some((id, matcher, scope, limits, tx)),
+            );
             self.shared.core.wake.notify_one();
         }
-        // If the worker thread could not start, `tx` is dropped here and `rx` closes without `Done`.
         Search {
             id,
-            events: rx,
+            events,
             shared: Arc::clone(&self.shared),
         }
     }
-
-    /// Cancels the running search, if any.
     pub fn cancel(&self) {
-        self.shared.core.generation.fetch_add(1, Ordering::SeqCst);
-        let mut st = self
-            .shared
-            .core
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(old) = st.pending.take() {
-            old.tx.close();
-        }
-        if let Some(running_tx) = st.running_tx.take() {
-            running_tx.close();
-        }
+        self.shared.core.r#gen.fetch_add(1, Ordering::SeqCst);
+        cancel_locked(&mut lock(&self.shared.core.state), None);
     }
-}
-
-/// A running search (see [`Searcher::start`]).
-#[derive(Debug)]
-pub struct Search {
-    id: u64,
-    /// Declared before `shared` so dropping a `Search` closes its channel before `Shared::drop`
-    /// joins the worker thread.
-    events: async_channel::Receiver<Event>,
-    shared: Arc<Shared>,
 }
 
 impl Search {
-    /// The results: [`Event::Files`] batches, then [`Event::Done`], then the channel closes. A
-    /// cancelled search (or one whose thread could not start) closes it without `Done`.
-    /// Dropping the receiver stops the search too.
     pub fn events(&self) -> &async_channel::Receiver<Event> {
         &self.events
     }
-
-    /// True while no later search of the same [`Searcher`] started and it was not cancelled.
     pub fn is_current(&self) -> bool {
-        self.shared.core.generation.load(Ordering::SeqCst) == self.id
+        self.shared.core.r#gen.load(Ordering::SeqCst) == self.id
     }
-
-    /// Cancels this search (if it is still the current one).
     pub fn cancel(&self) {
-        if self
-            .shared
-            .core
-            .generation
-            .compare_exchange(self.id, self.id + 1, Ordering::SeqCst, Ordering::SeqCst)
+        let g = &self.shared.core.r#gen;
+        if g.compare_exchange(self.id, self.id + 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             self.events.close();
         }
     }
-
-    /// Waits for the whole result (blocking): the files in order, and the summary unless the
-    /// search was cancelled.
     pub fn wait(self) -> (Vec<FileMatches>, Option<Summary>) {
-        let mut files = Vec::new();
-        let mut summary = None;
-        while let Ok(event) = self.events.recv_blocking() {
-            match event {
-                Event::Files(batch) => files.extend(batch),
-                Event::Done(s) => summary = Some(s),
+        let (mut files, mut sum) = (Vec::new(), None);
+        while let Ok(ev) = self.events.recv_blocking() {
+            match ev {
+                Event::Files(b) => files.extend(b),
+                Event::Done(s) => sum = Some(s),
             }
         }
-        (files, summary)
+        (files, sum)
     }
 }
 
 fn worker_loop(core: Arc<Core>) {
     loop {
         let job = {
-            let mut st = core.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.running_tx = None;
+            let mut st = lock(&core.state);
+            st.1 = None;
             loop {
-                if let Some(job) = st.pending.take() {
-                    st.running_tx = Some(job.tx.clone());
-                    break job;
+                if let Some(j) = st.0.take() {
+                    st.1 = Some(j.4.clone());
+                    break j;
                 }
-                if st.shutdown {
+                if st.2 {
                     return;
                 }
                 st = core.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let tx = job.tx.clone();
-        job.run();
+        let tx = job.4.clone();
+        run_job(&core, job);
         tx.close();
     }
 }
 
-struct Job {
-    id: u64,
-    core: Arc<Core>,
-    matcher: Matcher,
-    scope: Scope,
-    limits: Limits,
-    tx: async_channel::Sender<Event>,
-}
-
-/// The search thread's state while it runs.
-struct Run<'a> {
-    job: &'a Job,
-    live: HashMap<&'a Path, &'a Arc<str>>,
-    seen: HashSet<PathBuf>,
-    batch: Vec<FileMatches>,
-    batch_lines: usize,
-    last_sent: Option<Instant>,
-    summary: Summary,
-}
-
-impl Job {
-    fn cancelled(&self) -> bool {
-        self.core.generation.load(Ordering::Relaxed) != self.id
+fn collect_paths(
+    scope: &Scope,
+    lim: &Limits,
+    stop: impl Fn() -> bool,
+) -> Option<(Vec<PathBuf>, bool)> {
+    let (mut seen, mut paths, mut trunc) = (HashSet::new(), Vec::new(), false);
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    };
+    for p in &scope.files {
+        (!stop()).then_some(())?;
+        push(p.clone());
     }
-
-    /// Sends `event`, blocking while the channel is full (the receiver is behind). Wakes
-    /// immediately and returns `false` when the receiver drops/closes or the search is cancelled.
-    fn send(&self, event: Event) -> bool {
-        if self.cancelled() {
-            return false;
-        }
-        self.tx.send_blocking(event).is_ok()
-    }
-
-    fn run(self) {
-        let started = Instant::now();
-        let mut run = Run {
-            job: &self,
-            live: self
-                .scope
-                .live
-                .iter()
-                .map(|(p, t)| (p.as_path(), t))
-                .collect(),
-            seen: HashSet::new(),
-            batch: Vec::new(),
-            batch_lines: 0,
-            last_sent: None,
-            summary: Summary::default(),
-        };
-        let finished = run.all().is_continue() || run.summary.capped;
-        if !finished || self.cancelled() {
-            return;
-        }
-        if !run.batch.is_empty() {
-            let batch = std::mem::take(&mut run.batch);
-            if !self.send(Event::Files(batch)) {
-                return;
-            }
-        }
-        let mut summary = run.summary;
-        summary.elapsed = started.elapsed();
-        self.send(Event::Done(summary));
-    }
-}
-
-impl Run<'_> {
-    /// Visits every file in scope order; `Break` when cancelled, capped or disconnected.
-    fn all(&mut self) -> ControlFlow<()> {
-        let job = self.job;
-        for path in &job.scope.files {
-            self.visit(path)?;
-        }
-        if let Some(root) = &job.scope.root {
-            self.walk(root)?;
-        }
-        for (path, _) in &job.scope.live {
-            self.visit(path)?;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn walk(&mut self, root: &Path) -> ControlFlow<()> {
-        let limits = &self.job.limits;
-        let skip = &self.job.scope.skip_dirs;
-        let mut queue = VecDeque::from([root.to_path_buf()]);
-        let (mut dirs, mut entries_seen) = (0usize, 0usize);
-        while let Some(dir) = queue.pop_front() {
-            if dirs >= limits.max_walk_dirs {
-                self.summary.walk_truncated = true;
+    if let Some(root) = &scope.root {
+        let (mut q, mut dirs, mut ents) = (VecDeque::from([root.clone()]), 0, 0);
+        'walk: while let Some(dir) = q.pop_front() {
+            (!stop()).then_some(())?;
+            if dirs >= lim.max_walk_dirs {
+                trunc = true;
                 break;
             }
             dirs += 1;
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            let mut entries: Vec<_> = entries.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                entries_seen += 1;
-                if entries_seen > limits.max_walk_entries {
-                    self.summary.walk_truncated = true;
-                    return ControlFlow::Continue(());
+            let mut es: Vec<_> = rd.flatten().collect();
+            es.sort_by_key(|e| e.file_name());
+            for e in es {
+                ents += 1;
+                if ents > lim.max_walk_entries {
+                    trunc = true;
+                    break 'walk;
                 }
-                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                if e.file_name().as_encoded_bytes().starts_with(b".") {
                     continue;
                 }
-                // `file_type` does not follow symbolic links, which could leave the project.
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let path = entry.path();
-                if kind.is_dir() {
-                    if !skip.contains(&path) {
-                        queue.push_back(path);
-                    }
-                } else if kind.is_file() && has_search_extension(&path) {
-                    self.visit(&path)?;
+                let Ok(k) = e.file_type() else { continue };
+                let p = e.path();
+                if k.is_dir() && !scope.skip_dirs.contains(&p) {
+                    q.push_back(p);
+                } else if k.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(x)))
+                {
+                    push(p);
                 }
             }
+        }
+    }
+    for (p, _) in &scope.live {
+        (!stop()).then_some(())?;
+        push(p.clone());
+    }
+    Some((paths, trunc))
+}
+
+fn run_job(core: &Core, (id, m, scope, lim, tx): Job) {
+    let started = Instant::now();
+    let stop = || core.r#gen.load(Ordering::Relaxed) != id;
+    let send = |ev: Event| !stop() && tx.send_blocking(ev).is_ok();
+    let Some((paths, walk_truncated)) = collect_paths(&scope, &lim, stop) else {
+        return;
+    };
+    let live: HashMap<&Path, &Arc<str>> =
+        scope.live.iter().map(|(p, t)| (p.as_path(), t)).collect();
+    let (mut batch, mut blines, mut last_sent) = (Vec::new(), 0usize, None::<Instant>);
+    let mut sum = Summary {
+        walk_truncated,
+        ..Summary::default()
+    };
+
+    let mut accept = |out: Out| -> ControlFlow<()> {
+        if stop() {
+            return ControlFlow::Break(());
+        }
+        let mut fm = match out {
+            Out::Hit(fm) => {
+                sum.files_searched += 1;
+                fm
+            }
+            Out::Empty => {
+                sum.files_searched += 1;
+                return ControlFlow::Continue(());
+            }
+            Out::Large => {
+                sum.skipped_large += 1;
+                return ControlFlow::Continue(());
+            }
+            Out::Bin => {
+                sum.skipped_binary += 1;
+                return ControlFlow::Continue(());
+            }
+            Out::Unread => {
+                sum.unreadable += 1;
+                return ControlFlow::Continue(());
+            }
+            Out::Cancel => return ControlFlow::Break(()),
+        };
+        let room = lim.max_matches.saturating_sub(sum.matches);
+        if fm.matches >= room {
+            let (mut acc, mut take) = (0, 0);
+            for l in &fm.lines {
+                (acc, take) = (acc + l.matches, take + 1);
+                if acc >= room {
+                    break;
+                }
+            }
+            fm.lines.truncate(take);
+            (fm.matches, fm.complete) = (acc, false);
+        }
+        sum.files_with_matches += 1;
+        sum.lines += fm.lines.len();
+        sum.matches += fm.matches;
+        blines += fm.lines.len();
+        batch.push(fm);
+        if last_sent.is_none_or(|t| blines >= lim.batch_lines || t.elapsed() >= lim.batch_interval)
+        {
+            (blines, last_sent) = (0, Some(Instant::now()));
+            if !send(Event::Files(std::mem::take(&mut batch))) {
+                return ControlFlow::Break(());
+            }
+        }
+        if sum.matches >= lim.max_matches {
+            sum.capped = true;
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
-    }
+    };
 
-    fn visit(&mut self, path: &Path) -> ControlFlow<()> {
-        let job = self.job;
-        if job.cancelled() {
+    let ctx = (&m, &lim);
+    let done = if paths.len() < PARALLEL_THRESHOLD {
+        let (mut buf, mut lat) = (Vec::new(), String::new());
+        paths
+            .iter()
+            .try_for_each(|p| {
+                accept(search_one(
+                    p,
+                    live.get(p.as_path()).copied(),
+                    ctx,
+                    &mut buf,
+                    &mut lat,
+                    stop,
+                ))
+            })
+            .is_continue()
+    } else {
+        let nw = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 4);
+        let (ni, st) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (rtx, rrx) = async_channel::bounded::<(usize, Out)>(nw * 4);
+        std::thread::scope(|s| {
+            for _ in 0..nw {
+                let (rtx, ps, lv, ni, st) = (rtx.clone(), &paths, &live, &ni, &st);
+                s.spawn(move || {
+                    let (mut buf, mut lat) = (Vec::new(), String::new());
+                    let halted = || st.load(Ordering::Relaxed) || stop();
+                    while !halted() {
+                        let i = ni.fetch_add(1, Ordering::Relaxed);
+                        if i >= ps.len() {
+                            break;
+                        }
+                        let o = search_one(
+                            &ps[i],
+                            lv.get(ps[i].as_path()).copied(),
+                            ctx,
+                            &mut buf,
+                            &mut lat,
+                            halted,
+                        );
+                        if rtx.send_blocking((i, o)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(rtx);
+            let (mut nxt, mut rdy) = (0usize, BTreeMap::new());
+            while nxt < paths.len() {
+                let Ok((idx, out)) = rrx.recv_blocking() else {
+                    break;
+                };
+                rdy.insert(idx, out);
+                while let Some(out) = rdy.remove(&nxt) {
+                    nxt += 1;
+                    if accept(out).is_break() {
+                        st.store(true, Ordering::Relaxed);
+                        rrx.close();
+                        return false;
+                    }
+                }
+            }
+            nxt == paths.len()
+        })
+    };
+    if (!done && !sum.capped) || stop() || (!batch.is_empty() && !send(Event::Files(batch))) {
+        return;
+    }
+    sum.elapsed = started.elapsed();
+    send(Event::Done(sum));
+}
+
+fn search_one(
+    p: &Path,
+    lv: Option<&Arc<str>>,
+    (m, lim): (&Matcher, &Limits),
+    buf: &mut Vec<u8>,
+    lat: &mut String,
+    stop: impl Fn() -> bool,
+) -> Out {
+    if stop() {
+        return Out::Cancel;
+    }
+    let (text, live): (&str, bool) = match lv {
+        Some(t) => (t, true),
+        None => {
+            if let Err(skip) = read_into(p, lim.max_file_bytes, buf) {
+                return skip;
+            }
+            match std::str::from_utf8(buf) {
+                Ok(s) => (s, false),
+                Err(_) => {
+                    if m.ascii_literal_finder()
+                        .is_some_and(|f| f.find(buf).is_none())
+                    {
+                        return Out::Empty;
+                    }
+                    lat.clear();
+                    lat.extend(buf.iter().map(|&b| match b {
+                        0xA4 => '€',
+                        0xA6 => 'Š',
+                        0xA8 => 'š',
+                        0xB4 => 'Ž',
+                        0xB8 => 'ž',
+                        0xBC => 'Œ',
+                        0xBD => 'œ',
+                        0xBE => 'Ÿ',
+                        _ => char::from(b),
+                    }));
+                    (lat.as_str(), false)
+                }
+            }
+        }
+    };
+    let (mut lines, mut matches, mut chk) = (Vec::new(), 0, 0u32);
+    let flow = m.for_each_line(text, |h| {
+        chk += 1;
+        if chk.is_multiple_of(512) && stop() {
             return ControlFlow::Break(());
         }
-        if !self.seen.insert(path.to_path_buf()) {
-            return ControlFlow::Continue(());
-        }
-        let (text, live) = match self.live.get(path) {
-            Some(text) => (std::borrow::Cow::Borrowed(&***text), true),
-            None => match read(path, job.limits.max_file_bytes) {
-                Ok(text) => (std::borrow::Cow::Owned(text), false),
-                Err(Skip::Large) => {
-                    self.summary.skipped_large += 1;
-                    return ControlFlow::Continue(());
-                }
-                Err(Skip::Binary) => {
-                    self.summary.skipped_binary += 1;
-                    return ControlFlow::Continue(());
-                }
-                Err(Skip::Unreadable) => {
-                    self.summary.unreadable += 1;
-                    return ControlFlow::Continue(());
-                }
-            },
-        };
-        self.summary.files_searched += 1;
-        let mut lines = Vec::new();
-        let mut matches = 0;
-        let mut checked = 0u32;
-        let room = job.limits.max_matches.saturating_sub(self.summary.matches);
-        let flow = job.matcher.for_each_line(&text, |hits| {
-            checked += 1;
-            if checked.is_multiple_of(512) && job.cancelled() {
-                return ControlFlow::Break(());
-            }
-            matches += hits.ranges.len();
-            lines.push(line_match(&text, &hits, job.limits.line_bytes));
-            if matches >= room {
-                // The cap: this file's lines so far are the last results.
-                return ControlFlow::Break(());
-            }
+        matches += h.ranges.len();
+        lines.push(line_match(text, &h, lim.line_bytes));
+        if matches >= lim.max_matches {
+            ControlFlow::Break(())
+        } else {
             ControlFlow::Continue(())
-        });
-        let complete = matches < room;
-        if flow.is_break() && complete {
-            return ControlFlow::Break(());
         }
-        if lines.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        self.summary.files_with_matches += 1;
-        self.summary.lines += lines.len();
-        self.summary.matches += matches;
-        self.batch_lines += lines.len();
-        self.batch.push(FileMatches {
-            path: path.to_path_buf(),
+    });
+    let complete = matches < lim.max_matches;
+    if flow.is_break() && complete {
+        Out::Cancel
+    } else if lines.is_empty() {
+        Out::Empty
+    } else {
+        Out::Hit(FileMatches {
+            path: p.to_path_buf(),
             live,
             lines,
             matches,
             complete,
-        });
-        let due = match self.last_sent {
-            None => true,
-            Some(at) => {
-                self.batch_lines >= job.limits.batch_lines
-                    || at.elapsed() >= job.limits.batch_interval
-            }
-        };
-        if due {
-            let batch = std::mem::take(&mut self.batch);
-            self.batch_lines = 0;
-            self.last_sent = Some(Instant::now());
-            if !job.send(Event::Files(batch)) {
-                return ControlFlow::Break(());
-            }
-        }
-        if self.summary.matches >= job.limits.max_matches {
-            self.summary.capped = true;
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
+        })
     }
 }
 
-/// True when `path` has one of the [`EXTENSIONS`] (any case).
-fn has_search_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
-}
-
-/// Why a file is not searched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Skip {
-    Large,
-    Binary,
-    Unreadable,
-}
-
-/// A file's text: UTF-8 when valid, else ISO-8859-15 (what Lemma's editor reads it as).
-fn read(path: &Path, max_bytes: u64) -> Result<String, Skip> {
-    let size = std::fs::metadata(path).map_err(|_| Skip::Unreadable)?.len();
+fn read_into(path: &Path, max_bytes: u64, buf: &mut Vec<u8>) -> Result<(), Out> {
+    let mut f = std::fs::File::open(path).map_err(|_| Out::Unread)?;
+    let size = f.metadata().map_err(|_| Out::Unread)?.len();
     if size > max_bytes {
-        return Err(Skip::Large);
+        return Err(Out::Large);
     }
-    let bytes = std::fs::read(path).map_err(|_| Skip::Unreadable)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(Skip::Large);
+    buf.clear();
+    let read_chk = |f: &mut std::fs::File, buf: &mut Vec<u8>, lim: u64| -> Result<usize, Out> {
+        let prev = buf.len();
+        let n = f
+            .by_ref()
+            .take(lim)
+            .read_to_end(buf)
+            .map_err(|_| Out::Unread)?;
+        if buf.len() as u64 > max_bytes {
+            return Err(Out::Large);
+        }
+        if memchr::memchr(0, &buf[prev..]).is_some() {
+            return Err(Out::Bin);
+        }
+        Ok(n)
+    };
+    let head = read_chk(&mut f, buf, SNIFF_BYTES.min(max_bytes + 1))?;
+    if head as u64 == SNIFF_BYTES {
+        buf.reserve((size as usize).min(max_bytes as usize).saturating_sub(head));
+        read_chk(
+            &mut f,
+            buf,
+            max_bytes.saturating_sub(head as u64).saturating_add(1),
+        )?;
     }
-    if memchr::memchr(0, &bytes).is_some() {
-        return Err(Skip::Binary);
-    }
-    Ok(decode(bytes))
+    Ok(())
 }
 
-/// `bytes` as text: UTF-8 when valid, else ISO-8859-15.
-fn decode(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(e) => e.into_bytes().iter().map(|&b| latin9(b)).collect(),
-    }
-}
-
-/// The ISO-8859-15 character of byte `b` (Latin-1 except for eight positions).
-fn latin9(b: u8) -> char {
-    match b {
-        0xA4 => '€',
-        0xA6 => 'Š',
-        0xA8 => 'š',
-        0xB4 => 'Ž',
-        0xB8 => 'ž',
-        0xBC => 'Œ',
-        0xBD => 'œ',
-        0xBE => 'Ÿ',
-        _ => char::from(b),
-    }
-}
-
-/// The [`LineMatch`] of `hits` in `text`.
-fn line_match(text: &str, hits: &crate::query::LineHits, line_bytes: usize) -> LineMatch {
-    let full = &text[hits.span.clone()];
-    let line = full.strip_suffix('\r').unwrap_or(full);
-    let first = hits.ranges[0].start.min(line.len())..hits.ranges[0].end.min(line.len());
-    let (start, end) = if line.len() <= line_bytes {
+fn line_match(text: &str, h: &LineHits, lb: usize) -> LineMatch {
+    let raw = &text[h.span.clone()];
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let first = h.ranges[0].start.min(line.len())..h.ranges[0].end.min(line.len());
+    let (s, e) = if line.len() <= lb {
         (0, line.len())
     } else {
-        // Some context before the first match, then as much as fits.
-        let start = line.floor_char_boundary(first.start.saturating_sub(line_bytes / 8));
-        let end = line.ceil_char_boundary((start + line_bytes).max(first.end));
-        (start, end)
+        let s = line.floor_char_boundary(first.start.saturating_sub(lb / 8));
+        (s, line.ceil_char_boundary((s + lb).max(first.end)))
     };
-    let ranges = hits
+    let ranges = h
         .ranges
         .iter()
-        // Clipped to the text shown (a match of the `\r` of a CRLF line becomes empty).
-        .filter(|r| r.start <= end && r.end >= start)
-        .map(|r| r.start.clamp(start, end) - start..r.end.clamp(start, end) - start)
+        .filter(|r| r.start <= e && r.end >= s)
+        .map(|r| r.start.clamp(s, e) - s..r.end.clamp(s, e) - s)
         .collect();
     LineMatch {
-        line: hits.line,
-        offset: hits.span.start,
-        text: line[start..end].to_owned(),
-        text_start: start,
-        cut_end: end < line.len(),
+        line: h.line,
+        offset: h.span.start,
+        text: line[s..e].into(),
+        text_start: s,
+        cut_end: e < line.len(),
         ranges,
-        matches: hits.ranges.len(),
+        matches: h.ranges.len(),
         first,
     }
 }
@@ -676,15 +517,12 @@ fn line_match(text: &str, hits: &crate::query::LineHits, line_bytes: usize) -> L
 mod tests {
     use super::*;
     use crate::Query;
-
     #[test]
     fn persistent_worker_reuses_one_thread_and_wakes_on_cancel_while_full() {
-        let searcher = Searcher::new();
-        // Lazy spawn: no worker thread exists before the first search.
-        assert!(searcher.shared.thread.lock().unwrap().is_none());
-
-        let matcher = Query::plain("needle").matcher().unwrap();
-        let make_scope = |n: usize| Scope {
+        let s = Searcher::new();
+        assert!(s.shared.thread.lock().unwrap().is_none());
+        let m = Query::plain("needle").matcher().unwrap();
+        let sc = |n: usize| Scope {
             live: (0..n)
                 .map(|i| {
                     (
@@ -695,54 +533,29 @@ mod tests {
                 .collect(),
             ..Scope::default()
         };
-        let limits = Limits {
+        let lim = Limits {
             batch_lines: 1,
             ..Limits::default()
         };
-
-        // First search spawns the worker thread.
-        let (files, summary) = searcher
-            .start(matcher.clone(), make_scope(2), limits.clone())
-            .wait();
-        assert_eq!(files.len(), 2);
-        assert!(summary.is_some());
-        let thread_id = searcher
-            .shared
-            .thread
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("worker spawned")
-            .thread()
-            .id();
-
-        // Start a search that produces far more batches than CHANNEL_CAPACITY and leave it unread
-        // so the worker blocks on `tx.send_blocking(event)`.
-        let blocked = searcher.start(matcher.clone(), make_scope(32), limits.clone());
-        // Wait until the bounded channel is full.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while blocked.events().len() < CHANNEL_CAPACITY && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        // Superseding with a new search must close the old channel and wake `send_blocking`
-        // immediately, even while `blocked` is still alive and unread.
-        let (files, summary) = searcher.start(matcher, make_scope(1), limits).wait();
-        assert_eq!(files.len(), 1);
-        assert!(summary.is_some());
-        assert_eq!(
-            searcher
-                .shared
+        let (f, sum) = s.start(m.clone(), sc(2), lim.clone()).wait();
+        assert!(f.len() == 2 && sum.is_some());
+        let tid = || {
+            s.shared
                 .thread
                 .lock()
                 .unwrap()
                 .as_ref()
-                .expect("same worker")
+                .unwrap()
                 .thread()
-                .id(),
-            thread_id
-        );
-        drop(blocked);
-        // Dropping `searcher` signals shutdown and joins the worker thread cleanly.
-        drop(searcher);
+                .id()
+        };
+        let (id0, blk) = (tid(), s.start(m.clone(), sc(32), lim.clone()));
+        let dl = Instant::now() + Duration::from_secs(5);
+        while blk.events().len() < CHANNEL_CAPACITY && Instant::now() < dl {
+            std::thread::yield_now();
+        }
+        let (f, sum) = s.start(m, sc(1), lim).wait();
+        assert!(f.len() == 1 && sum.is_some() && tid() == id0);
+        drop((blk, s));
     }
 }

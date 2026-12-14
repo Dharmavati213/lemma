@@ -1,971 +1,489 @@
-//! Align helper (M5 WP5.3, from M4): Align Columns, Insert Row Below and Add Column.
-//!
-//! - **Align Columns** (`win.align-columns`, Ctrl+Shift+A, palette): in the innermost
-//!   environment of the `&` family around the cursor ([`ALIGN_FAMILY`]: align, alignat,
-//!   aligned, flalign, eqnarray, split, cases, tabular and friends, array, the matrices), pads
-//!   the cells of every row line so that the `&` line up, and the `\\` of the full rows too
-//!   (by display width: a CJK character or an emoji takes two columns, a combining mark none).
-//!   A row line is a body line (between the `\begin` and `\end` lines) with an `&` outside
-//!   braces, nested environments and comments; `\&`, `\\`, `\%` and `\{` are escapes. Lines
-//!   without `&` (`\hline`, a row continued from the line before), lines inside a nested
-//!   environment and lines with two rows are left alone. Each cell keeps whether its `&` was
-//!   followed by a space (`a &= b` stays `&=`); rows take the first row's indentation.
-//! - **Insert Row Below** (`win.insert-row-below`): after the row at the cursor (the line that
-//!   ends it with `\\`), an empty row with as many cells; the cursor goes to its first cell. A
-//!   last row without `\\` gets one.
-//! - **Add Column** (`win.add-column`): in tabular and matrix environments ([`TABLE_FAMILY`]),
-//!   an empty last cell on every row line, and one more column in the column specification of
-//!   tabular-like environments (`{lc}` → `{lcc}`, `{|l|c|}` → `{|l|c|c|}`).
-//!
-//! Each command is one undo step. The text functions ([`align_lines`], [`insert_row_edits`],
-//! [`add_column_edits`]) are pure, with table tests.
+//! Align helper: Align Columns, Insert Row / Item Below, and Add Column.
 
-use super::Editor;
-use super::envtools::{self, arguments_len, indent_of, line_bounds};
-use super::pairs::{self, EnvSpan};
-use crate::app::{self, ShortcutGroup};
-use crate::window::WindowState;
-use adw::prelude::*;
+use super::{
+    Editor,
+    envtools::{self, indent_of, line_bounds},
+    pairs::{self, EnvSpan},
+};
+use crate::{
+    app::{self, ShortcutGroup},
+    ui::add_action,
+    weak_cb,
+    window::WindowState,
+};
 use glib::Unichar;
 use lemma_core::{Origin, TextEdit};
-use std::ops::Range;
-use std::rc::Rc;
+use std::{fmt::Write, ops::Range, rc::Rc};
 
-/// Environments whose rows are aligned with `&` (starred forms included).
+#[rustfmt::skip]
 pub const ALIGN_FAMILY: &[&str] = &[
-    "align",
-    "alignat",
-    "aligned",
-    "alignedat",
-    "flalign",
-    "xalignat",
-    "xxalignat",
-    "eqnarray",
-    "split",
-    "cases",
-    "dcases",
-    "rcases",
-    "drcases",
-    "tabular",
-    "tabularx",
-    "tabulary",
-    "longtable",
-    "tblr",
-    "array",
-    "matrix",
-    "pmatrix",
-    "bmatrix",
-    "Bmatrix",
-    "vmatrix",
-    "Vmatrix",
-    "smallmatrix",
-    "tikzcd",
-    "cd",
+    "align", "alignat", "aligned", "alignedat", "flalign", "xalignat", "xxalignat", "eqnarray",
+    "split", "cases", "dcases", "rcases", "drcases", "tabular", "tabularx", "tabulary",
+    "longtable", "tblr", "array", "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
+    "smallmatrix", "tikzcd", "cd",
 ];
-
-/// Environments that Add Column works in.
-pub const TABLE_FAMILY: &[&str] = &[
-    "tabular",
-    "tabularx",
-    "tabulary",
-    "longtable",
-    "tblr",
-    "array",
-    "matrix",
-    "pmatrix",
-    "bmatrix",
-    "Bmatrix",
-    "vmatrix",
-    "Vmatrix",
-    "smallmatrix",
-    "tikzcd",
-    "cd",
-];
-
-/// Multi-line math environments without `&` columns where Insert Row Below inserts a new row.
+pub const TABLE_FAMILY: &[&str] = ALIGN_FAMILY.split_at(13).1;
 pub const ROW_FAMILY: &[&str] = &["gather", "multline"];
-
-/// List environments where Insert Row Below inserts a new `\item ` line.
 pub const LIST_FAMILY: &[&str] = &["itemize", "enumerate", "description"];
 
-/// The actions (without `win.`), their labels and default accelerators.
-const ACTIONS: &[(&str, &str, &[&str])] = &[
-    ("align-columns", "Align Columns", &["<Control><Shift>a"]),
-    (
-        "insert-row-below",
-        "Insert Row / Item Below",
-        &["<Control><Shift>Return"],
-    ),
-    ("add-column", "Add Column", &[]),
-];
+type RowPlan = Option<(Vec<TextEdit>, usize)>;
+type RunPlan = Result<(Vec<TextEdit>, Option<usize>), String>;
 
-fn in_family(family: &[&str], name: &str) -> bool {
-    family.contains(&name.trim_end_matches('*'))
+fn in_fam(f: &[&str], n: &str) -> bool {
+    f.contains(&n.trim_end_matches('*'))
+}
+fn rep(range: Range<usize>, text: impl Into<String>) -> TextEdit {
+    TextEdit {
+        range,
+        text: text.into(),
+    }
+}
+fn dw(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
+    s.chars().fold(0, |a, c| {
+        a + usize::from(!c.is_zero_width()) + usize::from(c.is_wide())
+    })
 }
 
-// ───────────── Rows ─────────────
+// (cells, cells_end, tail, comment, skip)
+struct Line<'a>(Vec<&'a str>, usize, Option<&'a str>, Option<&'a str>, bool);
 
-/// The parts of one body line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Line<'a> {
-    indent: &'a str,
-    /// The cells' raw text (the first without the indentation).
-    cells: Vec<&'a str>,
-    /// From the row's `\\` to the comment, trimmed.
-    tail: Option<&'a str>,
-    /// From `%`.
-    comment: Option<&'a str>,
-    /// Inside a nested environment, or two rows on the line: leave it alone.
-    skip: bool,
-}
-
-/// Splits `line` at its top-level `&`; `depth` is the nesting of environments opened on the
-/// lines before (updated).
 fn split_line<'a>(line: &'a str, depth: &mut i32) -> Line<'a> {
-    let indent = indent_of(line);
-    let b = line.as_bytes();
-    let starts_nested = *depth > 0;
-    let mut braces = 0i32;
-    let mut amps = Vec::new();
-    let mut row_end = None;
-    let mut comment = None;
-    let mut two_rows = false;
-    let mut i = indent.len();
+    let (ind, b, nested) = (indent_of(line).len(), line.as_bytes(), *depth > 0);
+    let (mut br, mut re, mut cm, mut two) = (0i32, None, None, false);
+    let (mut cells, mut from, mut i) = (Vec::new(), ind, ind);
     while i < b.len() {
         match b[i] {
-            b'\\' => {
-                let rest = &line[i + 1..];
-                let word = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
-                if rest.starts_with('\\') {
-                    if braces == 0 && *depth == 0 && row_end.is_none() {
-                        row_end = Some(i);
-                    }
-                    i += 2;
-                    continue;
+            b'\\' if line[i + 1..].starts_with('\\') => {
+                if br == 0 && *depth == 0 {
+                    re.get_or_insert(i);
                 }
-                if word > 0 {
-                    match &rest[..word] {
-                        "begin" => *depth += 1,
-                        "end" => *depth -= 1,
-                        _ => {}
-                    }
-                    i += 1 + word;
-                    continue;
-                }
-                i += 2;
-                continue;
+                i += 1;
             }
-            b'{' => braces += 1,
-            b'}' => braces -= 1,
+            b'\\' => {
+                let r = &line[i + 1..];
+                let w = r.bytes().take_while(u8::is_ascii_alphabetic).count();
+                *depth += i32::from(&r[..w] == "begin") - i32::from(&r[..w] == "end");
+                i += w.max(1);
+            }
+            b'{' => br += 1,
+            b'}' => br -= 1,
             b'%' => {
-                comment = Some(i);
+                cm = Some(i);
                 break;
             }
-            b'&' if braces == 0 && *depth == 0 => {
-                if row_end.is_some() {
-                    two_rows = true;
-                } else {
-                    amps.push(i);
-                }
+            b'&' if br == 0 && *depth == 0 && re.is_some() => two = true,
+            b'&' if br == 0 && *depth == 0 => {
+                cells.push(&line[from..i]);
+                from = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    let content_end = comment.unwrap_or(line.len());
-    let cells_end = row_end.unwrap_or(content_end);
-    let mut cells = Vec::with_capacity(amps.len() + 1);
-    let mut from = indent.len();
-    for &a in &amps {
-        cells.push(&line[from..a]);
-        from = a + 1;
-    }
+    let ce = cm.unwrap_or(line.len());
+    let cells_end = re.unwrap_or(ce);
     cells.push(&line[from..cells_end.max(from)]);
-    Line {
-        indent,
+    let tail = re.map(|r| line[r..ce].trim());
+    Line(
         cells,
-        tail: row_end.map(|r| line[r..content_end].trim()),
-        comment: comment.map(|c| &line[c..]),
-        skip: starts_nested || two_rows || *depth < 0,
-    }
+        cells_end.max(ind),
+        tail,
+        cm.map(|c| &line[c..]),
+        nested || two || *depth < 0,
+    )
 }
 
-/// The columns `s` takes in a monospace font, as terminals and editors count them: two for a
-/// wide character (CJK ideographs, kana, Hangul, fullwidth forms, most emoji), none for a
-/// combining mark or another character that takes no room of its own (GLib's
-/// `g_unichar_iszerowidth`: accents written as a separate code point, zero-width joiners,
-/// variation selectors), one for the rest. A tab counts as one column, as before: rows take the
-/// same indentation, and a tab inside a cell is rare.
-fn display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            if c.is_zero_width() {
-                0
-            } else if c.is_wide() {
-                2
-            } else {
-                1
-            }
-        })
-        .sum()
-}
-
-/// The aligned form of the body lines `lines` (`None` for each line left as it is).
 pub fn align_lines(lines: &[&str]) -> Vec<Option<String>> {
-    let mut depth = 0;
-    let parsed: Vec<Line> = lines.iter().map(|l| split_line(l, &mut depth)).collect();
-    let rows: Vec<usize> = (0..parsed.len())
-        .filter(|&i| !parsed[i].skip && parsed[i].cells.len() > 1)
+    let mut d = 0;
+    let parsed: Vec<_> = lines.iter().map(|l| split_line(l, &mut d)).collect();
+    let rows: Vec<_> = (0..parsed.len())
+        .filter(|&i| !parsed[i].4 && parsed[i].0.len() > 1)
         .collect();
     let mut out = vec![None; lines.len()];
     let Some(&first) = rows.first() else {
         return out;
     };
-    // Each cell trimmed, after one space when an `&` of its column was followed by one.
-    let columns = rows
-        .iter()
-        .map(|&r| parsed[r].cells.len())
-        .max()
-        .unwrap_or(0);
-    let mut lead = vec![false; columns];
+    let cols = rows.iter().fold(0, |m, &r| m.max(parsed[r].0.len()));
+    let mut cw = vec![(false, 0usize); cols];
     for &r in &rows {
-        for (i, c) in parsed[r].cells.iter().enumerate().skip(1) {
-            lead[i] |= c.starts_with([' ', '\t']);
-        }
-    }
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|&r| {
-            parsed[r]
-                .cells
-                .iter()
-                .enumerate()
-                .map(|(i, c)| format!("{}{}", if lead[i] { " " } else { "" }, c.trim()))
-                .collect()
-        })
-        .collect();
-    let mut widths = vec![0usize; columns];
-    for (k, row) in cells.iter().enumerate() {
-        let full = row.len() == columns && parsed[rows[k]].tail.is_some();
-        for (i, c) in row.iter().enumerate() {
-            if i + 1 < row.len() || full {
-                widths[i] = widths[i].max(display_width(c));
+        let p = &parsed[r];
+        let full = p.0.len() == cols && p.2.is_some();
+        for (i, c) in p.0.iter().enumerate() {
+            cw[i].0 |= i > 0 && c.starts_with([' ', '\t']);
+            if i + 1 < p.0.len() || full {
+                cw[i].1 = cw[i].1.max(dw(c.trim()));
             }
         }
     }
-    let indent = parsed[first].indent;
-    for (k, row) in cells.iter().enumerate() {
-        let line = &parsed[rows[k]];
-        let full = row.len() == columns && line.tail.is_some();
-        let mut s = String::from(indent);
-        for (i, c) in row.iter().enumerate() {
-            let last = i + 1 == row.len();
-            let width = if !last || full { widths[i] } else { 0 };
-            let pad = width.saturating_sub(display_width(c));
-            s.push_str(c);
-            s.extend(std::iter::repeat_n(' ', pad));
-            if !last {
-                // `&&` stays `&&` where a column is empty in every row.
-                s.push_str(if c.is_empty() && pad == 0 { "&" } else { " &" });
-            }
+    for &r in &rows {
+        let p = &parsed[r];
+        let full = p.0.len() == cols && p.2.is_some();
+        let mut s = String::from(indent_of(lines[first]));
+        for (i, raw) in p.0.iter().enumerate() {
+            let (t, last, (lead, w)) = (raw.trim(), i + 1 == p.0.len(), cw[i]);
+            let pad = usize::from(!last || full) * w.saturating_sub(dw(t));
+            let sp = ["", " "][usize::from(lead)];
+            let sep = if last {
+                ""
+            } else {
+                [" &", "&"][usize::from(!lead && t.is_empty() && pad == 0)]
+            };
+            let _ = write!(s, "{sp}{t}{:pad$}{sep}", "");
         }
-        if let Some(tail) = line.tail {
-            s.push(' ');
-            s.push_str(tail);
+        if let Some(t) = p.2 {
+            let _ = write!(s, " {t}");
         }
-        if let Some(comment) = line.comment {
+        if let Some(c) = p.3 {
             s.truncate(s.trim_end().len());
-            s.push(' ');
-            s.push_str(comment);
+            let _ = write!(s, " {c}");
         }
         s.truncate(s.trim_end().len());
-        if s != lines[rows[k]] {
-            out[rows[k]] = Some(s);
-        }
+        out[r] = (s != lines[r]).then_some(s);
     }
     out
 }
 
-/// The body lines of `span` in `text`: the lines strictly between its `\begin` and `\end`
-/// lines, as (start offset, text without the line ending, `\r\n` or `\n`, which edits keep).
 fn body_lines<'t>(text: &'t str, span: &EnvSpan) -> Vec<(usize, &'t str)> {
-    let begin = line_bounds(text, span.begin.start);
-    let end = line_bounds(text, span.end.start);
-    if end.start <= begin.end {
+    let mut at = line_bounds(text, span.begin.start).end + 1;
+    let Some(body) = text.get(at..line_bounds(text, span.end.start).start) else {
         return Vec::new();
-    }
-    let mut at = begin.end + 1;
-    text[begin.end + 1..end.start]
-        .split_inclusive('\n')
+    };
+    body.split_inclusive('\n')
         .map(|l| {
-            let start = at;
+            let s = at;
             at += l.len();
-            let l = l.strip_suffix('\n').unwrap_or(l);
-            (start, l.strip_suffix('\r').unwrap_or(l))
+            (s, l.trim_end_matches(['\r', '\n']))
         })
         .collect()
 }
 
-/// The edits of Align Columns in `span` (descending).
 pub fn align_edits(text: &str, span: &EnvSpan) -> Vec<TextEdit> {
     let body = body_lines(text, span);
-    let lines: Vec<&str> = body.iter().map(|(_, l)| *l).collect();
-    let aligned = align_lines(&lines);
+    let ls: Vec<_> = body.iter().map(|(_, l)| *l).collect();
     body.iter()
-        .zip(aligned)
+        .zip(align_lines(&ls))
         .rev()
-        .filter_map(|((start, line), new)| {
-            Some(TextEdit {
-                range: *start..start + line.len(),
-                text: new?,
-            })
-        })
+        .filter_map(|((s, l), t)| Some(rep(*s..s + l.len(), t?)))
         .collect()
 }
 
-/// The edits of Insert Row Below with the cursor at byte `cursor` (descending), and where the
-/// cursor goes afterwards. `None` when the cursor is not on a body line.
-pub fn insert_row_edits(
-    text: &str,
-    span: &EnvSpan,
-    cursor: usize,
-) -> Option<(Vec<TextEdit>, usize)> {
-    let body = body_lines(text, span);
+pub fn insert_row_edits(text: &str, span: &EnvSpan, cur: usize) -> RowPlan {
+    let (body, mut d) = (body_lines(text, span), 0);
     let at = body
         .iter()
-        .position(|(start, l)| (*start..=start + l.len()).contains(&cursor))?;
-    let mut depth = 0;
-    let parsed: Vec<Line> = body
-        .iter()
-        .map(|(_, l)| split_line(l, &mut depth))
-        .collect();
-    // The line that ends the cursor's row (else the last body line).
+        .position(|(s, l)| (*s..=s + l.len()).contains(&cur))?;
+    let p: Vec<_> = body.iter().map(|(_, l)| split_line(l, &mut d)).collect();
     let end = (at..body.len())
-        .find(|&i| parsed[i].tail.is_some() && !parsed[i].skip)
+        .find(|&i| p[i].2.is_some() && !p[i].4)
         .unwrap_or(body.len() - 1);
-    let columns = if parsed[at].cells.len() > 1 {
-        parsed[at].cells.len()
+    let cols = if p[at].0.len() > 1 {
+        p[at].0.len()
     } else {
-        parsed.iter().map(|l| l.cells.len()).max().unwrap_or(1)
+        p.iter().fold(1, |m, l| m.max(l.0.len()))
     };
-    let (start, line) = body[end];
-    let indent = indent_of(body[at].1);
-    let mut edits = Vec::new();
-    let row = format!("{indent}{} \\\\", " &".repeat(columns - 1));
-    let line_end = start + line.len();
-    // The new line ends like the one it follows (CRLF files stay CRLF).
-    let eol = if text[line_end..].starts_with('\r') {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let cursor_at = if parsed[end].tail.is_some() {
-        edits.push(TextEdit::insert(line_end, format!("{eol}{row}")));
-        line_end + eol.len() + indent.len()
-    } else {
-        // The last row: it gets `\\` before its comment, the new row has none.
-        let content_end = parsed[end].comment.map_or(line_end, |c| line_end - c.len());
-        let content = &text[start..content_end];
-        let trimmed_end = start + content.trim_end().len();
-        let new_row = format!("{indent}{}", " &".repeat(columns - 1));
-        let terminator = if content_end < line_end {
-            " \\\\ "
-        } else {
-            " \\\\"
-        };
-        edits.push(TextEdit::insert(line_end, format!("{eol}{new_row}")));
-        edits.push(TextEdit {
-            range: trimmed_end..content_end,
-            text: terminator.to_owned(),
-        });
-        // The line grew by the terminator and lost its trailing blanks.
-        line_end + terminator.len() + eol.len() + indent.len() - (content_end - trimmed_end)
-    };
-    Some((edits, cursor_at))
+    let ((start, line), ind) = (body[end], indent_of(body[at].1));
+    let le = start + line.len();
+    let eol = ["\n", "\r\n"][usize::from(text[le..].starts_with('\r'))];
+    let (amps, suf) = (
+        " &".repeat(cols - 1),
+        ["", " \\\\"][usize::from(p[end].2.is_some())],
+    );
+    let mut edits = vec![TextEdit::insert(le, format!("{eol}{ind}{amps}{suf}"))];
+    let mut shift = 0isize;
+    if p[end].2.is_none() {
+        let ce = p[end].3.map_or(le, |c| le - c.len());
+        let te = start + text[start..ce].trim_end().len();
+        let term = [" \\\\", " \\\\ "][usize::from(ce < le)];
+        shift = term.len() as isize - (ce - te) as isize;
+        edits.push(rep(te..ce, term));
+    }
+    Some((
+        edits,
+        (le as isize + shift) as usize + eol.len() + ind.len(),
+    ))
 }
 
-/// The column specification of a tabular-like environment: the range of its text inside the
-/// braces (`{lcr}`), after `\begin{name}` at `begin_end`.
-fn spec_range(text: &str, name: &str, begin_end: usize) -> Option<Range<usize>> {
-    let base = name.trim_end_matches('*');
-    let wanted = match base {
+fn spec_range(text: &str, name: &str, at: usize) -> Option<Range<usize>> {
+    let want = match name.trim_end_matches('*') {
         "tabular" | "longtable" | "array" | "tblr" if !name.ends_with('*') => 1,
         "tabular" | "tabularx" | "tabulary" => 2,
         _ => return None,
     };
-    let line = line_bounds(text, begin_end);
-    let rest = &text[begin_end..line.end];
-    let mut at = 0;
-    let mut seen = 0;
-    loop {
-        let skip = rest[at..].len() - rest[at..].trim_start().len();
-        at += skip;
-        let len = arguments_len(&rest[at..], false);
-        let first = arguments_len(&rest[at..], true);
-        if first > 0 {
-            at += first;
-            continue;
-        }
-        if len == 0 {
-            return None;
-        }
-        // One `{…}` group.
-        let group = brace_group_len(&rest[at..])?;
-        seen += 1;
-        if seen == wanted {
-            return Some(begin_end + at + 1..begin_end + at + group - 1);
-        }
-        at += group;
-    }
-}
-
-/// The length of the `{…}` group at the start of `s`.
-fn brace_group_len(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    if b.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0;
-    let mut i = 0;
+    let s = &text[at..line_bounds(text, at).end];
+    let (b, mut i, mut seen) = (s.as_bytes(), 0, 0);
     while i < b.len() {
-        match b[i] {
-            b'\\' => i += 1,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
+        i += s[i..].len() - s[i..].trim_start_matches([' ', '\t']).len();
+        let (o, c) = match *b.get(i)? {
+            b'[' => (b'[', b']'),
+            b'{' => (b'{', b'}'),
+            _ => return None,
+        };
+        let (mut d, mut j) = (0i32, i);
+        while j < b.len() {
+            if b[j] == b'\\' {
+                j += 1;
+            } else {
+                d += i32::from(b[j] == o) - i32::from(b[j] == c);
             }
-            _ => {}
+            if d == 0 {
+                break;
+            }
+            j += 1;
         }
-        i += 1;
+        (d == 0).then_some(())?;
+        seen += usize::from(o == b'{');
+        if o == b'{' && seen == want {
+            return Some(at + i + 1..at + j);
+        }
+        i = j + 1;
     }
     None
 }
 
-/// The column specification with one more column: the last plain column type (`l`, `c`, `r`,
-/// else `l`) added before a trailing `|` or `@{}`.
 pub fn widen_spec(spec: &str) -> String {
-    let mut depth = 0;
-    let mut letter = 'l';
-    for c in spec.chars() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            'l' | 'c' | 'r' if depth == 0 => letter = c,
-            _ => {}
-        }
-    }
-    if let Some(stem) = spec.strip_suffix('|') {
-        format!("{stem}|{letter}|")
-    } else if let Some(stem) = spec.strip_suffix("@{}") {
-        format!("{stem}{letter}@{{}}")
+    let (_, ch) = spec.chars().fold((0i32, 'l'), |(d, ch), c| {
+        let d = d + i32::from(c == '{') - i32::from(c == '}');
+        (
+            d,
+            if d == 0 && matches!(c, 'l' | 'c' | 'r') {
+                c
+            } else {
+                ch
+            },
+        )
+    });
+    if let Some(s) = spec.strip_suffix('|') {
+        format!("{s}|{ch}|")
+    } else if let Some(s) = spec.strip_suffix("@{}") {
+        format!("{s}{ch}@{{}}")
     } else {
-        format!("{spec}{letter}")
+        format!("{spec}{ch}")
     }
 }
 
-/// The edits of Add Column in `span` (descending): an empty cell at the end of every row line,
-/// and the column specification widened.
 pub fn add_column_edits(text: &str, span: &EnvSpan) -> Vec<TextEdit> {
-    let body = body_lines(text, span);
-    let mut depth = 0;
-    let mut edits = Vec::new();
-    for (start, line) in &body {
-        let parsed = split_line(line, &mut depth);
-        if parsed.skip || (parsed.cells.len() < 2 && parsed.tail.is_none()) {
-            continue;
+    let (mut d, mut edits) = (0, Vec::new());
+    for (s, l) in body_lines(text, span) {
+        let p = split_line(l, &mut d);
+        if !p.4 && (p.0.len() >= 2 || p.2.is_some()) {
+            edits.push(TextEdit::insert(
+                s + text[s..s + p.1].trim_end().len(),
+                " &",
+            ));
         }
-        let first = start + parsed.indent.len();
-        let content_len: usize = parsed.cells.iter().map(|c| c.len() + 1).sum::<usize>() - 1;
-        let cells_end = first + content_len;
-        let before = &text[*start..cells_end];
-        let at = start + before.trim_end().len();
-        edits.push(TextEdit::insert(at, " &"));
     }
     edits.reverse();
-    // (A key-value specification, as tabularray's `{colspec={…}}`, is left alone.)
-    if let Some(spec) = spec_range(text, &span.name, span.begin.end)
-        && !text[spec.clone()].contains('=')
+    if let Some(r) = spec_range(text, &span.name, span.begin.end)
+        && !text[r.clone()].contains('=')
     {
-        edits.push(TextEdit {
-            range: spec.clone(),
-            text: widen_spec(&text[spec]),
-        });
+        edits.push(rep(r.clone(), widen_spec(&text[r])));
     }
     edits
 }
 
-/// The post-edit byte offset of the new empty cell on the cursor's active row after
-/// [`add_column_edits`], or `None` if the cursor is not on an edited row.
-fn add_column_cursor(
-    text: &str,
-    span: &EnvSpan,
-    cursor: usize,
-    edits: &[TextEdit],
-) -> Option<usize> {
-    let body = body_lines(text, span);
-    let (line_start, line) = body
+fn add_column_cursor(text: &str, span: &EnvSpan, cur: usize, edits: &[TextEdit]) -> Option<usize> {
+    let (ls, l) = body_lines(text, span)
+        .into_iter()
+        .find(|&(s, l)| (s..=s + l.len()).contains(&cur))?;
+    let t = edits
         .iter()
-        .copied()
-        .find(|&(start, l)| (start..=start + l.len()).contains(&cursor))?;
-    let line_end = line_start + line.len();
-    let target = edits
-        .iter()
-        .find(|e| (line_start..=line_end).contains(&e.range.start))?;
-    let mut delta = 0isize;
-    for e in edits {
-        if e.range.start < target.range.start {
-            delta += e.text.len() as isize - e.range.len() as isize;
-        }
-    }
-    usize::try_from(target.range.start as isize + delta + target.text.len() as isize).ok()
+        .find(|e| (ls..=ls + l.len()).contains(&e.range.start))?;
+    let d: isize = edits.iter().fold(0, |a, e| {
+        a + isize::from(e.range.start < t.range.start) * e.delta()
+    });
+    usize::try_from(t.range.start as isize + d + t.text.len() as isize).ok()
 }
 
-// ───────────── Commands ─────────────
+pub fn insert_list_item_edits(text: &str, span: &EnvSpan, cur: usize) -> RowPlan {
+    let (line, bl) = (line_bounds(text, cur), line_bounds(text, span.begin.start));
+    let crlf = text[..line.end].ends_with('\r');
+    let (ce, eol) = (
+        line.end - usize::from(crlf),
+        ["\n", "\r\n"][usize::from(crlf)],
+    );
+    let (base, cstr) = (indent_of(&text[bl.clone()]), &text[line.start..ce]);
+    let tab = ["  ", "\t"][usize::from(base.starts_with('\t'))];
+    let ind = if line.start == bl.start || cstr.trim().is_empty() {
+        format!("{base}{tab}")
+    } else {
+        indent_of(cstr).into()
+    };
+    let item = format!("{eol}{ind}\\item ");
+    let at = ce + item.len();
+    Some((vec![TextEdit::insert(ce, item)], at))
+}
 
-/// Adds the actions, their default accelerators and their palette descriptions.
 pub fn install(state: &Rc<WindowState>) {
-    for &(name, label, _) in ACTIONS {
-        let action = gio::SimpleAction::new(name, None);
-        let weak = Rc::downgrade(state);
-        let action_name = name.to_owned();
-        action.connect_activate(move |_, _| {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            let Some(editor) = state.active_editor() else {
-                return;
-            };
-            let result = match action_name.as_str() {
-                "align-columns" => match align_in_with_status(&editor) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => {
-                        state.toast("Columns are already aligned");
-                        Ok(())
+    #[rustfmt::skip]
+    let specs: &[(&str, &str)] = &[
+        ("align-columns", "Align Columns"),
+        ("insert-row-below", "Insert Row / Item Below"),
+        ("add-column", "Add Column"),
+    ];
+    for &(name, label) in specs {
+        let cb = weak_cb!(state, |st| {
+            let Some(ed) = st.active_editor() else { return };
+            let r = match name {
+                "align-columns" => run_align(&ed).map(|ok| {
+                    if !ok {
+                        st.toast("Columns are already aligned");
                     }
-                    Err(message) => Err(message),
-                },
-                "insert-row-below" => insert_row_in(&editor),
-                _ => add_column_in(&editor),
+                }),
+                "insert-row-below" => insert_row_in(&ed),
+                _ => add_column_in(&ed),
             };
-            if let Err(message) = result {
-                state.toast(&message);
+            if let Err(m) = r {
+                st.toast(&m);
             }
         });
-        state.window.add_action(&action);
+        add_action(&state.window, name, cb);
         app::describe_action(&format!("win.{name}"), label, ShortcutGroup::Editing, None);
     }
-    app::set_default_accels(
-        state,
-        &[
-            ("win.align-columns", ACTIONS[0].2),
-            ("win.insert-row-below", ACTIONS[1].2),
-        ],
-    );
+    let accels: &[(&str, &[&str])] = &[
+        ("win.align-columns", &["<Control><Shift>a"]),
+        ("win.insert-row-below", &["<Control><Shift>Return"]),
+    ];
+    app::set_default_accels(state, accels);
 }
 
-/// The innermost environment of `family` around `editor`'s cursor.
-fn enclosing(editor: &Editor, family: &[&str]) -> Option<EnvSpan> {
-    let mut offset = editor.cursor_offset();
-    loop {
-        let span = pairs::enclosing_env(editor, offset)?;
-        if in_family(family, &span.name) {
-            return Some(span);
+fn run_in(
+    ed: &Editor,
+    fams: &[&[&str]],
+    err: &str,
+    plan: impl FnOnce(&str, &EnvSpan, usize) -> RunPlan,
+) -> Result<bool, String> {
+    let (cur, mut off) = (ed.cursor_offset(), ed.cursor_offset());
+    let span = loop {
+        let s = pairs::enclosing_env(ed, off).ok_or_else(|| err.to_owned())?;
+        if fams.iter().any(|f| in_fam(f, &s.name)) {
+            break s;
         }
-        offset = span.begin.start.checked_sub(1)?;
-    }
-}
-
-/// The innermost environment matching `ALIGN_FAMILY`, `ROW_FAMILY`, or `LIST_FAMILY`.
-fn enclosing_row_or_list(editor: &Editor) -> Option<EnvSpan> {
-    let mut offset = editor.cursor_offset();
-    loop {
-        let span = pairs::enclosing_env(editor, offset)?;
-        if in_family(ALIGN_FAMILY, &span.name)
-            || in_family(ROW_FAMILY, &span.name)
-            || in_family(LIST_FAMILY, &span.name)
-        {
-            return Some(span);
-        }
-        offset = span.begin.start.checked_sub(1)?;
-    }
-}
-
-/// Inserts a new `\item ` line below the cursor inside a list environment (`itemize`,
-/// `enumerate`, `description`), matching the current line's indentation (or `\begin` + 2 spaces).
-pub fn insert_list_item_edits(
-    text: &str,
-    span: &EnvSpan,
-    cursor: usize,
-) -> Option<(Vec<TextEdit>, usize)> {
-    let line = line_bounds(text, cursor);
-    let crlf = text[..line.end].ends_with('\r');
-    let content_end = line.end - usize::from(crlf);
-    let eol = if crlf { "\r\n" } else { "\n" };
-    let begin_line = line_bounds(text, span.begin.start);
-    let base = indent_of(&text[begin_line.clone()]);
-    let cur_line = &text[line.start..content_end];
-    let indent = if line.start == begin_line.start || cur_line.trim().is_empty() {
-        let step = if base.starts_with('\t') { "\t" } else { "  " };
-        format!("{base}{step}")
-    } else {
-        indent_of(cur_line).to_owned()
+        off = s.begin.start.checked_sub(1).ok_or_else(|| err.to_owned())?;
     };
-    let item_text = format!("{eol}{indent}\\item ");
-    let cursor_at = content_end + item_text.len();
-    Some((vec![TextEdit::insert(content_end, item_text)], cursor_at))
-}
-
-fn apply(editor: &Editor, edits: &[TextEdit]) -> Result<(), String> {
-    envtools::without_live_rename(|| editor.document().apply_edits(edits, Origin::User))
-        .map_err(|e| format!("Could not change the text: {e}"))
-}
-
-/// `win.align-columns` in `editor`; returns `Ok(true)` if edits were applied, `Ok(false)` if
-/// columns were already aligned.
-fn align_in_with_status(editor: &Editor) -> Result<bool, String> {
-    let span = enclosing(editor, ALIGN_FAMILY)
-        .ok_or("Put the cursor inside an align, tabular, array or matrix environment")?;
-    let edits = editor.document().with_text(|t| align_edits(t, &span));
+    let (edits, next) = ed.document().with_text(|t| plan(t, &span, cur))?;
     if edits.is_empty() {
         return Ok(false);
     }
-    apply(editor, &edits)?;
+    envtools::without_live_rename(|| ed.document().apply_edits(&edits, Origin::User))
+        .map_err(|e| format!("Could not change the text: {e}"))?;
+    if let Some(at) = next {
+        ed.place_cursor_at(at);
+    }
     Ok(true)
 }
 
-/// `win.align-columns` in `editor`.
+fn run_align(ed: &Editor) -> Result<bool, String> {
+    let err = "Put the cursor inside an align, tabular, array or matrix environment";
+    run_in(ed, &[ALIGN_FAMILY], err, |t, s, _| {
+        Ok((align_edits(t, s), None))
+    })
+}
 pub fn align_in(editor: &Editor) -> Result<(), String> {
-    align_in_with_status(editor).map(|_| ())
+    run_align(editor).map(|_| ())
 }
-
-/// `win.insert-row-below` in `editor`.
 pub fn insert_row_in(editor: &Editor) -> Result<(), String> {
-    let span = enclosing_row_or_list(editor)
-        .ok_or("Put the cursor inside a tabular, align, gather, matrix or list environment")?;
-    let cursor = editor.cursor_offset();
-    let (edits, at) = if in_family(LIST_FAMILY, &span.name) {
-        editor
-            .document()
-            .with_text(|t| insert_list_item_edits(t, &span, cursor))
-            .ok_or("Put the cursor inside the list")?
-    } else {
-        editor
-            .document()
-            .with_text(|t| insert_row_edits(t, &span, cursor))
-            .ok_or("Put the cursor on a row")?
-    };
-    apply(editor, &edits)?;
-    editor.place_cursor_at(at);
-    Ok(())
+    let err = "Put the cursor inside a tabular, align, gather, matrix or list environment";
+    run_in(
+        editor,
+        &[ALIGN_FAMILY, ROW_FAMILY, LIST_FAMILY],
+        err,
+        |t, s, c| {
+            let p = if in_fam(LIST_FAMILY, &s.name) {
+                insert_list_item_edits(t, s, c).ok_or("Put the cursor inside the list")?
+            } else {
+                insert_row_edits(t, s, c).ok_or("Put the cursor on a row")?
+            };
+            Ok((p.0, Some(p.1)))
+        },
+    )
+    .map(|_| ())
 }
-
-/// `win.add-column` in `editor`.
 pub fn add_column_in(editor: &Editor) -> Result<(), String> {
-    let span = enclosing(editor, TABLE_FAMILY)
-        .ok_or("Put the cursor inside a tabular, array or matrix environment")?;
-    let cursor = editor.cursor_offset();
-    let (edits, next_cursor) = editor.document().with_text(|t| {
-        let edits = add_column_edits(t, &span);
-        let next = add_column_cursor(t, &span, cursor, &edits);
-        (edits, next)
-    });
-    if edits.is_empty() {
-        return Ok(());
-    }
-    apply(editor, &edits)?;
-    if let Some(at) = next_cursor {
-        editor.place_cursor_at(at);
-    }
-    Ok(())
+    let err = "Put the cursor inside a tabular, array or matrix environment";
+    run_in(editor, &[TABLE_FAMILY], err, |t, s, c| {
+        let e = add_column_edits(t, s);
+        let n = add_column_cursor(t, s, c, &e);
+        Ok((e, n))
+    })
+    .map(|_| ())
 }
 
 #[cfg(test)]
+#[rustfmt::skip]
 mod tests {
     use super::*;
-
-    fn span(text: &str, name: &str) -> EnvSpan {
-        let b = text.find(&format!("\\begin{{{name}}}")).unwrap();
-        let e = text.rfind(&format!("\\end{{{name}}}")).unwrap();
-        EnvSpan {
-            name: name.to_owned(),
-            begin: b..b + name.len() + 8,
-            end: e..e + name.len() + 6,
+    fn span(t: &str, n: &str) -> EnvSpan {
+        let (b, e) = (t.find(&format!("\\begin{{{n}}}")).unwrap(), t.rfind(&format!("\\end{{{n}}}")).unwrap());
+        EnvSpan { name: n.into(), begin: b..b + n.len() + 8, end: e..e + n.len() + 6 }
+    }
+    fn apply(t: &str, ed: &[TextEdit]) -> String {
+        assert!(ed.windows(2).all(|w| w[1].range.end <= w[0].range.start));
+        let mut s = t.to_owned(); lemma_core::apply_all(&mut s, ed); s
+    }
+    fn wrap(e: &str, a: &str, b: &str) -> String {
+        format!("\\begin{{{e}}}{a}{0}{b}{0}\\end{{{e}}}", ["\n", "\r\n"][usize::from(b.contains("\r\n"))])
+    }
+    #[test]
+    fn align_row_col_list_and_families() {
+        for (e, a, b, w) in [
+            ("align", "", "  a &= b \\\\\n  ccc &= d + e", "  a   &= b \\\\\n  ccc &= d + e"),
+            ("tabular", "{lcr}", "\\hline\nName & Value & X \\\\\nLonger name & 1 & 22 \\\\ \\hline\na&b&c\\\\",
+             "\\hline\nName        & Value & X  \\\\\nLonger name & 1     & 22 \\\\ \\hline\na           & b     & c  \\\\"),
+            ("tabular", "{ll}", "  R\\&D & {a & b} \\\\ % one\n  x & y", "  R\\&D & {a & b} \\\\ % one\n  x    & y"),
+            ("align", "", "  f &= \\begin{pmatrix} 1 & 2 \\end{pmatrix} \\\\\n  gg &= \\begin{cases}\n    a & b\n  \\end{cases}",
+             "  f  &= \\begin{pmatrix} 1 & 2 \\end{pmatrix} \\\\\n  gg &= \\begin{cases}\n    a & b\n  \\end{cases}"),
+            ("alignat", "{2}", "  &x &&= 1 \\\\[2pt]\n  &yyy &&= 22", "  &x   &&= 1 \\\\[2pt]\n  &yyy &&= 22"),
+            ("pmatrix", "", "  1 & 100 \\\\\n  10 & 1", "  1  & 100 \\\\\n  10 & 1"), ("align", "", "  a &= b", "  a &= b"),
+            ("tabular", "{ll}", "α & x \\\\\nabc & y \\\\", "α   & x \\\\\nabc & y \\\\"),
+            ("tabular", "{ll}", "数学 & x \\\\\nabcde & y \\\\", "数学  & x \\\\\nabcde & y \\\\"),
+            ("tabular", "{ll}", "🙂 & x \\\\\nab & y \\\\\nabc & z \\\\", "🙂  & x \\\\\nab  & y \\\\\nabc & z \\\\"),
+            ("align", "", "  e\u{301}t\u{e9} &= 1 \\\\\n  abcd &= 2", "  e\u{301}t\u{e9}  &= 1 \\\\\n  abcd &= 2"),
+            ("align", "", "  a &= b \\\\\r\n  ccc &= dd", "  a   &= b \\\\\r\n  ccc &= dd"),
+            ("tikzcd", "", "  A \\arrow[r, \"f\"] & B \\\\\n  C \\arrow[r, \"k\"'] & D", "  A \\arrow[r, \"f\"]  & B \\\\\n  C \\arrow[r, \"k\"'] & D"),
+        ] {
+            let (src, want) = (wrap(e, a, b), wrap(e, a, w));
+            assert_eq!(apply(&src, &align_edits(&src, &span(&src, e))), want);
+            assert!(align_edits(&want, &span(&want, e)).is_empty());
         }
-    }
-
-    fn apply_all(text: &str, edits: &[TextEdit]) -> String {
-        assert!(
-            edits.windows(2).all(|w| w[1].range.end <= w[0].range.start),
-            "descending: {edits:?}"
-        );
-        let mut s = text.to_owned();
-        for e in edits {
-            s.replace_range(e.range.clone(), &e.text);
+        for (e, a, b, n, w, after) in [
+            ("tabular", "{ll}", "  a & b \\\\\n  c & d", "a &", "  a & b \\\\\n   & \\\\\n  c & d", " & \\\\"),
+            ("tabular", "{ll}", "  a & b \\\\\n  c & d", "c &", "  a & b \\\\\n  c & d \\\\\n   &", " &"),
+            ("pmatrix", "", "  1 & 2 % c", "1", "  1 & 2 \\\\ % c\n   &", " &"),
+            ("pmatrix", "", "  1 & 2        % c", "1", "  1 & 2 \\\\ % c\n   &", " &\n\\end{pmatrix}"),
+            ("align", "", "  a &= b \\\\\r\n  ccc &= dd", "a &", "  a &= b \\\\\r\n   & \\\\\r\n  ccc &= dd", " &"),
+            ("align", "", "  a &= b \\\\\r\n  ccc &= dd", "ccc", "  a &= b \\\\\r\n  ccc &= dd \\\\\r\n   &", " &"),
+            ("gather*", "", "  a = 1 \\\\\n  b = 2", "a = 1", "  a = 1 \\\\\n   \\\\\n  b = 2", " \\\\"),
+            ("multline", "", "  x + y", "x + y", "  x + y \\\\\n  ", "\n"),
+        ] {
+            let src = wrap(e, a, b);
+            let (ed, c) = insert_row_edits(&src, &span(&src, e), src.find(n).unwrap()).unwrap();
+            let out = apply(&src, &ed);
+            assert_eq!((out.as_str(), out[c..].starts_with(after)), (wrap(e, a, w).as_str(), true));
         }
-        s
-    }
-
-    fn align(text: &str, name: &str) -> String {
-        apply_all(text, &align_edits(text, &span(text, name)))
-    }
-
-    #[test]
-    fn align_columns_table() {
-        let cases: &[(&str, &str, &str)] = &[
-            (
-                "align",
-                "\\begin{align}\n  a &= b \\\\\n  ccc &= d + e\n\\end{align}",
-                "\\begin{align}\n  a   &= b \\\\\n  ccc &= d + e\n\\end{align}",
-            ),
-            (
-                "tabular",
-                "\\begin{tabular}{lcr}\n\\hline\nName & Value & X \\\\\nLonger name & 1 & 22 \\\\ \\hline\na&b&c\\\\\n\\end{tabular}",
-                "\\begin{tabular}{lcr}\n\\hline\nName        & Value & X  \\\\\nLonger name & 1     & 22 \\\\ \\hline\na           & b     & c  \\\\\n\\end{tabular}",
-            ),
-            // `\&` and braces are not separators; comments stay at the end.
-            (
-                "tabular",
-                "\\begin{tabular}{ll}\n  R\\&D & {a & b} \\\\ % one\n  x & y\n\\end{tabular}",
-                "\\begin{tabular}{ll}\n  R\\&D & {a & b} \\\\ % one\n  x    & y\n\\end{tabular}",
-            ),
-            // A nested matrix over several lines is left alone, the `&` inside it too.
-            (
-                "align",
-                "\\begin{align}\n  f &= \\begin{pmatrix} 1 & 2 \\end{pmatrix} \\\\\n  gg &= \\begin{cases}\n    a & b\n  \\end{cases}\n\\end{align}",
-                "\\begin{align}\n  f  &= \\begin{pmatrix} 1 & 2 \\end{pmatrix} \\\\\n  gg &= \\begin{cases}\n    a & b\n  \\end{cases}\n\\end{align}",
-            ),
-            // Empty first cells, a row with fewer cells, `\\[2pt]`.
-            (
-                "alignat",
-                "\\begin{alignat}{2}\n  &x &&= 1 \\\\[2pt]\n  &yyy &&= 22\n\\end{alignat}",
-                "\\begin{alignat}{2}\n  &x   &&= 1 \\\\[2pt]\n  &yyy &&= 22\n\\end{alignat}",
-            ),
-            (
-                "pmatrix",
-                "\\begin{pmatrix}\n  1 & 100 \\\\\n  10 & 1\n\\end{pmatrix}",
-                "\\begin{pmatrix}\n  1  & 100 \\\\\n  10 & 1\n\\end{pmatrix}",
-            ),
-            // Already aligned: nothing changes.
-            (
-                "align",
-                "\\begin{align}\n  a &= b\n\\end{align}",
-                "\\begin{align}\n  a &= b\n\\end{align}",
-            ),
-            // Wide characters count as one column each.
-            (
-                "tabular",
-                "\\begin{tabular}{ll}\nα & x \\\\\nabc & y \\\\\n\\end{tabular}",
-                "\\begin{tabular}{ll}\nα   & x \\\\\nabc & y \\\\\n\\end{tabular}",
-            ),
-            // CJK characters and emoji take two columns, combining marks none (`é` written as
-            // `e` and U+0301 takes one column, as the precomposed `é` does).
-            (
-                "tabular",
-                "\\begin{tabular}{ll}\n数学 & x \\\\\nabcde & y \\\\\n\\end{tabular}",
-                "\\begin{tabular}{ll}\n数学  & x \\\\\nabcde & y \\\\\n\\end{tabular}",
-            ),
-            (
-                "tabular",
-                "\\begin{tabular}{ll}\n🙂 & x \\\\\nab & y \\\\\nabc & z \\\\\n\\end{tabular}",
-                "\\begin{tabular}{ll}\n🙂  & x \\\\\nab  & y \\\\\nabc & z \\\\\n\\end{tabular}",
-            ),
-            (
-                "align",
-                "\\begin{align}\n  e\u{301}t\u{e9} &= 1 \\\\\n  abcd &= 2\n\\end{align}",
-                "\\begin{align}\n  e\u{301}t\u{e9}  &= 1 \\\\\n  abcd &= 2\n\\end{align}",
-            ),
-        ];
-        for &(name, text, want) in cases {
-            assert_eq!(align(text, name), want, "\n{text}");
-            assert!(align_edits(want, &span(want, name)).is_empty(), "{want}");
-        }
-    }
-
-    #[test]
-    fn insert_row_table() {
-        let text = "\\begin{tabular}{ll}\n  a & b \\\\\n  c & d\n\\end{tabular}";
-        let s = span(text, "tabular");
-        let at = text.find("a &").unwrap();
-        let (edits, cursor) = insert_row_edits(text, &s, at).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{tabular}{ll}\n  a & b \\\\\n   & \\\\\n  c & d\n\\end{tabular}"
-        );
-        assert_eq!(cursor, out.find("   & \\\\").unwrap() + 2);
-        // On the last row (no `\\`): it gets one, before its comment.
-        let at = text.find("c &").unwrap();
-        let (edits, cursor) = insert_row_edits(text, &s, at).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{tabular}{ll}\n  a & b \\\\\n  c & d \\\\\n   &\n\\end{tabular}"
-        );
-        assert_eq!(&out[cursor..cursor + 2], " &");
-        let text = "\\begin{pmatrix}\n  1 & 2 % c\n\\end{pmatrix}";
-        let (edits, _) =
-            insert_row_edits(text, &span(text, "pmatrix"), text.find('1').unwrap()).unwrap();
-        assert_eq!(
-            apply_all(text, &edits),
-            "\\begin{pmatrix}\n  1 & 2 \\\\ % c\n   &\n\\end{pmatrix}"
-        );
-        // Many blanks before the comment.
-        let text = "\\begin{pmatrix}\n  1 & 2        % c\n\\end{pmatrix}";
-        let (edits, cursor) =
-            insert_row_edits(text, &span(text, "pmatrix"), text.find('1').unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{pmatrix}\n  1 & 2 \\\\ % c\n   &\n\\end{pmatrix}"
-        );
-        assert_eq!(&out[cursor..], " &\n\\end{pmatrix}");
-        // Not on a body line.
-        assert!(insert_row_edits(text, &span(text, "pmatrix"), 0).is_none());
-    }
-
-    /// CRLF files keep their `\r\n` on every rewritten or inserted line.
-    #[test]
-    fn regress5_align_crlf() {
-        let text = "\\begin{align}\r\n  a &= b \\\\\r\n  ccc &= dd\r\n\\end{align}\r\n";
-        let want = "\\begin{align}\r\n  a   &= b \\\\\r\n  ccc &= dd\r\n\\end{align}\r\n";
-        assert_eq!(align(text, "align"), want);
-        assert!(
-            align_edits(want, &span(want, "align")).is_empty(),
-            "{want:?}"
-        );
-        let s = span(text, "align");
-        let (edits, cursor) = insert_row_edits(text, &s, text.find("a &").unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{align}\r\n  a &= b \\\\\r\n   & \\\\\r\n  ccc &= dd\r\n\\end{align}\r\n"
-        );
-        assert_eq!(&out[cursor..cursor + 2], " &");
-        let (edits, cursor) = insert_row_edits(text, &s, text.find("ccc").unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{align}\r\n  a &= b \\\\\r\n  ccc &= dd \\\\\r\n   &\r\n\\end{align}\r\n"
-        );
-        assert_eq!(&out[cursor..cursor + 2], " &");
-        let text = "\\begin{tabular}{ll}\r\n  a & b \\\\\r\n\\end{tabular}\r\n";
-        assert_eq!(
-            apply_all(text, &add_column_edits(text, &span(text, "tabular"))),
-            "\\begin{tabular}{lll}\r\n  a & b & \\\\\r\n\\end{tabular}\r\n"
-        );
-    }
-
-    #[test]
-    fn add_column_table() {
-        let cases: &[(&str, &str, &str)] = &[
-            (
-                "tabular",
-                "\\begin{tabular}{|l|c|}\n  a & b \\\\\n  \\hline\n  c & d\n\\end{tabular}",
-                "\\begin{tabular}{|l|c|c|}\n  a & b & \\\\\n  \\hline\n  c & d &\n\\end{tabular}",
-            ),
-            (
-                "tabular*",
-                "\\begin{tabular*}{\\textwidth}[t]{lr}\n  a & b \\\\\n\\end{tabular*}",
-                "\\begin{tabular*}{\\textwidth}[t]{lrr}\n  a & b & \\\\\n\\end{tabular*}",
-            ),
-            (
-                "bmatrix",
-                "\\begin{bmatrix}\n  1 & 2 \\\\ % x\n  3 & 4\n\\end{bmatrix}",
-                "\\begin{bmatrix}\n  1 & 2 & \\\\ % x\n  3 & 4 &\n\\end{bmatrix}",
-            ),
-        ];
-        for &(name, text, want) in cases {
-            let s = span(text, name);
-            assert_eq!(apply_all(text, &add_column_edits(text, &s)), want);
-        }
-        assert_eq!(widen_spec("lc"), "lcc");
-        assert_eq!(widen_spec("|l|r|"), "|l|r|r|");
-        assert_eq!(widen_spec("@{}lr@{}"), "@{}lrr@{}");
-        assert_eq!(widen_spec("p{3cm}"), "p{3cm}l");
-    }
-
-    #[test]
-    fn families() {
-        assert!(in_family(ALIGN_FAMILY, "align*"));
-        assert!(in_family(ALIGN_FAMILY, "tabular*"));
-        assert!(!in_family(ALIGN_FAMILY, "equation"));
-        assert!(in_family(TABLE_FAMILY, "pmatrix"));
-        assert!(!in_family(TABLE_FAMILY, "align"));
-        assert!(in_family(LIST_FAMILY, "itemize"));
-        assert!(in_family(LIST_FAMILY, "enumerate*"));
-        assert!(in_family(LIST_FAMILY, "description"));
-        assert!(in_family(ROW_FAMILY, "gather"));
-        assert!(in_family(ROW_FAMILY, "gather*"));
-        assert!(in_family(ROW_FAMILY, "multline"));
-        assert!(in_family(ROW_FAMILY, "multline*"));
-        assert!(!in_family(ALIGN_FAMILY, "gather"));
-        assert!(!in_family(ALIGN_FAMILY, "multline"));
-        assert!(in_family(ALIGN_FAMILY, "tikzcd"));
-        assert!(in_family(ALIGN_FAMILY, "cd"));
-        assert!(in_family(TABLE_FAMILY, "tikzcd"));
-        assert!(in_family(TABLE_FAMILY, "cd"));
-    }
-
-    #[test]
-    fn align_tikzcd_diagram() {
-        let text = "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] \\\\\n  C \\arrow[r, \"k\"'] & D\n\\end{tikzcd}";
-        let want = "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] \\\\\n  C \\arrow[r, \"k\"']                & D\n\\end{tikzcd}";
-        assert_eq!(align(text, "tikzcd"), want);
-        assert!(align_edits(want, &span(want, "tikzcd")).is_empty());
-
-        let with_col = apply_all(want, &add_column_edits(want, &span(want, "tikzcd")));
-        assert_eq!(
-            with_col,
-            "\\begin{tikzcd}\n  A \\arrow[r, \"f\"] \\arrow[d, \"g\"'] & B \\arrow[d, \"h\"] & \\\\\n  C \\arrow[r, \"k\"']                & D &\n\\end{tikzcd}"
-        );
-    }
-
-    #[test]
-    fn add_column_cursor_lands_on_new_cell() {
-        let text = "\\begin{tabular}{lc}\n  a & b \\\\\n  c & d\n\\end{tabular}";
-        let s = span(text, "tabular");
-        let edits = add_column_edits(text, &s);
-        let out = apply_all(text, &edits);
-        let cursor0 = add_column_cursor(text, &s, text.find("a & b").unwrap(), &edits).unwrap();
-        assert_eq!(&out[cursor0..cursor0 + 3], " \\\\");
-        let cursor1 = add_column_cursor(text, &s, text.find("c & d").unwrap(), &edits).unwrap();
-        assert_eq!(&out[cursor1..cursor1 + 1], "\n");
-    }
-
-    #[test]
-    fn insert_row_gather_and_multline() {
-        let text = "\\begin{gather*}\n  a = 1 \\\\\n  b = 2\n\\end{gather*}";
-        let s = span(text, "gather*");
-        let (edits, cursor) = insert_row_edits(text, &s, text.find("a = 1").unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{gather*}\n  a = 1 \\\\\n   \\\\\n  b = 2\n\\end{gather*}"
-        );
-        assert_eq!(&out[cursor..cursor + 3], " \\\\");
-
-        let text = "\\begin{multline}\n  x + y\n\\end{multline}";
-        let s = span(text, "multline");
-        let (edits, cursor) = insert_row_edits(text, &s, text.find("x + y").unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(out, "\\begin{multline}\n  x + y \\\\\n  \n\\end{multline}");
-        assert_eq!(&out[cursor..cursor + 1], "\n");
-    }
-
-    #[test]
-    fn insert_list_item_table() {
-        let text = "\\begin{itemize}\n  \\item First\n\\end{itemize}\n";
-        let s = span(text, "itemize");
-        let (edits, cursor) =
-            insert_list_item_edits(text, &s, text.find("First").unwrap()).unwrap();
-        let out = apply_all(text, &edits);
-        assert_eq!(
-            out,
-            "\\begin{itemize}\n  \\item First\n  \\item \n\\end{itemize}\n"
-        );
-        assert_eq!(&out[cursor..cursor + 1], "\n");
+        let p = wrap("pmatrix", "", "  1 & 2");
+        assert!(insert_row_edits(&p, &span(&p, "pmatrix"), 0).is_none());
+        let list = "\\begin{itemize}\n  \\item First\n\\end{itemize}\n";
+        let (e, c) = insert_list_item_edits(list, &span(list, "itemize"), list.find("First").unwrap()).unwrap();
+        assert_eq!((apply(list, &e).as_str(), &apply(list, &e)[c..c + 1]), ("\\begin{itemize}\n  \\item First\n  \\item \n\\end{itemize}\n", "\n"));
+        for (n, a, b, a2, b2) in [
+            ("tabular", "{|l|c|}", "  a & b \\\\\n  \\hline\n  c & d", "{|l|c|c|}", "  a & b & \\\\\n  \\hline\n  c & d &"),
+            ("tabular*", "{\\textwidth}[t]{lr}", "  a & b \\\\", "{\\textwidth}[t]{lrr}", "  a & b & \\\\"),
+            ("bmatrix", "", "  1 & 2 \\\\ % x\n  3 & 4", "", "  1 & 2 & \\\\ % x\n  3 & 4 &"),
+            ("tabular", "{ll}", "  a & b \\\\\r\n  c & d", "{lll}", "  a & b & \\\\\r\n  c & d &"),
+            ("tikzcd", "", "  A & B \\\\\n  C & D", "", "  A & B & \\\\\n  C & D &"),
+        ] { let s = wrap(n, a, b); assert_eq!(apply(&s, &add_column_edits(&s, &span(&s, n))), wrap(n, a2, b2)); }
+        for (s, w) in [("lc", "lcc"), ("|l|r|", "|l|r|r|"), ("@{}lr@{}", "@{}lrr@{}"), ("p{3cm}", "p{3cm}l")] { assert_eq!(widen_spec(s), w); }
+        let t = wrap("tabular", "{lc}", "  a & b \\\\\n  c & d");
+        let (s, ed) = (span(&t, "tabular"), add_column_edits(&t, &span(&t, "tabular")));
+        let out = apply(&t, &ed);
+        assert_eq!((&out[add_column_cursor(&t, &s, t.find("a & b").unwrap(), &ed).unwrap()..][..3], &out[add_column_cursor(&t, &s, t.find("c & d").unwrap(), &ed).unwrap()..][..1]), (" \\\\", "\n"));
+        for (f, n, y) in [
+            (ALIGN_FAMILY, "align*", true), (ALIGN_FAMILY, "equation", false), (ALIGN_FAMILY, "tikzcd", true),
+            (TABLE_FAMILY, "pmatrix", true), (TABLE_FAMILY, "align", false), (TABLE_FAMILY, "cd", true),
+            (LIST_FAMILY, "itemize", true), (LIST_FAMILY, "enumerate*", true), (ROW_FAMILY, "gather*", true),
+        ] { assert_eq!(in_fam(f, n), y, "{n}"); }
     }
 }

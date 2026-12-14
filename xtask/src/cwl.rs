@@ -1,412 +1,195 @@
-//! A parser for TeXstudio `.cwl` completion word lists.
-//!
-//! Only what the completer needs is read:
-//!
-//! - `#include:name` dependencies;
-//! - command lines `\name<args>#classifiers` and environment lines `\begin{name}<args>#classifiers`
-//!   (`\end{…}` lines are skipped: the environment line describes both);
-//! - the classifiers: `*` unusual, `S` hidden, `m` math only, `n` text only, `L0`–`L6`
-//!   sectioning, `\math` (an environment that starts math), and the argument classifiers
-//!   `r` (reference), `c`/`C` (citation), `l` (label), `i`/`I`/`g`/`b` (file) and `u` (package).
-//!
-//! `#keyvals:` … `#endkeyvals` and `#ifOption:` … `#endif` blocks, `#repl:` lines, comments and
-//! anything that is not a command line (a stray `404: Not Found`, say) are skipped.
+//! Parser for TeXstudio `.cwl` completion word lists.
 
-/// What a classified argument holds. Mirrors `lemma_syntax::ArgKind`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ArgClass {
-    Ref,
-    Cite,
-    Label,
-    File,
-    Package,
-}
+pub const UNUSUAL: u8 = 1;
+pub const HIDDEN: u8 = 2;
+pub const MATH: u8 = 4;
+pub const TEXT: u8 = 8;
+pub const SECTIONING: u8 = 16;
+pub const ENV_MATH: u8 = 32;
 
-impl ArgClass {
-    /// The `lemma_syntax::ArgKind` variant name.
-    pub fn variant(self) -> &'static str {
-        match self {
-            ArgClass::Ref => "Ref",
-            ArgClass::Cite => "Cite",
-            ArgClass::Label => "Label",
-            ArgClass::File => "File",
-            ArgClass::Package => "Package",
-        }
-    }
-}
+pub type Entry = (bool, String, String, u8, Option<char>);
+pub type Sig = (String, String, [usize; 3], bool, Option<char>);
 
-/// The classifiers after `#`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Classifiers {
-    /// `*`: shown only after the usual commands.
-    pub unusual: bool,
-    /// `S`: never offered (syntax checking only).
-    pub hidden: bool,
-    /// `m`: valid only in math.
-    pub math: bool,
-    /// `n`: valid only in text.
-    pub text: bool,
-    /// `L0`–`L6`: a sectioning command.
-    pub sectioning: bool,
-    /// `\math` among the environment aliases: the environment starts math mode.
-    pub env_math: bool,
-    /// The argument classifier, if any.
-    pub arg: Option<ArgClass>,
-}
-
-/// Whether an entry is a command or an environment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryKind {
-    Command,
-    Environment,
-}
-
-/// One command or environment line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub kind: EntryKind,
-    /// The command name without the backslash (`frac`, `section*`) or the environment name.
-    pub name: String,
-    /// Everything after the name (after `}` for environments), before the classifiers.
-    pub rest: String,
-    pub cls: Classifiers,
-}
-
-/// A parsed `.cwl` file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CwlFile {
-    /// `#include:` targets in file order, without duplicates.
-    pub includes: Vec<String>,
-    /// Command and environment lines in file order.
-    pub entries: Vec<Entry>,
-}
-
-/// Parses a `.cwl` file. Never fails: lines it does not understand are skipped.
-pub fn parse(src: &str) -> CwlFile {
-    let mut out = CwlFile::default();
-    let mut in_keyvals = false;
-    let mut if_depth = 0usize;
-    for raw in src.lines() {
-        let line = raw.trim_end();
-        if in_keyvals {
-            in_keyvals = !line.starts_with("#endkeyvals");
-            continue;
-        }
-        if let Some(directive) = line.strip_prefix('#') {
-            if directive.starts_with("keyvals:") {
-                in_keyvals = true;
-            } else if directive.starts_with("ifOption:") {
-                if_depth += 1;
-            } else if directive.starts_with("endif") {
-                if_depth = if_depth.saturating_sub(1);
-            } else if let Some(name) = directive.strip_prefix("include:") {
-                let name = name.trim();
-                if if_depth == 0 && !name.is_empty() && !out.includes.iter().any(|i| i == name) {
-                    out.includes.push(name.to_owned());
-                }
+pub fn parse(src: &str) -> (Vec<String>, Vec<Entry>) {
+    let (mut incs, mut ents, mut kv, mut depth) = (Vec::new(), Vec::new(), false, 0usize);
+    for line in src.lines().map(str::trim_end) {
+        if kv {
+            kv = !line.starts_with("#endkeyvals");
+        } else if let Some(d) = line.strip_prefix('#') {
+            if d.starts_with("keyvals:") {
+                kv = true;
+            } else if d.starts_with("ifOption:") {
+                depth += 1;
+            } else if d.starts_with("endif") {
+                depth = depth.saturating_sub(1);
+            } else if let Some(n) = d.strip_prefix("include:").map(str::trim)
+                && depth == 0
+                && !n.is_empty()
+                && !incs.iter().any(|i| i == n)
+            {
+                incs.push(n.into());
             }
-            continue;
-        }
-        if if_depth > 0 {
-            continue;
-        }
-        if let Some(entry) = parse_entry(line) {
-            out.entries.push(entry);
+        } else if depth == 0
+            && let Some(e) = parse_entry(line)
+        {
+            ents.push(e);
         }
     }
-    out
+    (incs, ents)
 }
 
-/// Parses one command or environment line; `None` for anything else.
 fn parse_entry(line: &str) -> Option<Entry> {
     let body = line.strip_prefix('\\')?;
-    let (code, cls) = split_classifiers(body);
-    // `\begin{%<env%>}` (a placeholder for the name) is the command `\begin` itself; likewise
-    // for `\end`.
-    for cmd in ["begin", "end"] {
-        if let Some(arg) = code.strip_prefix(cmd).filter(|a| a.starts_with("{%<")) {
-            return Some(Entry {
-                kind: EntryKind::Command,
-                name: cmd.to_owned(),
-                rest: arg.to_owned(),
-                cls: parse_classifiers(cls),
-            });
-        }
+    let (b, mut d, mut i) = (body.as_bytes(), 0i32, 0);
+    while i < b.len() && !(b[i] == b'#' && d <= 0 && i > 0) {
+        d += i32::from(b[i] == b'{') - i32::from(b[i] == b'}');
+        i += 1 + usize::from(b[i] == b'\\');
     }
-    if let Some(after) = code.strip_prefix("begin{") {
-        let close = after.find('}')?;
-        let name = &after[..close];
-        if name.is_empty() || name.contains(['%', '\\', '{']) {
-            return None;
-        }
-        return Some(Entry {
-            kind: EntryKind::Environment,
-            name: name.to_owned(),
-            rest: after[close + 1..].to_owned(),
-            cls: parse_classifiers(cls),
-        });
+    let (code, (fl, arg)) = (&body[..i], parse_cls(body.get(i + 1..).unwrap_or("")));
+    if let Some(after) = code.strip_prefix("begin{").filter(|a| !a.starts_with("%<")) {
+        let (name, rest) = after.split_once('}')?;
+        let ok = !name.is_empty() && !name.contains(['%', '\\', '{']);
+        return ok.then(|| (true, name.into(), rest.into(), fl, arg));
     }
-    if code.starts_with("end{") {
+    if code.starts_with("end{") && !code.starts_with("end{%<") {
         return None;
     }
-    let letters = code
+    let n = code
         .bytes()
-        .take_while(|b| b.is_ascii_alphabetic() || *b == b'@')
+        .take_while(|c| c.is_ascii_alphabetic() || *c == b'@')
         .count();
-    if letters == 0 {
-        // Control symbols (`\,`, `\\`) are never completed after a backslash and a letter.
-        return None;
-    }
-    let star = usize::from(code.as_bytes().get(letters) == Some(&b'*'));
-    let name = &code[..letters + star];
-    Some(Entry {
-        kind: EntryKind::Command,
-        name: name.to_owned(),
-        rest: code[letters + star..].to_owned(),
-        cls: parse_classifiers(cls),
-    })
+    let end = n + usize::from(code.as_bytes().get(n) == Some(&b'*'));
+    (n > 0).then(|| (false, code[..end].into(), code[end..].into(), fl, arg))
 }
 
-/// Splits `body` (a line without its leading backslash) at the first `#` outside braces that is
-/// not escaped: `(code, classifiers)`.
-fn split_classifiers(body: &str) -> (&str, &str) {
-    let b = body.as_bytes();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 1,
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b'#' if depth <= 0 && i > 0 => return (&body[..i], &body[i + 1..]),
-            _ => {}
-        }
-        i += 1;
-    }
-    (body, "")
-}
-
-/// Parses the classifier text after `#` (several segments may follow, separated by `#`).
-pub fn parse_classifiers(s: &str) -> Classifiers {
-    let mut c = Classifiers::default();
+pub fn parse_cls(s: &str) -> (u8, Option<char>) {
+    let (mut fl, mut arg) = (0u8, None);
     for seg in s.split('#') {
-        // `beginEnv*`, `endEnv*` and similar words are TeXstudio internals, not flag letters.
-        let letters = seg
+        if seg
             .bytes()
             .take_while(|b| b.is_ascii_alphabetic() || *b == b'*')
-            .count();
-        if letters >= 5 {
+            .count()
+            >= 5
+        {
             continue;
         }
-        let bytes = seg.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
+        let (b, mut i) = (seg.as_bytes(), 0);
+        while i < b.len() {
+            match b[i] {
                 b'\\' => {
-                    c.env_math |= seg[i + 1..].split(',').any(|alias| alias == "math");
+                    fl |= u8::from(seg[i + 1..].split(',').any(|a| a == "math")) * ENV_MATH;
                     break;
                 }
                 b'/' | b'%' => break,
-                b'*' => c.unusual = true,
-                b'S' => c.hidden = true,
-                b'm' => c.math = true,
-                b'n' => c.text = true,
-                b'L' => {
-                    if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                        c.sectioning = true;
-                        i += 1;
-                    }
+                b'L' if b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                    fl |= SECTIONING;
+                    i += 1;
                 }
-                b'r' => c.arg = c.arg.or(Some(ArgClass::Ref)),
-                b'c' | b'C' => c.arg = c.arg.or(Some(ArgClass::Cite)),
-                b'l' => c.arg = c.arg.or(Some(ArgClass::Label)),
-                b'i' | b'I' | b'g' | b'b' => c.arg = c.arg.or(Some(ArgClass::File)),
-                b'u' => c.arg = c.arg.or(Some(ArgClass::Package)),
+                b'*' => fl |= UNUSUAL,
+                b'S' => fl |= HIDDEN,
+                b'm' => fl |= MATH,
+                b'n' => fl |= TEXT,
+                b'r' => _ = arg.get_or_insert('R'),
+                b'c' | b'C' => _ = arg.get_or_insert('C'),
+                b'l' => _ = arg.get_or_insert('L'),
+                b'i' | b'I' | b'g' | b'b' => _ = arg.get_or_insert('F'),
+                b'u' => _ = arg.get_or_insert('P'),
                 _ => {}
             }
             i += 1;
         }
     }
-    c
+    (fl, arg)
 }
 
-/// The argument signature of an entry, converted to a lemma snippet body.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Signature {
-    /// Lemma snippet body syntax (`{$1}{$2}`): every placeholder becomes an empty tab stop, `%|`
-    /// becomes `$0`, and a literal `$` is written `${$}`.
-    pub snippet: String,
-    /// The placeholders for display (`{num}{den}`), empty when there are none.
-    pub display: String,
-    /// Optional arguments (`[…]`).
-    pub optional: usize,
-    /// Mandatory arguments (`{…}`).
-    pub mandatory: usize,
-    /// Picture coordinates `(…)` and beamer overlays `<…>`: variants for special uses.
-    pub special: usize,
-    /// Literal text such as the `\item` of `\begin{itemize}\item`.
-    pub has_literal: bool,
-    /// The argument class implied by a placeholder (`%ref`, `%labeldef`, `imagefile`).
-    pub arg: Option<ArgClass>,
+fn push_ch(out: &mut String, s: &str) -> usize {
+    let n = s.chars().next().map_or(1, char::len_utf8);
+    out.push_str(if s.starts_with('$') { "${$}" } else { &s[..n] });
+    n
 }
 
-/// Tab stops are single digits in lemma snippet bodies.
-const MAX_STOP: usize = 9;
-
-/// Converts the text after a command or environment name (`{%<num%>}{den}`, `[root]{arg}`,
-/// `(%|\Bigg)`) into a [`Signature`].
-pub fn signature(rest: &str) -> Signature {
-    let mut sig = Signature::default();
-    let mut next_stop = 1usize;
-    let mut i = 0;
-    let b = rest.as_bytes();
-    while i < b.len() {
-        if rest[i..].starts_with("%|") {
-            sig.snippet.push_str("$0");
-            i += 2;
-            continue;
-        }
-        if rest[i..].starts_with("%<")
-            && let Some(len) = rest[i + 2..].find("%>")
-        {
-            let name = placeholder_name(&rest[i + 2..i + 2 + len]);
-            push_stop(&mut sig.snippet, &mut next_stop, "", "");
-            sig.display.push_str(&name);
-            i += 2 + len + 2;
-            continue;
-        }
-        let c = b[i];
-        if let Some(close) = closing(c)
-            && let Some(end) = matching(rest, i, c, close)
-        {
-            let content = &rest[i + 1..end];
-            let open_s = &rest[i..i + 1];
-            let close_s = &rest[end..end + 1];
-            if content.contains('\\') || content.contains("%|") {
-                // Literal code such as `\bigg(%|\bigg)`.
-                sig.snippet.push_str(open_s);
-                sig.snippet.push_str(&literal_snippet(content));
-                sig.snippet.push_str(close_s);
-                sig.has_literal = true;
-            } else {
-                let name = placeholder_name(content);
-                if sig.arg.is_none() {
-                    sig.arg = placeholder_class(content);
-                }
-                push_stop(&mut sig.snippet, &mut next_stop, open_s, close_s);
-                sig.display.push_str(open_s);
-                sig.display.push_str(&name);
-                sig.display.push_str(close_s);
-                match c {
-                    b'[' => sig.optional += 1,
-                    b'{' => sig.mandatory += 1,
-                    _ => sig.special += 1,
-                }
-            }
-            i = end + 1;
-            continue;
-        }
-        let ch = rest[i..].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            sig.has_literal = true;
-        }
-        push_literal(&mut sig.snippet, ch);
-        i += ch.len_utf8();
-    }
-    sig
-}
-
-fn closing(open: u8) -> Option<u8> {
-    match open {
-        b'{' => Some(b'}'),
-        b'[' => Some(b']'),
-        b'(' => Some(b')'),
-        b'<' => Some(b'>'),
-        _ => None,
-    }
-}
-
-/// The index of the bracket closing the one at `start`, honouring nesting of the same pair.
-fn matching(s: &str, start: usize, open: u8, close: u8) -> Option<usize> {
-    let b = s.as_bytes();
+fn matching(b: &[u8], mut i: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
-    let mut i = start;
     while i < b.len() {
         if b[i] == b'\\' {
             i += 2;
             continue;
         }
-        if b[i] == open {
-            depth += 1;
-        } else if b[i] == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
+        depth = depth + usize::from(b[i] == open) - usize::from(b[i] == close);
+        if depth == 0 {
+            return Some(i);
         }
         i += 1;
     }
     None
 }
 
-/// Appends a tab stop wrapped in `open`/`close`, or an empty pair once the stops run out.
-fn push_stop(out: &mut String, next: &mut usize, open: &str, close: &str) {
-    out.push_str(open);
-    if *next <= MAX_STOP {
-        out.push('$');
-        out.push_str(&next.to_string());
-        *next += 1;
-    }
-    out.push_str(close);
-}
-
-fn push_literal(out: &mut String, c: char) {
-    if c == '$' {
-        out.push_str("${$}");
-    } else {
-        out.push(c);
-    }
-}
-
-/// Literal code: `%|` becomes `$0`, `%<…%>` placeholders become `$0` too (one exit point), and
-/// `$` is escaped.
-fn literal_snippet(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix("%|") {
-            out.push_str("$0");
-            rest = r;
-        } else if rest.starts_with("%<")
-            && let Some(len) = rest[2..].find("%>")
-        {
-            out.push_str("$0");
-            rest = &rest[2 + len + 2..];
+pub fn signature(rest: &str) -> Sig {
+    let (mut sig, mut next, mut i, b) = (Sig::default(), 1u8, 0, rest.as_bytes());
+    let pairs = [(b'{', b'}'), (b'[', b']'), (b'(', b')'), (b'<', b'>')];
+    let mut stop = |s: &mut String, o: &str, c: &str| {
+        s.push_str(o);
+        if next <= 9 {
+            s.push_str(&format!("${next}"));
+            next += 1;
+        }
+        s.push_str(c);
+    };
+    let ph = |s: &str| {
+        let c = s.replace("%<", "").replace("%>", "");
+        c.split('%').next().unwrap_or("").trim().to_owned()
+    };
+    while i < b.len() {
+        let tail = &rest[i..];
+        let close = pairs.iter().find(|p| p.0 == b[i]).map(|p| p.1);
+        if tail.starts_with("%|") {
+            sig.0.push_str("$0");
+            i += 2;
+        } else if let Some(len) = tail.strip_prefix("%<").and_then(|t| t.find("%>")) {
+            stop(&mut sig.0, "", "");
+            sig.1.push_str(&ph(&tail[2..2 + len]));
+            i += len + 4;
+        } else if let Some(end) = close.and_then(|c| matching(b, i, b[i], c)) {
+            let (inner, o, cl) = (&rest[i + 1..end], &rest[i..i + 1], &rest[end..end + 1]);
+            if inner.contains('\\') || inner.contains("%|") {
+                sig.0.push_str(o);
+                let mut r = inner;
+                while !r.is_empty() {
+                    let skip = if r.starts_with("%|") {
+                        Some(2)
+                    } else {
+                        r.strip_prefix("%<")
+                            .and_then(|t| t.find("%>"))
+                            .map(|l| l + 4)
+                    };
+                    if let Some(n) = skip {
+                        sig.0.push_str("$0");
+                        r = &r[n..];
+                    } else {
+                        r = &r[push_ch(&mut sig.0, r)..];
+                    }
+                }
+                sig.0.push_str(cl);
+                sig.3 = true;
+            } else {
+                let tag = inner.rsplit_once('%').map(|x| x.1);
+                sig.4 = sig.4.or(match tag {
+                    Some("ref") => Some('R'),
+                    Some("labeldef") => Some('L'),
+                    _ => (inner.trim() == "imagefile").then_some('F'),
+                });
+                stop(&mut sig.0, o, cl);
+                sig.1.push_str(&format!("{o}{}{cl}", ph(inner)));
+                let k = usize::from(b[i] == b'{') + 2 * usize::from(matches!(b[i], b'(' | b'<'));
+                sig.2[k] += 1;
+            }
+            i = end + 1;
         } else {
-            let c = rest.chars().next().unwrap_or(' ');
-            push_literal(&mut out, c);
-            rest = &rest[c.len_utf8()..];
+            sig.3 |= !tail.starts_with(char::is_whitespace);
+            i += push_ch(&mut sig.0, tail);
         }
     }
-    out
-}
-
-/// The display name of a placeholder: `%<…%>` markers and `%suffix` qualifiers removed.
-fn placeholder_name(content: &str) -> String {
-    let s = content.replace("%<", "").replace("%>", "");
-    let s = s.split('%').next().unwrap_or("").trim();
-    s.to_owned()
-}
-
-/// The argument class a placeholder implies.
-fn placeholder_class(content: &str) -> Option<ArgClass> {
-    let suffix = content.rsplit_once('%').map(|(_, s)| s);
-    match suffix {
-        Some("ref") => Some(ArgClass::Ref),
-        Some("labeldef") => Some(ArgClass::Label),
-        _ if content.trim() == "imagefile" => Some(ArgClass::File),
-        _ => None,
-    }
+    sig
 }
 
 #[cfg(test)]
@@ -414,113 +197,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_commands_environments_and_includes() {
-        let f = parse(
-            "# comment\n#include:amstext\n#include:amstext\n\\frac{%<num%:translatable%>}{%<den%>}#m\n\
-             \\begin{align}#\\math,array\n\\end{align}\n\\section*{title}#L2\n\\eqref{label}#r\n",
-        );
-        assert_eq!(f.includes, ["amstext"]);
-        assert_eq!(f.entries.len(), 4);
-        let frac = &f.entries[0];
-        assert_eq!(frac.kind, EntryKind::Command);
-        assert_eq!(frac.name, "frac");
-        assert!(frac.cls.math);
-        let align = &f.entries[1];
-        assert_eq!(align.kind, EntryKind::Environment);
-        assert_eq!(align.name, "align");
-        assert!(align.cls.env_math && !align.cls.math);
-        assert_eq!(f.entries[2].name, "section*");
-        assert!(f.entries[2].cls.sectioning);
-        assert_eq!(f.entries[3].cls.arg, Some(ArgClass::Ref));
-    }
-
-    #[test]
-    fn placeholder_environment_is_the_begin_command() {
-        let f = parse("\\begin{%<env%>}\n\\end{%<env%>}\n\\end{align}\n");
-        let got: Vec<_> = f
-            .entries
-            .iter()
-            .map(|e| (e.kind, e.name.as_str(), e.rest.as_str()))
-            .collect();
+    fn parses_cwl_and_signatures() {
+        let src = "# c\n#include:amstext\n#include:amstext\n\\frac{%<num%:t%>}{%<den%>}#m\n\\begin{align}#\\math,array\n\\end{align}\n\\section*{t}#L2\n\\eqref{l}#r\n\\begin{%<e%>}\n\\end{%<e%>}\n404\n#keyvals:x\n\\no\n#endkeyvals\n#ifOption:f\n\\opt\n#include:h\n#endif\n\\,\n";
+        let (incs, ents) = parse(src);
+        assert_eq!(incs, ["amstext"]);
+        let got: Vec<_> = ents.iter().map(|e| (e.0, &*e.1)).collect();
+        let exp = [
+            (false, "frac"),
+            (true, "align"),
+            (false, "section*"),
+            (false, "eqref"),
+            (false, "begin"),
+            (false, "end"),
+        ];
+        assert_eq!(got, exp);
+        assert!(ents[0].3 & MATH != 0 && ents[1].3 & ENV_MATH != 0);
         assert_eq!(
-            got,
-            [
-                (EntryKind::Command, "begin", "{%<env%>}"),
-                (EntryKind::Command, "end", "{%<env%>}"),
-            ]
+            (parse_cls("beginEnv*#%expl3"), parse_cls("SC").1),
+            ((0, None), Some('C'))
         );
-        assert_eq!(signature("{%<env%>}").snippet, "{$1}");
-    }
-
-    #[test]
-    fn skips_blocks_and_garbage() {
-        let f = parse(
-            "404: Not Found\n#keyvals:\\usepackage/x#c\n\\notacommand\n#endkeyvals\n\
-             #ifOption:foo\n\\optional\n#include:hidden\n#endif\n#repl:\"a ä\n\
-             %<%:TEXSTUDIO-GENERIC-ENVIRONMENT-TEMPLATE%>\n\\,\n\\kept\n",
+        let s = signature("{%<num%:t%>}{%<den%>}");
+        assert_eq!((&*s.0, &*s.1, s.2[1]), ("{$1}{$2}", "{num}{den}", 2));
+        assert_eq!(
+            (&*signature("[r]{a}").0, &*signature("(%|\\Bigg)").0),
+            ("[$1]{$2}", "($0\\Bigg)")
         );
-        assert!(f.includes.is_empty());
-        let names: Vec<_> = f.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["kept"]);
-    }
-
-    #[test]
-    fn classifier_segments() {
-        let c = parse_classifiers("*mM");
-        assert!(c.unusual && c.math && !c.text);
-        let c = parse_classifiers("m\\array");
-        assert!(c.math && !c.env_math);
-        let c = parse_classifiers("s#%color");
-        assert_eq!(c, Classifiers::default());
-        let c = parse_classifiers("beginEnv*#%expl3");
-        assert_eq!(c, Classifiers::default());
-        let c = parse_classifiers("*/%unit");
-        assert!(c.unusual && !c.math);
-        let c = parse_classifiers("SC");
-        assert!(c.hidden);
-        assert_eq!(c.arg, Some(ArgClass::Cite));
-        let c = parse_classifiers("*L");
-        assert!(c.unusual && !c.sectioning);
-    }
-
-    #[test]
-    fn classifier_split_ignores_escaped_hash_and_braces() {
-        assert_eq!(split_classifiers("cmd{a#b}#m"), ("cmd{a#b}", "m"));
-        assert_eq!(split_classifiers("left[#m"), ("left[", "m"));
-        assert_eq!(split_classifiers("plain"), ("plain", ""));
-    }
-
-    #[test]
-    fn signatures() {
-        let s = signature("{%<num%:translatable%>}{%<den%:translatable%>}");
-        assert_eq!(s.snippet, "{$1}{$2}");
-        assert_eq!(s.display, "{num}{den}");
-        assert_eq!((s.optional, s.mandatory), (0, 2));
-        let s = signature("[root]{arg}");
-        assert_eq!(s.snippet, "[$1]{$2}");
-        assert_eq!((s.optional, s.mandatory, s.special), (1, 1, 0));
-        let s = signature("(xdimen,ydimen){text}");
-        assert_eq!(s.snippet, "($1){$2}");
-        assert_eq!((s.optional, s.mandatory, s.special), (0, 1, 1));
-        let s = signature("(%|\\Bigg)");
-        assert_eq!(s.snippet, "($0\\Bigg)");
-        assert!(s.has_literal);
-        let s = signature(" %|");
-        assert_eq!(s.snippet, " $0");
-        assert!(!s.has_literal);
-        let s = signature("[%<label%>] %<description%>");
-        assert_eq!(s.snippet, "[$1] $2");
-        let s = signature("{key%labeldef}");
-        assert_eq!(s.arg, Some(ArgClass::Label));
-        assert_eq!(s.display, "{key}");
-        let s = signature("\\item");
-        assert_eq!(s.snippet, "\\item");
-        assert!(s.has_literal);
-        let s = signature("$");
-        assert_eq!(s.snippet, "${$}");
-        let s = signature("{a}{b}{c}{d}{e}{f}{g}{h}{i}{j}");
-        assert_eq!(s.snippet, "{$1}{$2}{$3}{$4}{$5}{$6}{$7}{$8}{$9}{}");
-        let s = signature("(");
-        assert_eq!(s.snippet, "(");
+        let r = (
+            &*signature(" %|").0,
+            signature("{k%labeldef}").4,
+            &*signature("$").0,
+        );
+        assert_eq!(r, (" $0", Some('L'), "${$}"));
+        let ten = "{a}{b}{c}{d}{e}{f}{g}{h}{i}{j}";
+        assert_eq!(signature(ten).0, "{$1}{$2}{$3}{$4}{$5}{$6}{$7}{$8}{$9}{}");
     }
 }

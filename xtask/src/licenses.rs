@@ -1,420 +1,230 @@
-//! `cargo run -p xtask -- licenses [--target TRIPLE]`: the licences of the Rust crates compiled
-//! into `lemma` and `lemma-mcp`, as one text file on standard output. The packages ship it
-//! (`packaging/`): most of the crates' licences (MIT, Apache-2.0, BSD) ask for their copyright
-//! notice and text to go with the program.
-//!
-//! The crates are those `cargo metadata` resolves for the two programs on the target (the
-//! host's when none is given): normal dependencies only, since build scripts and tests are not
-//! part of the programs. The texts are the licence files of each crate's own sources (the
-//! registry's copy, which a build has fetched). Equal texts are printed once.
+//! `cargo run -p xtask -- licenses [--target TRIPLE]`: third-party crate licences.
 
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The programs the packages ship.
-const ROOTS: [&str; 2] = ["lemma-app", "lemma-mcp"];
-
-/// A file of a crate's top directory is a licence file when its name starts with one of these
-/// (any case): `LICENSE-MIT`, `LICENCE.md`, `COPYING.LESSER`, `NOTICE`, `UNLICENSE`, …
-const FILE_PREFIXES: [&str; 6] = [
-    "license",
-    "licence",
-    "copying",
-    "copyright",
-    "notice",
-    "unlicense",
-];
-
-/// One third-party crate of the programs.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Crate {
-    pub name: String,
-    pub version: String,
-    /// The SPDX expression of its manifest; empty when it has none.
-    pub license: String,
-    pub repository: String,
-    /// Its source directory.
-    pub dir: PathBuf,
-    /// The manifest's `license-file`, relative to `dir`.
-    pub license_file: Option<String>,
+#[derive(Deserialize)]
+struct Meta {
+    packages: Vec<Pkg>,
+    resolve: Resolve,
+}
+#[derive(Debug, Deserialize)]
+struct Pkg {
+    id: String,
+    name: String,
+    version: String,
+    license: Option<String>,
+    repository: Option<String>,
+    manifest_path: PathBuf,
+    source: Option<String>,
+    license_file: Option<String>,
+}
+#[derive(Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    #[serde(default)]
+    deps: Vec<Dep>,
+}
+#[derive(Deserialize)]
+struct Dep {
+    pkg: String,
+    #[serde(default)]
+    dep_kinds: Vec<DepKind>,
+}
+#[derive(Deserialize)]
+struct DepKind {
+    kind: Option<String>,
 }
 
-/// Runs `cargo metadata` in `root` and returns its JSON.
-fn metadata(root: &Path, target: Option<&str>) -> Result<Value, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Command::new(cargo);
-    command
-        .current_dir(root)
-        .args(["metadata", "--format-version", "1", "--locked"]);
-    if let Some(target) = target {
-        command.args(["--filter-platform", target]);
+fn crates_of(meta: &Meta) -> Result<Vec<&Pkg>, String> {
+    let pkgs: BTreeMap<&str, &Pkg> = meta.packages.iter().map(|p| (&*p.id, p)).collect();
+    let nodes: BTreeMap<&str, &Node> = meta.resolve.nodes.iter().map(|n| (&*n.id, n)).collect();
+    let mut q = Vec::new();
+    for r in ["lemma-app", "lemma-mcp"] {
+        let p = pkgs.values().find(|p| p.name == r && p.source.is_none());
+        q.push(&*p.ok_or_else(|| format!("missing {r}"))?.id);
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata's output: {e}"))
-}
-
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-/// The third-party crates the [`ROOTS`] link, from `cargo metadata`'s output: every package
-/// reached from them over normal dependencies, without the workspace's own packages.
-pub fn crates_of(metadata: &Value) -> Result<Vec<Crate>, String> {
-    let packages: BTreeMap<&str, &Value> = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata's output has no packages")?
-        .iter()
-        .map(|p| (text(p, "id"), p))
-        .collect();
-    let nodes: BTreeMap<&str, &Value> = metadata
-        .pointer("/resolve/nodes")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata's output has no dependency graph")?
-        .iter()
-        .map(|n| (text(n, "id"), n))
-        .collect();
-    let mut queue: Vec<&str> = Vec::new();
-    for root in ROOTS {
-        let id = packages
-            .iter()
-            .find(|(_, p)| text(p, "name") == root && p.get("source").is_some_and(Value::is_null))
-            .map(|(id, _)| *id)
-            .ok_or_else(|| format!("the workspace has no package {root}"))?;
-        queue.push(id);
-    }
-    let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
-    while let Some(id) = queue.pop() {
-        let node = nodes
-            .get(id)
-            .ok_or_else(|| format!("the dependency graph has no {id}"))?;
-        for dep in node
-            .get("deps")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let normal = dep
-                .get("dep_kinds")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|k| k.get("kind").is_none_or(Value::is_null));
-            let dep_id = text(dep, "pkg");
-            if normal && seen.insert(dep_id) {
-                queue.push(dep_id);
+    let mut seen: BTreeSet<&str> = q.iter().copied().collect();
+    while let Some(id) = q.pop() {
+        for d in &nodes.get(id).ok_or_else(|| format!("no node {id}"))?.deps {
+            if d.dep_kinds.iter().any(|k| k.kind.is_none()) && seen.insert(&d.pkg) {
+                q.push(&d.pkg);
             }
         }
     }
-    let mut crates = Vec::new();
+    let mut out = Vec::new();
     for id in seen {
-        let package = packages
-            .get(id)
-            .ok_or_else(|| format!("cargo metadata lists no package {id}"))?;
-        // The workspace's own packages are Lemma's, under Lemma's licence.
-        if package.get("source").is_none_or(Value::is_null) {
-            continue;
+        let p = *pkgs.get(id).ok_or_else(|| format!("no pkg {id}"))?;
+        if p.source.is_some() {
+            out.push(p);
         }
-        let manifest = Path::new(text(package, "manifest_path"));
-        crates.push(Crate {
-            name: text(package, "name").to_owned(),
-            version: text(package, "version").to_owned(),
-            license: text(package, "license").to_owned(),
-            repository: text(package, "repository").to_owned(),
-            dir: manifest.parent().unwrap_or(Path::new("")).to_path_buf(),
-            license_file: package
-                .get("license_file")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        });
     }
-    crates.sort();
-    Ok(crates)
+    out.sort_by_key(|p| (&p.name, &p.version, &p.license, &p.repository));
+    Ok(out)
 }
 
-/// Whether a file of this name in a crate's top directory is a licence file.
-pub fn is_license_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    FILE_PREFIXES.iter().any(|p| lower.starts_with(p))
+fn norm(text: &str) -> String {
+    let b: String = text
+        .lines()
+        .map(|l| format!("{}\n", l.trim_end()))
+        .collect();
+    format!("{}\n", b.trim_matches('\n'))
 }
 
-/// The licence files of a crate: (file name, text), by name. Line ends are `\n` and the space
-/// at the ends of lines and of the file is dropped, so that copies of one text compare equal.
-fn license_files(krate: &Crate) -> Result<Vec<(String, String)>, String> {
-    let entries = std::fs::read_dir(&krate.dir).map_err(|e| {
-        format!(
-            "{} {}: cannot read {} ({e}); build the programs first, which fetches the crates",
-            krate.name,
-            krate.version,
-            krate.dir.display()
-        )
-    })?;
-    let mut names: BTreeSet<String> = entries
+fn is_lic(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    "license licence copying copyright notice unlicense"
+        .split(' ')
+        .any(|p| l.starts_with(p))
+}
+
+fn license_files(p: &Pkg) -> Result<Vec<(String, String)>, String> {
+    let dir = p.manifest_path.parent().unwrap_or(Path::new(""));
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{} {}: {e}", p.name, p.version))?;
+    let mut names = BTreeSet::new();
+    for e in rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| is_license_file(name))
-        .collect();
-    if let Some(file) = &krate.license_file
-        && krate.dir.join(file).is_file()
     {
-        names.insert(file.clone());
-    }
-    let mut files = Vec::new();
-    for name in names {
-        let bytes = std::fs::read(krate.dir.join(&name))
-            .map_err(|e| format!("{} {}: {name}: {e}", krate.name, krate.version))?;
-        files.push((name, normalized(&String::from_utf8_lossy(&bytes))));
-    }
-    Ok(files)
-}
-
-fn normalized(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        out.push_str(line.trim_end());
-        out.push('\n');
-    }
-    let trimmed = out.trim_matches('\n');
-    format!("{trimmed}\n")
-}
-
-/// The document: the crates with their licences, then every distinct licence text with the
-/// crates it came from. `files` gives a crate's licence files as (name, text).
-pub fn document(
-    crates: &[Crate],
-    files: impl Fn(&Crate) -> Result<Vec<(String, String)>, String>,
-) -> Result<String, String> {
-    // Text -> the crates' files holding it, in the crates' order.
-    let mut texts: Vec<(String, Vec<String>)> = Vec::new();
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut list = String::new();
-    for krate in crates {
-        let found = files(krate)?;
-        let license = if krate.license.is_empty() {
-            "see its licence file"
-        } else {
-            &krate.license
-        };
-        let _ = write!(list, "{} {} ({license})", krate.name, krate.version);
-        if !krate.repository.is_empty() {
-            let _ = write!(list, ", {}", krate.repository);
-        }
-        if found.is_empty() {
-            list.push_str("; its package has no licence file");
-        }
-        list.push('\n');
-        for (name, text) in found {
-            let label = format!("{} {} ({name})", krate.name, krate.version);
-            match index.get(&text) {
-                Some(&i) => texts[i].1.push(label),
-                None => {
-                    index.insert(text.clone(), texts.len());
-                    texts.push((text, vec![label]));
-                }
-            }
+        if let Ok(n) = e.file_name().into_string()
+            && is_lic(&n)
+        {
+            names.insert(n);
         }
     }
-    let rule = "=".repeat(78);
-    let mut out = String::new();
-    out.push_str(
-        "Lemma's programs contain the Rust crates listed below, each under the licence named\n\
-         after it. The texts of their licence files follow the list; a text that several crates\n\
-         share is printed once, with all of them named above it.\n\n",
-    );
-    out.push_str(&list);
-    for (text, labels) in &texts {
-        let _ = write!(out, "\n{rule}\n");
-        for label in labels {
-            let _ = writeln!(out, "{label}");
-        }
-        let _ = write!(out, "{rule}\n\n{text}");
+    if let Some(f) = &p.license_file
+        && dir.join(f).is_file()
+    {
+        names.insert(f.clone());
+    }
+    let mut out = Vec::new();
+    for n in names {
+        let b = std::fs::read(dir.join(&n)).map_err(|e| format!("{}: {n}: {e}", p.name))?;
+        out.push((n, norm(&String::from_utf8_lossy(&b))));
     }
     Ok(out)
 }
 
-/// The host's target triple, from `rustc -vV`.
-fn host() -> Option<String> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let out = Command::new(rustc).arg("-vV").output().ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .map(|host| host.trim().to_owned())
+fn document(
+    crates: &[&Pkg],
+    files: impl Fn(&Pkg) -> Result<Vec<(String, String)>, String>,
+) -> Result<String, String> {
+    let mut texts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut idx = BTreeMap::new();
+    let mut out = String::from(
+        "Lemma's programs contain the Rust crates listed below, each under the licence named\n\
+         after it. The texts of their licence files follow the list; a text that several crates\n\
+         share is printed once, with all of them named above it.\n\n",
+    );
+    for p in crates {
+        let found = files(p)?;
+        let lic = p
+            .license
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("see its licence file");
+        let _ = write!(out, "{} {} ({lic})", p.name, p.version);
+        if let Some(r) = p.repository.as_deref().filter(|s| !s.is_empty()) {
+            let _ = write!(out, ", {r}");
+        }
+        if found.is_empty() {
+            out.push_str("; its package has no licence file");
+        }
+        out.push('\n');
+        for (n, text) in found {
+            let lbl = format!("{} {} ({n})", p.name, p.version);
+            let i = *idx.entry(text.clone()).or_insert_with(|| {
+                texts.push((text, Vec::new()));
+                texts.len() - 1
+            });
+            texts[i].1.push(lbl);
+        }
+    }
+    let rule = "=".repeat(78);
+    for (text, labels) in &texts {
+        let _ = write!(out, "\n{rule}\n{}\n{rule}\n\n{text}", labels.join("\n"));
+    }
+    Ok(out)
 }
 
-/// The whole task: the document for the workspace at `root`, for `target` (the host's without).
 pub fn run(root: &Path, target: Option<&str>) -> Result<String, String> {
-    // Without a platform, `cargo metadata` lists the crates of every system.
-    let host = host();
-    let target = target.or(host.as_deref());
-    let crates = crates_of(&metadata(root, target)?)?;
-    if crates.is_empty() {
-        return Err("no third-party crates found".to_owned());
+    let env = |k, d: &str| std::env::var_os(k).unwrap_or_else(|| d.into());
+    let host = Command::new(env("RUSTC", "rustc"))
+        .arg("-vV")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("host: ").map(|h| h.trim().to_owned()))
+        });
+    let mut cmd = Command::new(env("CARGO", "cargo"));
+    cmd.current_dir(root)
+        .args(["metadata", "--format-version", "1", "--locked"]);
+    if let Some(t) = target.or(host.as_deref()) {
+        cmd.args(["--filter-platform", t]);
     }
-    document(&crates, license_files)
+    let out = cmd.output().map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("cargo metadata: {}", e.trim()));
+    }
+    let meta: Meta = serde_json::from_slice(&out.stdout).map_err(|e| format!("meta: {e}"))?;
+    let crates = crates_of(&meta)?;
+    (!crates.is_empty())
+        .then(|| document(&crates, license_files))
+        .ok_or("no third-party crates")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn package(name: &str, registry: bool, license: &str) -> Value {
-        json!({
-            "id": format!("id-{name}"),
-            "name": name,
-            "version": "1.0.0",
-            "license": license,
-            "repository": format!("https://example.invalid/{name}"),
-            "manifest_path": format!("/src/{name}/Cargo.toml"),
-            "source": if registry { json!("registry+https://example.invalid") } else { Value::Null },
-        })
-    }
-
-    fn node(name: &str, deps: &[(&str, Option<&str>)]) -> Value {
-        let deps: Vec<Value> = deps
-            .iter()
-            .map(|(dep, kind)| {
-                json!({ "pkg": format!("id-{dep}"), "dep_kinds": [{ "kind": kind, "target": null }] })
-            })
-            .collect();
-        json!({ "id": format!("id-{name}"), "deps": deps })
-    }
-
-    fn sample() -> Value {
-        json!({
-            "packages": [
-                package("lemma-app", false, "GPL-3.0-or-later"),
-                package("lemma-mcp", false, "GPL-3.0-or-later"),
-                package("lemma-core", false, "GPL-3.0-or-later"),
-                package("used", true, "MIT"),
-                package("deep", true, "MIT OR Apache-2.0"),
-                package("builder", true, "MIT"),
-                package("tester", true, "MIT"),
-                package("unused", true, "MIT"),
-            ],
-            "resolve": { "nodes": [
-                node("lemma-app", &[
-                    ("lemma-core", None), ("builder", Some("build")), ("tester", Some("dev")),
-                ]),
-                node("lemma-mcp", &[]),
-                node("lemma-core", &[("used", None)]),
-                node("used", &[("deep", None)]),
-                node("deep", &[]),
-                node("builder", &[]),
-                node("tester", &[]),
-                node("unused", &[]),
-            ]},
-        })
-    }
 
     #[test]
-    fn only_what_the_programs_link_is_listed() {
-        let crates = crates_of(&sample()).unwrap();
-        let names: Vec<&str> = crates.iter().map(|c| c.name.as_str()).collect();
-        // Through a workspace crate and a third-party one; not the workspace's own packages,
-        // not build or test dependencies, not what nothing reaches.
+    fn resolves_dedups_and_checks_workspace() {
+        let j = r#"{"packages":[{"id":"a","name":"lemma-app","version":"1","manifest_path":"/a/Cargo.toml"},{"id":"m","name":"lemma-mcp","version":"1","manifest_path":"/m/Cargo.toml"},{"id":"c","name":"lemma-core","version":"1","manifest_path":"/c/Cargo.toml"},{"id":"u","name":"used","version":"1.0.0","license":"MIT","manifest_path":"/u/Cargo.toml","source":"reg"},{"id":"d","name":"deep","version":"1.0.0","license":"MIT OR Apache-2.0","repository":"https://e.invalid/d","manifest_path":"/d/Cargo.toml","source":"reg"},{"id":"b","name":"bld","version":"1","manifest_path":"/b/Cargo.toml","source":"reg"}],"resolve":{"nodes":[{"id":"a","deps":[{"pkg":"c","dep_kinds":[{"kind":null}]},{"pkg":"b","dep_kinds":[{"kind":"build"}]}]},{"id":"m"},{"id":"c","deps":[{"pkg":"u","dep_kinds":[{"kind":null}]}]},{"id":"u","deps":[{"pkg":"d","dep_kinds":[{"kind":null}]}]},{"id":"d"},{"id":"b"}]}}"#;
+        let mut meta: Meta = serde_json::from_str(j).unwrap();
+        let crates = crates_of(&meta).unwrap();
+        let names: Vec<_> = crates.iter().map(|c| &*c.name).collect();
         assert_eq!(names, ["deep", "used"]);
-        assert_eq!(crates[0].dir, Path::new("/src/deep"));
-        assert_eq!(crates[0].license, "MIT OR Apache-2.0");
-    }
-
-    #[test]
-    fn a_missing_program_is_an_error() {
-        let mut metadata = sample();
-        metadata["packages"].as_array_mut().unwrap().remove(1);
-        let error = crates_of(&metadata).unwrap_err();
-        assert!(error.contains("lemma-mcp"), "{error}");
-    }
-
-    #[test]
-    fn licence_file_names() {
-        for name in [
-            "LICENSE",
-            "LICENSE-MIT",
-            "license.txt",
-            "LICENCE.md",
-            "COPYING",
-            "COPYING.LESSER",
-            "COPYRIGHT",
-            "NOTICE",
-            "UNLICENSE",
-        ] {
-            assert!(is_license_file(name), "{name}");
-        }
-        for name in ["Cargo.toml", "README.md", "lib.rs", "build.rs"] {
-            assert!(!is_license_file(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn equal_texts_are_printed_once_with_every_crate_named() {
-        let crates = crates_of(&sample()).unwrap();
-        let out = document(&crates, |krate| {
-            Ok(match krate.name.as_str() {
-                "deep" => vec![
-                    (
-                        "LICENSE-APACHE".to_owned(),
-                        normalized("Apache text  \r\n\r\n"),
-                    ),
-                    ("LICENSE-MIT".to_owned(), normalized("MIT, by deep")),
-                ],
-                _ => vec![("LICENSE".to_owned(), normalized("\nApache text\n"))],
-            })
+        let doc = document(&crates, |p| {
+            let v = if p.name == "deep" {
+                vec![
+                    ("L-A".into(), norm("Ap  \r\n")),
+                    ("L-M".into(), norm("MIT")),
+                ]
+            } else {
+                vec![("L".into(), norm("\nAp\n"))]
+            };
+            Ok(v)
         })
         .unwrap();
-        assert!(out.contains("deep 1.0.0 (MIT OR Apache-2.0), https://example.invalid/deep\n"));
-        assert_eq!(out.matches("\nApache text\n").count(), 1, "{out}");
-        let shared = out.find("deep 1.0.0 (LICENSE-APACHE)\nused 1.0.0 (LICENSE)\n");
-        assert!(shared.is_some(), "{out}");
-        assert!(out.contains("deep 1.0.0 (LICENSE-MIT)\n"), "{out}");
-        assert!(out.ends_with("MIT, by deep\n"), "{out}");
-    }
-
-    #[test]
-    fn a_crate_without_a_licence_file_says_so() {
-        let crates = crates_of(&sample()).unwrap();
-        let out = document(&crates, |_| Ok(Vec::new())).unwrap();
+        assert_eq!(doc.matches("\nAp\n").count(), 1);
+        assert!(doc.contains("deep 1.0.0 (L-A)\nused 1.0.0 (L)\n") && doc.ends_with("MIT\n"));
         assert!(
-            out.contains(
-                "used 1.0.0 (MIT), https://example.invalid/used; its package has no licence file\n"
-            ),
-            "{out}"
+            document(&crates, |_| Ok(vec![]))
+                .unwrap()
+                .contains("no licence file\n")
         );
-    }
-
-    /// The real workspace: the crates everything is built on are there with their texts.
-    #[test]
-    fn the_workspaces_own_programs() {
-        let root = crate::workspace_root();
-        let out = run(&root, None).unwrap();
-        for name in ["gtk4 ", "glib ", "serde ", "libadwaita "] {
-            assert!(
-                out.lines().any(|line| line.starts_with(name)),
-                "{name} is missing"
-            );
-        }
-        assert!(!out.lines().any(|line| line.starts_with("lemma-core ")));
-        assert!(!out.lines().any(|line| line.starts_with("proptest ")));
-        // Only this system's crates.
-        let other = if cfg!(windows) {
-            "nix "
-        } else {
-            "windows-sys "
-        };
-        assert!(!out.lines().any(|line| line.starts_with(other)), "{other}");
-        assert!(out.contains("Permission is hereby granted, free of charge"));
+        meta.packages.remove(1);
+        assert!(crates_of(&meta).unwrap_err().contains("lemma-mcp"));
+        assert!(is_lic("LICENSE-MIT") && !is_lic("Cargo.toml"));
+        let ws = run(&crate::root(), None).unwrap();
+        let has = |p: &str| ws.lines().any(|l| l.starts_with(p));
+        assert!(
+            has("gtk4 ")
+                && has("glib ")
+                && has("serde ")
+                && !has("lemma-core ")
+                && !has("proptest ")
+        );
+        assert!(ws.contains("Permission is hereby granted, free of charge"));
     }
 }

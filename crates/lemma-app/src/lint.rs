@@ -1,587 +1,319 @@
-//! chktex in the Problems page. The runner and parser are
-//! `lemma_build::chktex`.
-//!
-//! - **When:** a LaTeX file (`.tex`, `.ltx`) open in an editor is linted [`DEBOUNCE`] after it
-//!   was saved (`saver::connect_saved`: user saves, build saves, agent edits, rejects) and when
-//!   an editor first shows it, so its warnings are there before the first save; again for every
-//!   linted file when `[lint]` changes. Closing its last tab removes its findings: lint
-//!   describes the open files (and costs nothing for the others). The text linted is the document's current text, piped into
-//!   chktex on the jobs thread (`gio::spawn_blocking`), one run at a time per window; the
-//!   working directory is the project root, so a project's `.chktexrc` applies.
-//! - **Where:** the warnings become [`Finding`]s of `DiagSource::Lint` on the Problems page
-//!   (their own section and filter, `diagnostics_panel`), mapped through the edits made while
-//!   chktex ran, with a soft blue wavy underline under exactly the offending characters
-//!   ([`STYLE`], below TeX errors' red and amber whole-line underlines) and a hover that names
-//!   the warning ([`HOVER_PRIORITY`]).
-//! - **Which:** `lemma_build::chktex::DEFAULT_SILENCED` (the noisiest warnings, chosen from the
-//!   fixtures and real documents) are hidden unless `[lint] enabled` lists them; `[lint]
-//!   disabled` hides more; `% chktex N` comments are chktex's own.
-//! - **Disabling a warning** (row buttons and context menu): "Disable on This Line" adds `%
-//!   chktex N` at the end of the line ([`disable_on_line`]; one undoable edit, saved when the
-//!   document had no unsaved changes); "Disable Everywhere" adds N to `[lint] disabled`
-//!   ([`disable_everywhere`], through `state.edit_config_file`, keeping comments).
-//! - `[lint] chktex = false` turns it off (findings cleared); a missing `chktex` turns it off
-//!   quietly for the window's lifetime.
-//!
-//! Hooks: [`install`] once per window; [`attach_editor`] per editor tab (called from
-//! `diagnostics_panel::attach_editor`).
+//! chktex integration in the Problems page (`lemma_build::chktex`).
 
-use crate::diagnostics_panel::{EditJournal, Finding, FindingAction, FindingStyle, Problem};
+use crate::diagnostics_panel::{
+    DiagnosticsPanel, EditJournal, Finding, FindingAction, FindingStyle, Problem,
+};
 use crate::editor::{Editor, hover};
-use crate::window::WindowState;
-use crate::workspace::normalize;
+use crate::ui::{Debouncer, SignalGroup};
+use crate::{weak_cb, window::WindowState, workspace::normalize};
 use gtk::prelude::*;
 use lemma_build::chktex::{self, LintWarning, RunError};
 use lemma_config::{ConfigValue, LintCfg};
 use lemma_core::{DiagSource, Origin};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-/// Delay between a save (or an editor showing a file) and the lint.
 pub const DEBOUNCE: Duration = Duration::from_millis(400);
-
-/// The hover of a lint underline runs before the reference and math hovers: it only answers
-/// on the few characters chktex points at.
 pub const HOVER_PRIORITY: i32 = 300;
-
-/// At most this many warnings of one file are listed.
 pub const MAX_WARNINGS_PER_FILE: usize = 200;
-
-/// The underline of lint findings: Adwaita's blue, wavy, a little transparent.
 pub const STYLE: FindingStyle = FindingStyle {
     tag: "lemma-lint",
     color: (0.21, 0.52, 0.89, 0.85),
 };
+const DARK: (f32, f32, f32, f32) = (0.38, 0.63, 0.92, 0.92);
 
-/// Brighter Adwaita blue for lint underlines on dark editors.
-const DARK_COLOR: (f32, f32, f32, f32) = (0.38, 0.63, 0.92, 0.92);
-
-fn style_for_dark(dark: bool) -> FindingStyle {
-    FindingStyle {
-        tag: STYLE.tag,
-        color: if dark { DARK_COLOR } else { STYLE.color },
-    }
+macro_rules! structs {
+    ($($(#[$m:meta])* struct $n:ident { $($f:ident: $t:ty),* $(,)? })*) => {
+        $($(#[$m])* struct $n { $($f: $t),* })*
+    };
+}
+macro_rules! one_liners {
+    ($($vis:vis fn $n:ident($($a:tt)*) $(-> $r:ty)? { $($b:tt)* })*) => {
+        $($vis fn $n($($a)*) $(-> $r)? { $($b)* })*
+    };
+}
+macro_rules! body {
+    ($($t:tt)*) => {{ $($t)* }};
 }
 
-/// One window's linter.
-struct Lint {
-    state: Weak<WindowState>,
-    program: RefCell<PathBuf>,
-    /// `false` once chktex turned out to be missing.
-    available: Cell<bool>,
-    debounce: Cell<Duration>,
-    timers: RefCell<HashMap<PathBuf, glib::SourceId>>,
-    /// Files waiting for a run, in order.
-    queue: RefCell<Vec<PathBuf>>,
-    running: Cell<bool>,
-    /// The `[lint]` settings the findings were made with.
-    config: RefCell<LintCfg>,
-    saved_hook: Cell<Option<crate::hooks::HookId>>,
-    dark_handler: Cell<Option<(adw::StyleManager, glib::SignalHandlerId)>>,
-    /// Runs finished since the window opened (tests wait for them).
-    runs: Cell<u64>,
+structs! {
+    #[derive(Default)]
+    struct Inner { program: PathBuf, available: bool, debounce: Duration, timers: HashMap<PathBuf, Debouncer>, queue: Vec<PathBuf>, running: bool, config: LintCfg, saved_hook: Option<crate::hooks::HookId>, signals: SignalGroup, runs: u64 }
+    struct Lint { state: Weak<WindowState>, inner: RefCell<Inner> }
+}
+
+impl Inner {
+    fn clear_work(&mut self) {
+        self.timers.drain().for_each(|(_, d)| d.cancel());
+        self.queue.clear();
+    }
 }
 
 thread_local! {
     static LINTS: RefCell<Vec<Rc<Lint>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn lint_of(state: &WindowState) -> Option<Rc<Lint>> {
-    LINTS.with_borrow(|lints| {
-        lints
-            .iter()
-            .find(|l| {
-                l.state
-                    .upgrade()
-                    .is_some_and(|s| std::ptr::eq(Rc::as_ptr(&s), state))
-            })
-            .cloned()
-    })
+one_liners! {
+    fn lint_of(st: &WindowState) -> Option<Rc<Lint>> { LINTS.with_borrow(|ls| ls.iter().find(|l| std::ptr::eq(l.state.as_ptr(), st)).cloned()) }
+    fn style_for(dark: bool) -> FindingStyle { FindingStyle { tag: STYLE.tag, color: if dark { DARK } else { STYLE.color } } }
+    fn diag(st: &WindowState) -> Option<&DiagnosticsPanel> { st.build.get().map(|b| b.diagnostics()) }
+    fn is_open(st: &WindowState, p: &Path) -> bool { st.editors().iter().any(|e| normalize(e.document().path()) == p) }
+    fn is_lintable(p: &Path) -> bool { p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("ltx")) }
+    pub fn request(state: &Rc<WindowState>, path: &Path) { if let Some(l) = lint_of(state) { l.enqueue(normalize(path)); } }
+    pub fn is_idle(state: &WindowState) -> bool { lint_of(state).is_none_or(|l| { let g = l.inner.borrow(); !g.running && g.queue.is_empty() && !g.timers.values().any(Debouncer::is_pending) }) }
+    pub fn runs(state: &WindowState) -> u64 { lint_of(state).map_or(0, |l| l.inner.borrow().runs) }
+    pub fn is_available(state: &WindowState) -> bool { lint_of(state).is_some_and(|l| l.inner.borrow().available) }
+    pub fn set_program(state: &WindowState, program: &Path) { if let Some(l) = lint_of(state) { let mut g = l.inner.borrow_mut(); (g.program, g.available) = (program.into(), true); } }
+    pub fn set_debounce(state: &WindowState, delay: Duration) { if let Some(l) = lint_of(state) { l.inner.borrow_mut().debounce = delay; } }
 }
 
-/// Called once per window after the M2 install hooks.
 pub fn install(state: &Rc<WindowState>) {
-    let lint = Rc::new(Lint {
-        state: Rc::downgrade(state),
-        program: RefCell::new(PathBuf::from("chktex")),
-        available: Cell::new(true),
-        debounce: Cell::new(DEBOUNCE),
-        timers: RefCell::new(HashMap::new()),
-        queue: RefCell::new(Vec::new()),
-        running: Cell::new(false),
-        config: RefCell::new(state.config.lint.clone()),
-        saved_hook: Cell::new(None),
-        dark_handler: Cell::new(None),
-        runs: Cell::new(0),
-    });
-    LINTS.with_borrow_mut(|lints| {
-        lints.retain(|l| l.state.strong_count() > 0);
-        lints.push(lint.clone());
-    });
-    let style_mgr = adw::StyleManager::default();
-    if let Some(build) = state.build.get() {
-        let panel = build.diagnostics();
-        panel.set_finding_style(DiagSource::Lint, style_for_dark(style_mgr.is_dark()));
-        panel.set_finding_actions(DiagSource::Lint, actions);
-    }
-    let weak = Rc::downgrade(state);
-    let dark_id = style_mgr.connect_dark_notify(move |mgr| {
-        let Some(state) = weak.upgrade() else {
-            return;
-        };
-        let style = style_for_dark(mgr.is_dark());
-        if let Some(build) = state.build.get() {
-            build
-                .diagnostics()
-                .set_finding_style(DiagSource::Lint, style);
-        }
-        let (r, g, b, a) = style.color;
-        let rgba = gtk::gdk::RGBA::new(r, g, b, a);
-        for editor in state.editors() {
-            if let Some(tag) = editor.buffer().tag_table().lookup(STYLE.tag) {
-                tag.set_underline_rgba(Some(&rgba));
-            }
-        }
-    });
-    lint.dark_handler.set(Some((style_mgr, dark_id)));
-    let weak = Rc::downgrade(&lint);
-    lint.saved_hook
-        .set(Some(crate::saver::connect_saved(move |path, _| {
-            if let Some(lint) = weak.upgrade() {
-                lint.schedule(path);
-            }
-        })));
-    state.connect_config_changed(|state, file| {
-        if file == crate::settings::ConfigFile::Config
-            && let Some(lint) = lint_of(state)
-        {
-            lint.config_changed(state);
-        }
-    });
-    let weak = Rc::downgrade(&lint);
-    state.window.connect_destroy(move |_| {
-        if let Some(lint) = weak.upgrade() {
-            lint.close();
-        }
-    });
-}
-
-/// Called for every new editor tab (from `diagnostics_panel::attach_editor`): lints its file
-/// and gives its view the hover of lint underlines.
-pub fn attach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
-    let Some(lint) = lint_of(state) else {
-        return;
-    };
-    lint.schedule(editor.document().path());
-    // The hover registry is attached right after this hook.
-    let (weak_state, weak_editor) = (Rc::downgrade(state), Rc::downgrade(editor));
-    glib::idle_add_local_once(move || {
-        let (Some(state), Some(editor)) = (weak_state.upgrade(), weak_editor.upgrade()) else {
-            return;
-        };
-        let (weak_state, weak_editor) = (Rc::downgrade(&state), Rc::downgrade(&editor));
-        hover::register(editor.view(), HOVER_PRIORITY, move |ctx| {
-            let (state, editor) = (weak_state.upgrade()?, weak_editor.upgrade()?);
-            let panel = state.build.get()?.diagnostics();
-            let (finding, range) = panel.finding_at(&editor, ctx.offset)?;
-            if finding.problem.source != DiagSource::Lint {
-                return None;
-            }
-            ctx.set_range(range);
-            Some(hover::HoverContent::Markup(hover_markup(&finding)))
-        });
-    });
-}
-
-/// Called when an editor tab closes (from `diagnostics_panel::detach_editor`): its file's lint
-/// findings go with it (lint describes the files that are open), unless another tab shows it.
-pub fn detach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
-    let Some(lint) = lint_of(state) else {
-        return;
-    };
-    let path = normalize(editor.document().path());
-    let shown = state
-        .editors()
-        .iter()
-        .any(|e| !Rc::ptr_eq(e, editor) && normalize(e.document().path()) == path);
-    if shown {
-        return;
-    }
-    if let Some(timer) = lint.timers.borrow_mut().remove(&path) {
-        timer.remove();
-    }
-    lint.queue.borrow_mut().retain(|p| *p != path);
-    if let Some(build) = state.build.get() {
-        build
-            .diagnostics()
-            .set_findings(DiagSource::Lint, &path, Vec::new(), None);
-    }
-}
-
-/// The hover text of a lint finding.
-fn hover_markup(finding: &Finding) -> String {
-    let message = glib::markup_escape_text(&finding.problem.message);
-    match finding.code {
-        Some(code) => {
-            format!("{message}\n<span size=\"small\" alpha=\"65%\">chktex warning {code}</span>")
-        }
-        None => message.to_string(),
-    }
-}
-
-/// Lints `path` now (tests; the app lints after saves and when editors open).
-pub fn request(state: &Rc<WindowState>, path: &Path) {
-    if let Some(lint) = lint_of(state) {
-        lint.enqueue(normalize(path));
-    }
-}
-
-/// True while nothing is scheduled, queued or running.
-pub fn is_idle(state: &WindowState) -> bool {
-    lint_of(state).is_none_or(|l| {
-        l.timers.borrow().is_empty() && l.queue.borrow().is_empty() && !l.running.get()
-    })
-}
-
-/// How many chktex runs finished in this window.
-pub fn runs(state: &WindowState) -> u64 {
-    lint_of(state).map_or(0, |l| l.runs.get())
-}
-
-/// `false` once chktex turned out to be missing (the lint is then off).
-pub fn is_available(state: &WindowState) -> bool {
-    lint_of(state).is_some_and(|l| l.available.get())
-}
-
-/// Uses `program` instead of `chktex` (tests: a missing program).
-pub fn set_program(state: &WindowState, program: &Path) {
-    if let Some(lint) = lint_of(state) {
-        lint.program.replace(program.to_path_buf());
-        lint.available.set(true);
-    }
-}
-
-/// Changes the delay after saves (tests).
-pub fn set_debounce(state: &WindowState, delay: Duration) {
-    if let Some(lint) = lint_of(state) {
-        lint.debounce.set(delay);
-    }
-}
-
-/// The actions of a lint finding: silence it on its line (not for file-level warnings) or
-/// everywhere.
-fn actions(finding: &Finding) -> Vec<FindingAction> {
-    let Some(code) = finding.code else {
-        return Vec::new();
-    };
-    let mut actions = Vec::new();
-    if finding.columns.is_some() {
-        actions.push(FindingAction {
-            label: "Disable on This Line".to_owned(),
-            tooltip: Some(format!("Adds “% chktex {code}” at the end of the line")),
-            run: Rc::new(|state: &Rc<WindowState>, finding: &Finding| {
-                disable_on_line(state, finding);
+    body! {
+        let lint = Rc::new(Lint {
+            state: Rc::downgrade(state),
+            inner: RefCell::new(Inner {
+                program: "chktex".into(), available: true, debounce: DEBOUNCE,
+                config: state.config.lint.clone(), ..Inner::default()
             }),
         });
-    }
-    actions.push(FindingAction {
-        label: "Disable Everywhere".to_owned(),
-        tooltip: Some(format!(
-            "Never shows chktex warning {code} (adds it to [lint] disabled in config.toml)"
-        )),
-        run: Rc::new(move |state: &Rc<WindowState>, _: &Finding| {
-            if let Err(e) = disable_everywhere(state, code) {
-                state.toast(&e);
+        LINTS.with_borrow_mut(|ls| { ls.retain(|l| l.state.strong_count() > 0); ls.push(lint.clone()); });
+        let mgr = adw::StyleManager::default();
+        if let Some(p) = diag(state) {
+            p.set_finding_style(DiagSource::Lint, style_for(mgr.is_dark()));
+            p.set_finding_actions(DiagSource::Lint, actions);
+        }
+        let id = mgr.connect_dark_notify(weak_cb!(state, |st, m| {
+            let style = style_for(m.is_dark());
+            if let Some(p) = diag(&st) { p.set_finding_style(DiagSource::Lint, style); }
+            let (r, g, b, a) = style.color;
+            let rgba = gtk::gdk::RGBA::new(r, g, b, a);
+            for ed in st.editors() {
+                if let Some(t) = ed.buffer().tag_table().lookup(STYLE.tag) { t.set_underline_rgba(Some(&rgba)); }
             }
-        }),
-    });
-    actions
+        }));
+        let hook = crate::saver::connect_saved(weak_cb!(&lint, |l, p, _| l.schedule(p)));
+        { let mut g = lint.inner.borrow_mut(); g.saved_hook = Some(hook); g.signals.push(&mgr, id); }
+        state.connect_config_changed(|st, f| {
+            if f == crate::settings::ConfigFile::Config && let Some(l) = lint_of(st) { l.config_changed(st); }
+        });
+        state.window.connect_destroy(weak_cb!(&lint, |l, _| l.close()));
+    }
 }
 
-/// Adds `% chktex N` at the end of the finding's line (its line in the current text), as one
-/// undoable edit; the document is saved when it had no unsaved changes (which lints it again),
-/// else linted again at once.
+pub fn attach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
+    body! {
+        let Some(l) = lint_of(state) else { return };
+        l.schedule(editor.document().path());
+        let (ws, we) = (Rc::downgrade(state), Rc::downgrade(editor));
+        glib::idle_add_local_once(move || {
+            let Some(ed) = we.upgrade() else { return };
+            hover::register(ed.view(), HOVER_PRIORITY, move |ctx| {
+                let (st, ed) = (ws.upgrade()?, we.upgrade()?);
+                let (f, rng) = diag(&st)?.finding_at(&ed, ctx.offset)?;
+                (f.problem.source == DiagSource::Lint).then(|| {
+                    ctx.set_range(rng);
+                    let msg = glib::markup_escape_text(&f.problem.message);
+                    hover::HoverContent::Markup(match f.code {
+                        Some(c) => format!("{msg}\n<span size=\"small\" alpha=\"65%\">chktex warning {c}</span>"),
+                        None => msg.into(),
+                    })
+                })
+            });
+        });
+    }
+}
+
+pub fn detach_editor(state: &Rc<WindowState>, editor: &Rc<Editor>) {
+    body! {
+        let Some(l) = lint_of(state) else { return };
+        let path = normalize(editor.document().path());
+        if state.editors().iter().any(|e| !Rc::ptr_eq(e, editor) && normalize(e.document().path()) == path) { return; }
+        {
+            let mut g = l.inner.borrow_mut();
+            if let Some(d) = g.timers.remove(&path) { d.cancel(); }
+            g.queue.retain(|p| *p != path);
+        }
+        if let Some(p) = diag(state) { p.set_findings(DiagSource::Lint, &path, vec![], None); }
+    }
+}
+
+fn actions(f: &Finding) -> Vec<FindingAction> {
+    body! {
+        let Some(code) = f.code else { return vec![] };
+        let mk = |label: &str, tip: String, run| FindingAction { label: label.into(), tooltip: Some(tip), run };
+        let mut out = vec![];
+        if f.columns.is_some() {
+            out.push(mk("Disable on This Line", format!("Adds “% chktex {code}” at the end of the line"), Rc::new(disable_on_line)));
+        }
+        out.push(mk(
+            "Disable Everywhere",
+            format!("Never shows chktex warning {code} (adds it to [lint] disabled in config.toml)"),
+            Rc::new(move |st, _| if let Err(e) = disable_everywhere(st, code) { st.toast(&e); }),
+        ));
+        out
+    }
+}
+
 pub fn disable_on_line(state: &Rc<WindowState>, finding: &Finding) {
-    let (Some(code), Some(line)) = (finding.code, finding.problem.line) else {
-        return;
-    };
-    let state = state.clone();
-    let path = finding.problem.path.clone();
-    glib::spawn_future_local(async move {
-        let doc = match state.workspace.get_or_load(&path).await {
-            Ok(doc) => doc,
-            Err(e) => {
-                state.toast(&e);
-                return;
-            }
-        };
-        let Some(text) = line.checked_sub(1).and_then(|l| doc.line_text(l)) else {
-            return;
-        };
-        let start = doc.line_index().line_start(line - 1);
-        let Some(edit) = chktex::suppress_on_line(&text, start, code) else {
-            return;
-        };
-        let clean = !doc.is_dirty();
-        if let Err(e) = doc.apply_edits(&[edit], Origin::User) {
-            state.toast(&format!("Could not silence the warning: {e}"));
-            return;
-        }
-        if clean {
-            if let Err(e) = doc.save().await {
-                state.toast(&format!("Could not save {}: {e}", doc.display_name()));
-            }
-        } else {
-            request(&state, &path);
-        }
-    });
+    body! {
+        let (Some(code), Some(line)) = (finding.code, finding.problem.line) else { return };
+        let (st, path) = (state.clone(), finding.problem.path.clone());
+        glib::spawn_future_local(async move {
+            let doc = match st.workspace.get_or_load(&path).await { Ok(d) => d, Err(e) => return st.toast(&e) };
+            let Some(text) = line.checked_sub(1).and_then(|l| doc.line_text(l)) else { return };
+            let Some(edit) = chktex::suppress_on_line(&text, doc.line_index().line_start(line - 1), code) else { return };
+            let clean = !doc.is_dirty();
+            if let Err(e) = doc.apply_edits(&[edit], Origin::User) { return st.toast(&format!("Could not silence the warning: {e}")); }
+            if !clean { request(&st, &path); } else if let Err(e) = doc.save().await { st.toast(&format!("Could not save {}: {e}", doc.display_name())); }
+        });
+    }
 }
 
-/// Adds warning `code` to `[lint] disabled` in the configuration file (comments and order
-/// kept); the window applies it at once.
 pub fn disable_everywhere(state: &Rc<WindowState>, code: u32) -> Result<(), String> {
-    let mut disabled: Vec<i64> = state
-        .config
-        .lint
-        .disabled
-        .iter()
-        .map(|&n| i64::from(n))
-        .collect();
-    if !disabled.contains(&i64::from(code)) {
-        disabled.push(i64::from(code));
+    body! {
+        let mut dis: Vec<i64> = state.config.lint.disabled.iter().map(|&n| n.into()).collect();
+        let c = i64::from(code);
+        if !dis.contains(&c) { dis.push(c); }
+        dis.sort_unstable();
+        state.edit_config_file(|t| lemma_config::set_value(t, "lint", "disabled", ConfigValue::Ints(&dis)))
     }
-    disabled.sort_unstable();
-    state.edit_config_file(|text| {
-        lemma_config::set_value(text, "lint", "disabled", ConfigValue::Ints(&disabled))
-    })
 }
 
 impl Lint {
-    fn enabled(&self, state: &WindowState) -> bool {
-        self.available.get() && state.config.lint.chktex
+    fn enabled(&self, st: &WindowState) -> bool {
+        self.inner.borrow().available && st.config.lint.chktex
     }
 
-    /// Lints `path` [`DEBOUNCE`] from now (again, if it was scheduled).
     fn schedule(self: &Rc<Self>, path: &Path) {
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        if !self.enabled(&state) || !is_lintable(path) {
-            return;
+        body! {
+            let Some(st) = self.state.upgrade() else { return };
+            let path = normalize(path);
+            if !self.enabled(&st) || !is_lintable(&path) || !is_open(&st, &path) { return; }
+            let (deb, delay) = {
+                let mut g = self.inner.borrow_mut();
+                (g.timers.entry(path.clone()).or_default().clone(), g.debounce)
+            };
+            let weak = Rc::downgrade(self);
+            deb.trigger(delay, move || {
+                if let Some(l) = weak.upgrade() {
+                    l.inner.borrow_mut().timers.remove(&path);
+                    l.enqueue(path.clone());
+                }
+            });
         }
-        let path = normalize(path);
-        // Only files open in an editor are linted (an agent's save of another file is not).
-        if !is_open(&state, &path) {
-            return;
-        }
-        if let Some(timer) = self.timers.borrow_mut().remove(&path) {
-            timer.remove();
-        }
-        let weak = Rc::downgrade(self);
-        let key = path.clone();
-        let timer = glib::timeout_add_local_once(self.debounce.get(), move || {
-            if let Some(lint) = weak.upgrade() {
-                lint.timers.borrow_mut().remove(&key);
-                lint.enqueue(key);
-            }
-        });
-        self.timers.borrow_mut().insert(path, timer);
     }
 
     fn enqueue(self: &Rc<Self>, path: PathBuf) {
-        {
-            let mut queue = self.queue.borrow_mut();
-            if !queue.contains(&path) {
-                queue.push(path);
-            }
-        }
-        self.run_next();
+        body! { { let mut g = self.inner.borrow_mut(); if !g.queue.contains(&path) { g.queue.push(path); } } self.run_next(); }
     }
 
-    /// Starts the next queued run unless one is running.
     fn run_next(self: &Rc<Self>) {
-        if self.running.get() {
-            return;
-        }
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let path = {
-            let mut queue = self.queue.borrow_mut();
-            if queue.is_empty() {
-                return;
-            }
-            queue.remove(0)
-        };
-        if !self.enabled(&state) {
-            self.queue.borrow_mut().clear();
-            return;
-        }
-        let Some(doc) = state.workspace.get(&path) else {
-            self.run_next();
-            return;
-        };
-        let text = doc.text();
-        let journal = EditJournal::start(std::slice::from_ref(&doc));
-        let root = state.workspace.root().path().to_path_buf();
-        let (cwd, name) = match path.strip_prefix(&root) {
-            Ok(rel) => (root.clone(), rel.to_string_lossy().into_owned()),
-            Err(_) => (
-                path.parent()
-                    .map_or_else(|| root.clone(), Path::to_path_buf),
-                doc.display_name(),
-            ),
-        };
-        let program = self.program.borrow().clone();
-        self.running.set(true);
-        let lint = self.clone();
-        glib::spawn_future_local(async move {
-            let job = {
-                let text = text.clone();
-                gio::spawn_blocking(move || chktex::run(&program, &text, &cwd, &name))
+        body! {
+            let Some(st) = self.state.upgrade() else { return };
+            let (path, prog) = {
+                let mut g = self.inner.borrow_mut();
+                if g.running || g.queue.is_empty() { return; }
+                if !g.available || !st.config.lint.chktex { return g.queue.clear(); }
+                (g.queue.remove(0), g.program.clone())
             };
-            let result = job
-                .await
-                .unwrap_or_else(|_| Err(RunError::Failed("chktex panicked".into())));
-            lint.running.set(false);
-            lint.runs.set(lint.runs.get() + 1);
-            lint.finished(&path, &text, result, journal);
-            lint.run_next();
-        });
+            let Some(doc) = st.workspace.get(&path) else { return self.run_next(); };
+            let (text, journal) = (doc.text(), EditJournal::start(std::slice::from_ref(&doc)));
+            let root = st.workspace.root().path().to_path_buf();
+            let (cwd, name) = match path.strip_prefix(&root) {
+                Ok(rel) => (root, rel.to_string_lossy().into_owned()),
+                Err(_) => (path.parent().map_or(root, Path::to_path_buf), doc.display_name()),
+            };
+            self.inner.borrow_mut().running = true;
+            let lint = self.clone();
+            glib::spawn_future_local(async move {
+                let t = text.clone();
+                let res = gio::spawn_blocking(move || chktex::run(&prog, &t, &cwd, &name))
+                    .await
+                    .unwrap_or_else(|_| Err(RunError::Failed("chktex panicked".into())));
+                { let mut g = lint.inner.borrow_mut(); (g.running, g.runs) = (false, g.runs + 1); }
+                lint.finished(&path, &text, res, journal);
+                lint.run_next();
+            });
+        }
     }
 
     fn finished(
         &self,
         path: &Path,
         text: &str,
-        result: Result<Vec<LintWarning>, RunError>,
-        journal: EditJournal,
+        res: Result<Vec<LintWarning>, RunError>,
+        j: EditJournal,
     ) {
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let Some(panel) = state.build.get().map(|b| b.diagnostics()) else {
-            return;
-        };
-        match result {
-            Ok(warnings) => {
-                if !self.enabled(&state) || !is_open(&state, path) {
-                    return;
+        body! {
+            let Some(st) = self.state.upgrade() else { return };
+            let Some(panel) = diag(&st) else { return };
+            match res {
+                Ok(ws) if self.enabled(&st) && is_open(&st, path) => {
+                    panel.set_findings(DiagSource::Lint, path, findings(path, text, &ws, &st.config.lint), Some(j));
                 }
-                let cfg = state.config.lint.clone();
-                let findings = findings(path, text, &warnings, &cfg);
-                panel.set_findings(DiagSource::Lint, path, findings, Some(journal));
+                Ok(_) => {}
+                Err(RunError::NotFound) => {
+                    tracing::info!("chktex is not installed: lint is off");
+                    { let mut g = self.inner.borrow_mut(); (g.available, g.queue) = (false, vec![]); }
+                    panel.clear_findings(DiagSource::Lint);
+                }
+                Err(e) => tracing::warn!("lint of {}: {e}", path.display()),
             }
-            Err(RunError::NotFound) => {
-                tracing::info!("chktex is not installed: lint is off");
-                self.available.set(false);
-                self.queue.borrow_mut().clear();
-                panel.clear_findings(DiagSource::Lint);
-            }
-            Err(e) => tracing::warn!("lint of {}: {e}", path.display()),
         }
     }
 
-    /// `[lint]` changed: off clears everything; otherwise every linted file and every open
-    /// LaTeX file is linted again with the new settings.
-    fn config_changed(self: &Rc<Self>, state: &Rc<WindowState>) {
-        let now = state.config.lint.clone();
-        if *self.config.borrow() == now {
-            return;
-        }
-        self.config.replace(now);
-        let Some(panel) = state.build.get().map(|b| b.diagnostics()) else {
-            return;
-        };
-        if !self.enabled(state) {
-            for (_, timer) in self.timers.borrow_mut().drain() {
-                timer.remove();
+    fn config_changed(self: &Rc<Self>, st: &Rc<WindowState>) {
+        body! {
+            let on = {
+                let mut g = self.inner.borrow_mut();
+                if g.config == st.config.lint { return; }
+                g.config = st.config.lint.clone();
+                let on = g.available && st.config.lint.chktex;
+                if !on { g.clear_work(); }
+                on
+            };
+            let Some(panel) = diag(st) else { return };
+            if !on { return panel.clear_findings(DiagSource::Lint); }
+            let mut paths = panel.finding_files(DiagSource::Lint);
+            for ed in st.editors() {
+                let p = normalize(ed.document().path());
+                if !paths.contains(&p) { paths.push(p); }
             }
-            self.queue.borrow_mut().clear();
-            panel.clear_findings(DiagSource::Lint);
-            return;
-        }
-        let mut paths = panel.finding_files(DiagSource::Lint);
-        for editor in state.editors() {
-            let path = normalize(editor.document().path());
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        for path in paths.into_iter().filter(|p| is_lintable(p)) {
-            self.enqueue(path);
+            paths.into_iter().filter(|p| is_lintable(p)).for_each(|p| self.enqueue(p));
         }
     }
 
     fn close(&self) {
-        if let Some(hook) = self.saved_hook.take() {
-            crate::saver::disconnect_saved(hook);
+        body! {
+            {
+                let mut g = self.inner.borrow_mut();
+                if let Some(h) = g.saved_hook.take() { crate::saver::disconnect_saved(h); }
+                g.signals.clear();
+                g.clear_work();
+            }
+            LINTS.with_borrow_mut(|ls| ls.retain(|l| !std::ptr::eq(Rc::as_ptr(l), self)));
         }
-        if let Some((mgr, id)) = self.dark_handler.take() {
-            mgr.disconnect(id);
-        }
-        for (_, timer) in self.timers.borrow_mut().drain() {
-            timer.remove();
-        }
-        self.queue.borrow_mut().clear();
-        LINTS.with_borrow_mut(|lints| lints.retain(|l| !std::ptr::eq(Rc::as_ptr(l), self)));
     }
 }
 
-/// Whether any open editor tab currently shows the normalized `path`.
-fn is_open(state: &WindowState, path: &Path) -> bool {
-    state
-        .editors()
-        .iter()
-        .any(|e| normalize(e.document().path()) == path)
-}
-
-/// LaTeX sources chktex understands (not `.sty`/`.cls`, which are full of `@` internals, nor
-/// `.bib`).
-fn is_lintable(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "tex" | "ltx"))
-}
-
-/// The shown warnings of `text` (the file `path`) as findings: `[lint]` applied, columns
-/// clamped to the lines, at most [`MAX_WARNINGS_PER_FILE`].
 pub fn findings(path: &Path, text: &str, warnings: &[LintWarning], cfg: &LintCfg) -> Vec<Finding> {
-    let lines: Vec<&str> = text.split('\n').collect();
-    warnings
-        .iter()
-        .filter(|w| chktex::is_shown(w.number, &cfg.disabled, &cfg.enabled))
-        .take(MAX_WARNINGS_PER_FILE)
-        .map(|w| {
-            let line_text = lines.get(w.line as usize - 1).copied().unwrap_or("");
-            let columns = w.byte_range(line_text).map(|r| {
-                // An empty range (at the end of the line) still marks one character before it.
-                let start = if r.is_empty() && r.start > 0 {
-                    line_text[..r.start]
-                        .char_indices()
-                        .last()
-                        .map_or(r.start, |(i, _)| i)
-                } else {
-                    r.start
-                };
-                start as u32..r.end as u32
+    body! {
+        let lines: Vec<&str> = text.split('\n').collect();
+        warnings.iter().filter(|w| chktex::is_shown(w.number, &cfg.disabled, &cfg.enabled)).take(MAX_WARNINGS_PER_FILE).map(|w| {
+            let lt = lines.get(w.line.saturating_sub(1) as usize).copied().unwrap_or("");
+            let columns = w.byte_range(lt).map(|r| {
+                let s = if r.is_empty() && r.start > 0 { lt[..r.start].char_indices().last().map_or(r.start, |(i, _)| i) } else { r.start };
+                s as u32..r.end as u32
             });
             let d = chktex::to_diagnostic(w, path);
             Finding {
-                problem: Problem {
-                    path: d.path,
-                    line: d.line,
-                    severity: d.severity,
-                    message: d.message,
-                    context: d.context,
-                    source: d.source,
-                },
+                problem: Problem { path: d.path, line: d.line, severity: d.severity, message: d.message, context: d.context, source: d.source },
                 columns,
                 code: Some(w.number),
             }
-        })
-        .collect()
+        }).collect()
+    }
 }

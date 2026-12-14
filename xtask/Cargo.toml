@@ -18,4 +18,5 @@ workspace = true
 # for the packages; it reads `cargo metadata`'s JSON.
 [dependencies]
 ruzstd = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }

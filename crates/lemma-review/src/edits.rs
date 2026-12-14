@@ -1,22 +1,16 @@
-//! Edit helpers for the agent tools: Claude-Edit `str_replace`, `write` as `minimal_edits`, and the
-//! plain unified diff shown to screen readers and returned by `get_review_state`.
+//! Edit helpers: `str_replace`, `minimal_edits`, and zero-split `unified_diff`.
 
 use crate::diff::{LineDiff, LineHunk};
-use crate::text::{common_prefix, common_suffix, to_u32, trimmed_edit};
+use crate::text::{common_prefix, common_suffix, line_start_of, trimmed_edit};
 use lemma_core::TextEdit;
 use std::fmt::{self, Write as _};
 
-/// Why [`str_replace`] found nothing to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditError {
-    /// `old` does not occur in the text.
     NotFound,
-    /// `old` occurs this many times and `all` was not set.
     NotUnique(usize),
-    /// `old` is empty.
     Empty,
 }
-
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -26,32 +20,14 @@ impl fmt::Display for EditError {
         }
     }
 }
-
 impl std::error::Error for EditError {}
 
-/// Claude-Edit semantics: `old` must occur exactly once unless `all`. Returned edits are minimal
-/// (common prefix/suffix of old/new trimmed) and in descending order.
-///
-/// Occurrences are counted without overlap, left to right. Trimming respects UTF-8 boundaries.
-/// Replacing `old` by an identical `new` yields no edits.
-pub fn str_replace(
-    current: &str,
-    old: &str,
-    new: &str,
-    all: bool,
-) -> Result<Vec<TextEdit>, EditError> {
-    if old.is_empty() {
-        return Err(EditError::Empty);
-    }
-    let starts: Vec<usize> = current.match_indices(old).map(|(at, _)| at).collect();
-    match starts.len() {
-        0 => return Err(EditError::NotFound),
-        n if n > 1 && !all => return Err(EditError::NotUnique(n)),
-        _ => {}
-    }
-    if old == new {
-        return Ok(Vec::new());
-    }
+pub fn str_replace(cur: &str, old: &str, new: &str, all: bool) -> Result<Vec<TextEdit>, EditError> {
+    ret_if!(old.is_empty() => Err(EditError::Empty));
+    let starts: Vec<usize> = cur.match_indices(old).map(|(at, _)| at).collect();
+    ret_if!(starts.is_empty() => Err(EditError::NotFound));
+    ret_if!(starts.len() > 1 && !all => Err(EditError::NotUnique(starts.len())));
+    ret_if!(old == new => Ok(vec![]));
     let p = common_prefix(old, new);
     let q = common_suffix(&old[p..], &new[p..]);
     let text = &new[p..new.len() - q];
@@ -60,112 +36,92 @@ pub fn str_replace(
         .rev()
         .map(|&at| TextEdit {
             range: at + p..at + old.len() - q,
-            text: text.to_owned(),
+            text: text.into(),
         })
         .collect())
 }
 
-/// Minimal line-based edits turning `current` into `new` (for the `write` tool on an existing
-/// file).
-///
-/// One edit per changed run of lines, trimmed further to the changed bytes, in descending order
-/// (ready for `lemma_core::apply_all`).
-pub fn minimal_edits(current: &str, new: &str) -> Vec<TextEdit> {
-    if current == new {
-        return Vec::new();
-    }
-    LineDiff::new(current, new)
-        .hunks(false)
+pub fn minimal_edits(cur: &str, new: &str) -> Vec<TextEdit> {
+    ret_if!(cur == new => vec![]);
+    let hunks = LineDiff::new(cur, new).hunks(false);
+    hunks
         .iter()
         .rev()
         .filter_map(|h| {
             trimmed_edit(
                 h.old_bytes.start,
-                &current[h.old_bytes.clone()],
+                &cur[h.old_bytes.clone()],
                 &new[h.new_bytes.clone()],
             )
         })
         .collect()
 }
 
-/// Lines of context around each change in [`unified_diff`].
 pub(crate) const CONTEXT: u32 = 3;
 
-/// Unified diff (3 lines context) for the Changes panel's plain-text view and for get_review_state.
-///
-/// GNU/git format with `a/<path>` and `b/<path>` headers; a line without a final newline is
-/// followed by `\ No newline at end of file`. Equal texts give an empty string.
+pub(crate) fn group_len(rest: &[LineHunk]) -> usize {
+    1 + rest
+        .windows(2)
+        .take_while(|w| w[1].old_lines.start - w[0].old_lines.end <= 2 * CONTEXT)
+        .count()
+}
+
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
-    if old == new {
-        return String::new();
-    }
+    ret_if!(old == new => String::new());
     let hunks = LineDiff::new(old, new).hunks(false);
-    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
-    let mut out = format!("--- a/{path}\n+++ b/{path}\n");
-    let mut rest = &hunks[..];
+    let (mut out, mut rest) = (format!("--- a/{path}\n+++ b/{path}\n"), &hunks[..]);
     while !rest.is_empty() {
-        // Changes closer than twice the context share one hunk.
-        let n = 1 + rest
-            .windows(2)
-            .take_while(|w| w[1].old_lines.start - w[0].old_lines.end <= 2 * CONTEXT)
-            .count();
-        let (group, tail) = rest.split_at(n);
-        write_group(&mut out, group, &old_lines, &new_lines);
-        rest = tail;
+        let n = group_len(rest);
+        write_group(&mut out, &rest[..n], old, new, old.len());
+        rest = &rest[n..];
     }
     out
 }
 
-/// Writes one `@@` hunk covering `group` plus context.
-pub(crate) fn write_group(
-    out: &mut String,
-    group: &[LineHunk],
-    old_lines: &[&str],
-    new_lines: &[&str],
-) {
+pub(crate) fn write_group(out: &mut String, group: &[LineHunk], old: &str, new: &str, lim: usize) {
     let (first, last) = (&group[0], &group[group.len() - 1]);
-    let old_lo = first.old_lines.start.saturating_sub(CONTEXT);
-    let new_lo = first.new_lines.start - (first.old_lines.start - old_lo);
-    let old_hi = (last.old_lines.end + CONTEXT).min(to_u32(old_lines.len()));
-    let new_hi = last.new_lines.end + (old_hi - last.old_lines.end);
-    let _ = writeln!(
-        out,
-        "@@ -{} +{} @@",
-        header_range(old_lo, old_hi - old_lo),
-        header_range(new_lo, new_hi - new_lo)
-    );
-    let mut line = old_lo;
+    let max_pre = CONTEXT
+        .min(first.old_lines.start)
+        .min(first.new_lines.start);
+    let (mut pre, mut pre_n, ob) = (first.old_bytes.start, 0, old.as_bytes());
+    while pre > 0 && pre_n < max_pre {
+        pre = line_start_of(ob, pre - 1);
+        pre_n += 1;
+    }
+    let (mut post, mut post_n) = (last.old_bytes.end, 0);
+    for l in old[post..lim].split_inclusive('\n').take(CONTEXT as usize) {
+        post += l.len();
+        post_n += 1;
+    }
+    let (o_lo, n_lo) = (first.old_lines.start - pre_n, first.new_lines.start - pre_n);
+    let rng = |out: &mut String, s: u32, c: u32| {
+        let _ = match c {
+            0 => write!(out, "{s},0"),
+            1 => write!(out, "{}", s + 1),
+            _ => write!(out, "{},{c}", s + 1),
+        };
+    };
+    out.push_str("@@ -");
+    rng(out, o_lo, last.old_lines.end + post_n - o_lo);
+    out.push_str(" +");
+    rng(out, n_lo, last.new_lines.end + post_n - n_lo);
+    out.push_str(" @@\n");
+    let mut pos = pre;
     for h in group {
-        for l in line..h.old_lines.start {
-            push_line(out, ' ', old_lines[l as usize]);
-        }
-        for l in h.old_lines.clone() {
-            push_line(out, '-', old_lines[l as usize]);
-        }
-        for l in h.new_lines.clone() {
-            push_line(out, '+', new_lines[l as usize]);
-        }
-        line = h.old_lines.end;
+        push_lines(out, ' ', &old[pos..h.old_bytes.start]);
+        push_lines(out, '-', &old[h.old_bytes.clone()]);
+        push_lines(out, '+', &new[h.new_bytes.clone()]);
+        pos = h.old_bytes.end;
     }
-    for l in line..old_hi {
-        push_line(out, ' ', old_lines[l as usize]);
-    }
+    push_lines(out, ' ', &old[pos..post]);
 }
 
-/// `start,count` of a hunk header (1-based start; an empty range names the line before it).
-fn header_range(start: u32, count: u32) -> String {
-    match count {
-        0 => format!("{start},0"),
-        1 => format!("{}", start + 1),
-        _ => format!("{},{count}", start + 1),
-    }
-}
-
-fn push_line(out: &mut String, marker: char, line: &str) {
-    out.push(marker);
-    out.push_str(line);
-    if !line.ends_with('\n') {
-        out.push_str("\n\\ No newline at end of file\n");
+fn push_lines(out: &mut String, marker: char, slice: &str) {
+    for line in slice.split_inclusive('\n') {
+        out.push(marker);
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push_str("\n\\ No newline at end of file\n");
+        }
     }
 }

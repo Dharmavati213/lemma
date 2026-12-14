@@ -1,41 +1,33 @@
-//! SyncTeX for Lemma: a safe wrapper over the system libsynctex 2.0.
-//!
-//! [`Scanner::forward`] maps a source line to boxes in the PDF, and [`Scanner::inverse`] maps a
-//! point in the PDF back to a source line. A `Scanner` is owned by one thread at a time (the PDF
-//! thread) and is reopened whenever the `.synctex.gz` file changes.
-//!
-//! All coordinates are PDF big points (bp, 1/72 in) with the origin at the top-left corner of
-//! the page and y growing downwards; pages are 1-based.
+//! SyncTeX for Lemma: safe wrapper over libsynctex 2.0 (bp, top-left origin, 1-based pages).
 #![warn(missing_docs)]
 
 mod ffi;
 mod inputs;
 mod scanner;
 
+pub use scanner::Scanner;
 use std::path::PathBuf;
 
-pub use scanner::Scanner;
-
-/// A rectangle in the PDF produced by a source line. Rect = (h, v_top, width, height).
+/// A rectangle in the PDF produced by a source line: `(h, v_top, width, height)` in bp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SyncBox {
-    /// The 1-based page.
+    /// 1-based page number.
     pub page: u32,
     /// Left edge in bp.
     pub h: f32,
-    /// Top edge in bp, measured down from the top of the page.
+    /// Top edge in bp from the top of the page.
     pub v_top: f32,
-    /// Width in bp (never negative).
+    /// Width in bp (non-negative).
     pub width: f32,
-    /// Height in bp: height above the baseline plus depth below it.
+    /// Height in bp (ascent + descent).
     pub height: f32,
 }
 
 /// A source location found by inverse search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncTarget {
-    /// The source file (see [`Scanner::inverse`]).
+    /// Source file path.
     pub file: PathBuf,
-    /// The 1-based line.
+    /// 1-based line number.
     pub line: u32,
 }
